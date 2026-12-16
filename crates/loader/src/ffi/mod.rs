@@ -33,6 +33,7 @@ mod iat;
 mod il2cpp;
 mod inject;
 mod mono;
+mod native_image;
 mod proxy;
 mod proxy_exports;
 pub(crate) mod sysapi;

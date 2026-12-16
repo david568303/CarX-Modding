@@ -1,12 +1,22 @@
-//! Native API discovery glue. Runs the offline binder analysis from `carx-disasm`
-//! over the two images and produces a validated [`ApiMap`].
+//! Native IL2CPP API discovery.
 //!
-//! This is the Rust counterpart of `doorstop_discover_native_apis` in
-//! `native_api_discovery.c` and `prepare_once` in `map_refresh.c`. The C code
-//! decodes the mapped PE images with Capstone. Here `carx-disasm` decodes the
-//! file bytes with its own x86-64 decoder, so no `CarX.Capstone.dll` is needed.
+//! * [`native`], [`image`], [`semantics`] and [`schema`] are the direct port
+//!   of the shipped C loader (`native_api_discovery.c`, `native_api_image.c`,
+//!   `native_api_semantics.c`, `native_api_schema.h`). The loader runs this
+//!   over the live mapped UnityPlayer and GameAssembly images
+//!   (`ffi::api_map`), with `carx_disasm::capstone` in place of Capstone.
+//! * [`discover_map`] is the offline Python reference algorithm
+//!   (`src/ApiResolver`) over file bytes, through `carx-disasm`. It is kept
+//!   for the offline tools and tests; the loader does not use it.
 //!
-//! Safe code only. The caller reads the two files and passes their bytes.
+//! Safe code only.
+
+pub mod image;
+pub mod native;
+pub mod schema;
+pub mod semantics;
+#[cfg(test)]
+mod native_tests;
 
 use carx_disasm::{
     discover::{discover, ImageDigests},
