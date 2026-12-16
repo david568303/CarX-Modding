@@ -185,18 +185,20 @@ impl Selection {
     }
 }
 
-/// The exception type behind a `validate` message: ZIP and the C# checks
-/// throw `InvalidDataException`; System.Reflection.Metadata throws
-/// `BadImageFormatException`.
-fn validation_kind(message: &str) -> &'static str {
-    let invalid_data = message.starts_with("Unity library")
-        || message.starts_with("Unexpected number")
-        || message.contains("Central Directory")
-        || message.contains("archive")
-        || message.contains("Split or spanned")
-        || message.contains("local file header")
-        || message.contains("Zip 64");
-    if invalid_data { "System.IO.InvalidDataException" } else { "System.BadImageFormatException" }
+/// Whether the C# `catch` around a validation (`TryValidate`, and the
+/// download loop) catches this exception: `IOException`s,
+/// `InvalidDataException` and `BadImageFormatException`. Anything else (an
+/// `OverflowException` from System.Reflection.Metadata) propagates.
+fn validation_caught(error: &BootError) -> bool {
+    matches!(
+        error.kind,
+        "System.IO.InvalidDataException"
+            | "System.BadImageFormatException"
+            | "System.IO.IOException"
+            | "System.IO.FileNotFoundException"
+            | "System.IO.DirectoryNotFoundException"
+            | "System.IO.EndOfStreamException"
+    )
 }
 
 /// `Utf8JsonReader.TryGetInt32`: an integer literal with no fraction or
@@ -260,14 +262,15 @@ fn upper_key(s: &str) -> String {
 }
 
 /// `Validate(bytes)`: the archive checks, then every member must be a
-/// managed assembly with a name. `Err` is the exception message.
-pub fn validate(bytes: &[u8]) -> Result<(), String> {
+/// managed assembly with a name. `Err` is the exception .NET throws.
+pub fn validate(bytes: &[u8]) -> Result<(), BootError> {
+    let invalid = |m: String| BootError::new("System.IO.InvalidDataException", m);
     if bytes.len() as u64 > MAXIMUM_ARCHIVE_BYTES {
-        return Err("Unity library archive is too large.".into());
+        return Err(invalid("Unity library archive is too large.".into()));
     }
-    let zip = ZipArchive::read(bytes)?;
+    let zip = ZipArchive::read(bytes).map_err(invalid)?;
     if zip.entries.is_empty() || zip.entries.len() > 512 {
-        return Err("Unexpected number of Unity library files.".into());
+        return Err(invalid("Unexpected number of Unity library files.".into()));
     }
     let mut names: Vec<String> = Vec::new();
     let mut total: i64 = 0;
@@ -278,19 +281,22 @@ pub fn validate(bytes: &[u8]) -> Result<(), String> {
         let bad_name = name.contains(['/', '\\', ':']) || !upper_key(name).ends_with(".DLL");
         let duplicate = !bad_name && names.contains(&key);
         if bad_name || duplicate || entry.length > MAXIMUM_ARCHIVE_BYTES || total > 256 * 1024 * 1024 {
-            return Err("Unity library archive contains an unexpected file.".into());
+            return Err(invalid("Unity library archive contains an unexpected file.".into()));
         }
         names.push(key);
-        let assembly = zip.open(entry)?;
+        let assembly = zip.open(entry).map_err(invalid)?;
         match validate_managed_assembly(&assembly) {
             Ok(_) => {}
-            Err(ClrError::NotManaged) => return Err(format!("Unity library {name} is not a managed assembly.")),
-            Err(ClrError::NoAssembly) => return Err(format!("Unity library {name} has no valid assembly definition.")),
-            Err(ClrError::BadImage(msg)) => return Err(msg.to_string()),
+            Err(ClrError::NotManaged) => return Err(invalid(format!("Unity library {name} is not a managed assembly."))),
+            Err(ClrError::NoAssembly) => return Err(invalid(format!("Unity library {name} has no valid assembly definition."))),
+            Err(ClrError::BadImage(msg)) => return Err(BootError::new("System.BadImageFormatException", msg)),
+            Err(ClrError::Overflow) => {
+                return Err(BootError::new("System.OverflowException", "Arithmetic operation resulted in an overflow."));
+            }
         }
     }
     if !names.contains(&upper_key("UnityEngine.CoreModule.dll")) || !names.contains(&upper_key("UnityEngine.dll")) {
-        return Err("Unity library archive is missing its core assemblies.".into());
+        return Err(invalid("Unity library archive is missing its core assemblies.".into()));
     }
     Ok(())
 }
@@ -306,7 +312,11 @@ fn try_validate(path: &Path) -> Result<bool, BootError> {
         return Ok(false);
     }
     match fs::read(path) {
-        Ok(bytes) => Ok(validate(&bytes).is_ok()),
+        Ok(bytes) => match validate(&bytes) {
+            Ok(()) => Ok(true),
+            Err(e) if validation_caught(&e) => Ok(false),
+            Err(e) => Err(e),
+        },
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io_error(&e, path)),
         Err(_) => Ok(false),
     }
@@ -407,7 +417,8 @@ pub fn prepare(
         let outcome: Result<bool, BootError> = match host.fetch(&url) {
             Ok(None) => Ok(false),
             Ok(Some(bytes)) => match validate(&bytes) {
-                Err(message) => Err(BootError::new(validation_kind(&message), message)),
+                Err(e) if !validation_caught(&e) => return Err(e),
+                Err(e) => Err(e),
                 Ok(()) => match write_archive(&path, &bytes) {
                     Ok(()) => Ok(true),
                     Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(io_error(&e, &path)),
@@ -796,16 +807,27 @@ mod tests {
     fn validate_accepts_and_rejects() {
         assert_eq!(validate(&good_zip()), Ok(()));
         let only_core = zip_stored(&[("UnityEngine.dll", &managed_dll("UnityEngine", 1))]);
-        assert_eq!(validate(&only_core).unwrap_err(), "Unity library archive is missing its core assemblies.");
+        assert_eq!(validate(&only_core).unwrap_err().message, "Unity library archive is missing its core assemblies.");
         let dir = zip_stored(&[("sub/UnityEngine.dll", &managed_dll("UnityEngine", 1))]);
-        assert_eq!(validate(&dir).unwrap_err(), "Unity library archive contains an unexpected file.");
+        assert_eq!(validate(&dir).unwrap_err().message, "Unity library archive contains an unexpected file.");
         let dup = zip_stored(&[("a.dll", &managed_dll("a", 1)), ("A.DLL", &managed_dll("a", 1))]);
-        assert_eq!(validate(&dup).unwrap_err(), "Unity library archive contains an unexpected file.");
+        assert_eq!(validate(&dup).unwrap_err().message, "Unity library archive contains an unexpected file.");
         let txt = zip_stored(&[("readme.txt", b"x")]);
-        assert_eq!(validate(&txt).unwrap_err(), "Unity library archive contains an unexpected file.");
+        assert_eq!(validate(&txt).unwrap_err().message, "Unity library archive contains an unexpected file.");
         let native = zip_stored(&[("a.dll", b"MZ")]);
         assert!(validate(&native).is_err());
-        assert_eq!(validate(&zip_stored(&[])).unwrap_err(), "Unexpected number of Unity library files.");
+        assert_eq!(validate(&zip_stored(&[])).unwrap_err().message, "Unexpected number of Unity library files.");
+    }
+
+    #[test]
+    fn overflow_from_metadata_reader_is_not_caught() {
+        let mut dll = managed_dll("UnityEngine", 1);
+        let md = 0x200 + 72;
+        dll[md + 30..md + 32].copy_from_slice(&0xFFFFu16.to_le_bytes());
+        let zip = zip_stored(&[("UnityEngine.dll", &dll)]);
+        let e = validate(&zip).unwrap_err();
+        assert_eq!((e.kind, e.message.as_str()), ("System.OverflowException", "Arithmetic operation resulted in an overflow."));
+        assert!(!validation_caught(&e));
     }
 
     #[test]

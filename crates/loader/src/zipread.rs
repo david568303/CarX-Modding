@@ -6,7 +6,7 @@
 //! Every failure is an `InvalidDataException` in .NET; it is reported here
 //! as `Err(message)` with the .NET message text.
 
-use carx_inflate::inflate_prefix;
+use carx_inflate::{inflate_partial, UNEXPECTED_END};
 
 pub struct ZipEntry {
     /// `ZipArchiveEntry.FullName`: the name decoded as UTF-8.
@@ -45,6 +45,8 @@ const LOCAL_SIG: u32 = 0x0403_4B50;
 const EOCD_NOT_FOUND: &str = "End of Central Directory record could not be found.";
 const SPANNED: &str = "Split or spanned archives are not supported.";
 const CD_CORRUPT: &str = "Central Directory corrupt.";
+/// `SR.CentralDirectoryInvalid`: an `EndOfStreamException` while reading the central directory.
+const CD_INVALID: &str = "Central Directory is invalid.";
 const NUM_ENTRIES_WRONG: &str = "Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.";
 const LOCAL_CORRUPT: &str = "A local file header is corrupt.";
 
@@ -111,34 +113,39 @@ impl<'a> ZipArchive<'a> {
                 expected = z_total;
                 cd_start = z_off;
             }
-            if this_disk == 0xFFFF || expected == 0xFFFF {
-                // No Zip64 record supplied the real values.
-                return Err(SPANNED.into());
-            }
         }
         if cd_start > data.len() as u64 {
             return Err("Offset to Central Directory cannot be held in an Int64.".into());
         }
 
-        // Central directory: read records until the signature stops matching.
+        // Central directory: `TryReadBlock` until the signature stops matching.
+        // The fixed fields are `BinaryReader` reads (end of data is an
+        // `EndOfStreamException`, reported as "Central Directory is invalid.");
+        // the name is `ReadBytes` (short at the end of data), and the extra
+        // field and comment are skipped by moving the position, possibly past
+        // the end, so the next signature read fails.
         let mut entries = Vec::new();
         let mut p = cd_start as usize;
-        while u32_at(data, p) == Some(CENTRAL_SIG) {
-            let method = u16_at(data, p + 10).ok_or(CD_CORRUPT)?;
-            let mut compressed = u64::from(u32_at(data, p + 20).ok_or(CD_CORRUPT)?);
-            let mut uncompressed = u64::from(u32_at(data, p + 24).ok_or(CD_CORRUPT)?);
-            let name_len = u16_at(data, p + 28).ok_or(CD_CORRUPT)? as usize;
-            let extra_len = u16_at(data, p + 30).ok_or(CD_CORRUPT)? as usize;
-            let comment_len = u16_at(data, p + 32).ok_or(CD_CORRUPT)? as usize;
-            let mut disk_start = u32::from(u16_at(data, p + 34).ok_or(CD_CORRUPT)?);
-            let mut local = u64::from(u32_at(data, p + 42).ok_or(CD_CORRUPT)?);
+        loop {
+            let sig = u32_at(data, p).ok_or(CD_INVALID)?;
+            if sig != CENTRAL_SIG {
+                break;
+            }
+            if p + 46 > data.len() {
+                return Err(CD_INVALID.into());
+            }
+            let method = u16_at(data, p + 10).unwrap();
+            let mut compressed = u64::from(u32_at(data, p + 20).unwrap());
+            let mut uncompressed = u64::from(u32_at(data, p + 24).unwrap());
+            let name_len = u16_at(data, p + 28).unwrap() as usize;
+            let extra_len = u16_at(data, p + 30).unwrap() as usize;
+            let comment_len = u16_at(data, p + 32).unwrap() as usize;
+            let mut disk_start = u32::from(u16_at(data, p + 34).unwrap());
+            let mut local = u64::from(u32_at(data, p + 42).unwrap());
+            let clamp = |from: usize, len: usize| &data[from.min(data.len())..(from + len).min(data.len())];
             let name_start = p + 46;
-            let name = data.get(name_start..name_start + name_len).ok_or(CD_CORRUPT)?;
-            let extra = data
-                .get(name_start + name_len..name_start + name_len + extra_len)
-                .ok_or(CD_CORRUPT)?;
-            data.get(name_start + name_len + extra_len..name_start + name_len + extra_len + comment_len)
-                .ok_or(CD_CORRUPT)?;
+            let name = clamp(name_start, name_len);
+            let extra = clamp(name_start + name_len, extra_len);
             // Zip64 extended information (header id 1): only the fields whose
             // 32-bit value is saturated are present, in this order.
             let mut x = 0;
@@ -187,6 +194,10 @@ impl<'a> ZipArchive<'a> {
                 local_header_offset: local,
             });
             p = name_start + name_len + extra_len + comment_len;
+            if p > data.len() {
+                // The next signature read is past the end of the stream.
+                return Err(CD_INVALID.into());
+            }
         }
         if entries.len() as u64 != expected {
             return Err(NUM_ENTRIES_WRONG.into());
@@ -221,9 +232,17 @@ impl<'a> ZipArchive<'a> {
             return Ok(body.to_vec());
         }
         let limit = usize::try_from(entry.length).unwrap_or(usize::MAX);
-        // The entry stream ends at the declared length (`Length`).
-        let decoded = inflate_prefix(body, limit, entry.method == 9);
-        decoded.map_err(|e| format!("The archive entry was compressed using an unsupported compression method or is corrupt ({e})."))
+        // The entry stream ends at the declared length (`Length`). A stream
+        // that runs out of input ends there, as .NET's decompressors return
+        // end of stream; malformed data is zlib's `Z_DATA_ERROR` (Deflate) or
+        // the managed Deflate64 inflater's generic error.
+        let (decoded, error) = inflate_partial(body, limit, entry.method == 9);
+        match error {
+            None => Ok(decoded),
+            Some(e) if e.0 == UNEXPECTED_END => Ok(decoded),
+            Some(_) if entry.method == 9 => Err("Found invalid data while decoding.".into()),
+            Some(_) => Err("The archive entry was compressed using an unsupported compression method.".into()),
+        }
     }
 }
 
@@ -302,5 +321,15 @@ pub(crate) mod tests {
     fn empty_archive_has_no_entries() {
         let z = zip_stored(&[]);
         assert_eq!(ZipArchive::read(&z).unwrap().entries.len(), 0);
+    }
+
+    #[test]
+    fn dotnet_central_directory_and_deflate_messages() {
+        let mut zip = zip_stored(&[("a.dll", b"abc")]);
+        let eocd = zip.len() - 22;
+        let len = zip.len() as u32;
+        zip[eocd + 16..eocd + 20].copy_from_slice(&len.to_le_bytes());
+        assert_eq!(ZipArchive::read(&zip).err().as_deref(), Some("Central Directory is invalid."));
+        assert_eq!(ZipArchive::read(&[0u8; 17]).err().as_deref(), Some("Central Directory corrupt."));
     }
 }
