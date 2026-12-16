@@ -55,7 +55,7 @@ impl<'a> BitReader<'a> {
 
     fn bits(&mut self, need: u32) -> Result<u32> {
         while self.bitcnt < need {
-            let byte = *self.data.get(self.pos).ok_or_else(|| InflateError("unexpected end of input".into()))?;
+            let byte = *self.data.get(self.pos).ok_or_else(|| InflateError(UNEXPECTED_END.into()))?;
             self.pos += 1;
             self.bitbuf |= (byte as u64) << self.bitcnt;
             self.bitcnt += 8;
@@ -153,6 +153,20 @@ pub fn inflate_prefix(data: &[u8], max_output: usize, deflate64: bool) -> Result
         Err(e) if e.0 == LIMIT => Ok(out),
         Err(e) => Err(e),
         Ok(()) => Ok(out),
+    }
+}
+
+/// The message of the error a truncated stream ends with.
+pub const UNEXPECTED_END: &str = "unexpected end of input";
+
+/// Like [`inflate_prefix`], but returns the bytes decoded before an error
+/// together with the error, as a streaming decoder would have delivered them.
+pub fn inflate_partial(data: &[u8], max_output: usize, deflate64: bool) -> (Vec<u8>, Option<InflateError>) {
+    let mut out = Vec::new();
+    match run(data, max_output, deflate64, &mut out) {
+        Err(e) if e.0 == LIMIT => (out, None),
+        Err(e) => (out, Some(e)),
+        Ok(()) => (out, None),
     }
 }
 

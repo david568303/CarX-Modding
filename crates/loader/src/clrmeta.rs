@@ -8,81 +8,109 @@
 //!     throw InvalidData("... has no valid assembly definition.");
 //! ```
 //!
-//! Reproduces the `System.Reflection.Metadata` rules those calls apply:
-//! `PEHeaders` (DOS/COFF/optional headers, section table, CLI header lookup),
-//! `PEHeaders.MetadataSize`, and the `MetadataReader` constructor (metadata
-//! root, stream headers, `#~`/`#-` table header, row counts, table sizes),
-//! then the Assembly table row and its `#Strings` name. Pure, no `unsafe`.
+//! Reproduces the `System.Reflection.Metadata` (.NET 8) rules and messages
+//! those calls apply:
+//!
+//! * `PEHeaders` through `PEBinaryReader`: fixed-size reads past the end are
+//!   "Image is too small.", `Seek` and `ReadBytes` past the end are "Image is
+//!   either too small or contains an invalid byte offset or count."; the
+//!   DOS/COFF/optional headers, section table, CLI header and
+//!   `CalculateMetadataLocation`.
+//! * The `MetadataReader` constructor: metadata root, stream headers (no name
+//!   length limit, `TryAlign(4)` and at least one byte left),
+//!   `InitializeStreamReaders` (only the streams it knows, `#US` reporting the
+//!   Blob message, `GetMemoryBlockAt` bounds as "Read out of bounds."), the
+//!   `#~`/`#-` table header (unknown tables, illegal tables in a compressed
+//!   stream, row counts), each table's block in turn, and a Module table with
+//!   at least one row.
+//! * `IsAssembly`, the Assembly row's name reference (`PeekHeapReference`) and
+//!   `GetString` over the `#Strings` heap with its trailing padding trimmed.
+//!
+//! Not modelled: Windows Runtime metadata projections (a version string with
+//! `WindowsRuntime`), the standalone `#Pdb` stream's contents beyond its
+//! bounds, and the `MetadataTableNotSorted` check for tables whose header
+//! does not declare them sorted (compilers always declare them). Pure, no
+//! `unsafe`.
 
 /// Why the bytes were rejected. `BadImage` is a `BadImageFormatException`
-/// from `System.Reflection.Metadata`; `NotManaged` and `NoAssembly` are the
-/// two `InvalidDataException`s `Validate` throws. All three are caught by the
-/// callers the same way; only the message text differs.
+/// with its message and `Overflow` the `OverflowException` a negative stream
+/// count causes (`new StreamHeader[count]`), which `Validate`'s callers do
+/// not catch. `NotManaged` and `NoAssembly` are the two
+/// `InvalidDataException`s `Validate` throws.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClrError {
-    BadImage(&'static str),
+    BadImage(String),
+    Overflow,
     NotManaged,
     NoAssembly,
 }
 
 type R<T> = Result<T, ClrError>;
 
-fn bad<T>(msg: &'static str) -> R<T> {
-    Err(ClrError::BadImage(msg))
+fn bad<T>(msg: impl Into<String>) -> R<T> {
+    Err(ClrError::BadImage(msg.into()))
 }
 
-struct Reader<'a> {
+const IMAGE_TOO_SMALL: &str = "Image is too small.";
+const IMAGE_TOO_SMALL_OR_INVALID: &str = "Image is either too small or contains an invalid byte offset or count.";
+const OUT_OF_BOUNDS: &str = "Read out of bounds.";
+
+/// `PEBinaryReader` over the whole file.
+struct PeReader<'a> {
     d: &'a [u8],
-    pos: usize,
+    pos: u64,
 }
 
-impl<'a> Reader<'a> {
-    fn at(d: &'a [u8], pos: usize) -> Self {
-        Reader { d, pos }
-    }
-    fn take(&mut self, n: usize) -> R<&'a [u8]> {
-        let end = self.pos.checked_add(n).filter(|&e| e <= self.d.len());
-        match end {
-            Some(e) => {
-                let s = &self.d[self.pos..e];
-                self.pos = e;
-                Ok(s)
-            }
-            None => bad("Image is too small."),
+impl<'a> PeReader<'a> {
+    /// `CheckBounds(uint count)`: the fixed-size reads.
+    fn fixed(&mut self, n: u64) -> R<&'a [u8]> {
+        if self.pos + n > self.d.len() as u64 {
+            return bad(IMAGE_TOO_SMALL);
         }
+        let s = &self.d[self.pos as usize..(self.pos + n) as usize];
+        self.pos += n;
+        Ok(s)
     }
-    fn u8(&mut self) -> R<u8> {
-        Ok(self.take(1)?[0])
+    /// `ReadBytes(count)`: `CheckBounds(position, count)`.
+    fn bytes(&mut self, n: i32) -> R<&'a [u8]> {
+        if self.pos + u64::from(n as u32) > self.d.len() as u64 {
+            return bad(IMAGE_TOO_SMALL_OR_INVALID);
+        }
+        let s = &self.d[self.pos as usize..self.pos as usize + n as usize];
+        self.pos += n as u64;
+        Ok(s)
+    }
+    /// `Seek(offset)`: `CheckBounds(0, offset)`.
+    fn seek(&mut self, offset: i32) -> R<()> {
+        if u64::from(offset as u32) > self.d.len() as u64 {
+            return bad(IMAGE_TOO_SMALL_OR_INVALID);
+        }
+        self.pos = u64::from(offset as u32);
+        Ok(())
     }
     fn u16(&mut self) -> R<u16> {
-        let b = self.take(2)?;
+        let b = self.fixed(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
     fn u32(&mut self) -> R<u32> {
-        let b = self.take(4)?;
+        let b = self.fixed(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-    }
-    fn u64(&mut self) -> R<u64> {
-        let b = self.take(8)?;
-        let mut a = [0u8; 8];
-        a.copy_from_slice(b);
-        Ok(u64::from_le_bytes(a))
     }
 }
 
 #[derive(Clone, Copy)]
 struct Section {
-    virtual_size: u32,
-    virtual_address: u32,
-    pointer_to_raw_data: u32,
+    virtual_size: i32,
+    virtual_address: i32,
+    size_of_raw_data: i32,
+    pointer_to_raw_data: i32,
 }
 
 /// Returns the assembly's simple name when `bytes` passes every check.
 pub fn validate_managed_assembly(bytes: &[u8]) -> Result<String, ClrError> {
-    let (start, size) = metadata_block(bytes)?;
-    if size == 0 {
+    let Some((start, size)) = metadata_block(bytes)? else {
         return Err(ClrError::NotManaged);
-    }
+    };
     let block = &bytes[start..start + size];
     let tables = MetadataTables::read(block)?;
     // `MetadataReader.IsAssembly`: the Assembly table has rows; the
@@ -97,15 +125,203 @@ pub fn validate_managed_assembly(bytes: &[u8]) -> Result<String, ClrError> {
     Ok(name)
 }
 
-/// `PEHeaders`: returns the metadata block's file offset and size. A size of
-/// zero means "no CLI header" (`HasMetadata == false`).
-fn metadata_block(bytes: &[u8]) -> R<(usize, usize)> {
-    let mut r = Reader::at(bytes, 0);
+/// How `Assembly.LoadFrom` (the CoreCLR loader, not System.Reflection.Metadata)
+/// rejects a file, approximated from the same checks: a PE problem or a
+/// missing CLI header is "Bad IL format", a metadata root with an unsupported
+/// version is `CLDB_E_FILE_OLDVER`, any other metadata problem
+/// `CLDB_E_FILE_CORRUPT`. CoreCLR's own PE and metadata validation is
+/// stricter in places this does not model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LoadFromError {
+    BadIlFormat,
+    OldVersion,
+    Corrupt,
+}
+
+impl LoadFromError {
+    /// The `BadImageFormatException` message for the file at `path`.
+    pub fn message(self, path: &str) -> String {
+        match self {
+            LoadFromError::BadIlFormat => format!("Bad IL format. The format of the file '{path}' is invalid."),
+            LoadFromError::OldVersion => "Old version error. (0x80131107)".to_string(),
+            LoadFromError::Corrupt => "File is corrupt. (0x8013110E)".to_string(),
+        }
+    }
+}
+
+/// `Assembly.LoadFrom` acceptance of `bytes` (see [`LoadFromError`]).
+pub fn load_from_check(bytes: &[u8]) -> Result<(), LoadFromError> {
+    let (start, size) = match metadata_block(bytes) {
+        Ok(Some(span)) => span,
+        _ => return Err(LoadFromError::BadIlFormat),
+    };
+    // CoreCLR maps the image: every section's raw data must be in the file.
+    if !sections_in_file(bytes) {
+        return Err(LoadFromError::BadIlFormat);
+    }
+    let block = &bytes[start..start + size];
+    if block.len() >= 8 && block[..4] == 0x424A_5342u32.to_le_bytes() {
+        let major = u16::from_le_bytes([block[4], block[5]]);
+        let minor = u16::from_le_bytes([block[6], block[7]]);
+        if (major, minor) != (1, 1) && (major, minor) != (0, 19) {
+            return Err(LoadFromError::OldVersion);
+        }
+    }
+    // The table stream's schema version (`CMiniMdSchema`): 2.0, or 1.x.
+    let mut in_tables = false;
+    let result = MetadataTables::read_phased(block, &mut in_tables);
+    if !in_tables {
+        // The metadata root and stream headers are part of CoreCLR's image check.
+        return Err(LoadFromError::BadIlFormat);
+    }
+    match result {
+        Ok(t) => {
+            let (major, minor) = (block[t.header_start + 4], block[t.header_start + 5]);
+            if !matches!((major, minor), (2, 0) | (1, 0) | (1, 1)) {
+                return Err(LoadFromError::OldVersion);
+            }
+            if t.rows[ASSEMBLY] > 0 { Ok(()) } else { Err(LoadFromError::Corrupt) }
+        }
+        Err(_) => Err(LoadFromError::Corrupt),
+    }
+}
+
+/// Whether every section's raw data lies inside the file (`bytes` has
+/// already passed `metadata_block`).
+fn sections_in_file(bytes: &[u8]) -> bool {
+    let lfanew = u32::from_le_bytes([bytes[0x3C], bytes[0x3D], bytes[0x3E], bytes[0x3F]]) as usize;
+    let count = usize::from(u16::from_le_bytes([bytes[lfanew + 6], bytes[lfanew + 7]]));
+    let optional = usize::from(u16::from_le_bytes([bytes[lfanew + 20], bytes[lfanew + 21]]));
+    let first = lfanew + 24 + optional;
+    (0..count).all(|i| {
+        let at = first + i * 40;
+        let Some(h) = bytes.get(at..at + 40) else { return false };
+        let raw = u64::from(u32::from_le_bytes([h[16], h[17], h[18], h[19]]));
+        let pointer = u64::from(u32::from_le_bytes([h[20], h[21], h[22], h[23]]));
+        raw == 0 || pointer + raw <= bytes.len() as u64
+    })
+}
+
+/// `AssemblyName.FullName` of the assembly definition:
+/// `Name, Version=a.b.c.d, Culture=neutral|xx, PublicKeyToken=null|hex`.
+pub fn assembly_display_name(bytes: &[u8]) -> Option<String> {
+    let (start, size) = metadata_block(bytes).ok()??;
+    let block = &bytes[start..start + size];
+    let t = MetadataTables::read(block).ok()?;
+    if t.rows[ASSEMBLY] == 0 {
+        return None;
+    }
+    let mut offset = t.tables_start;
+    for table in 0..ASSEMBLY {
+        offset += t.rows[table] as usize * t.row_size(table);
+    }
+    let row = block.get(offset..offset + t.row_size(ASSEMBLY))?;
+    let u16_at = |o: usize| u16::from_le_bytes([row[o], row[o + 1]]);
+    let index = |o: usize, w: usize| if w == 4 { u32::from_le_bytes([row[o], row[o + 1], row[o + 2], row[o + 3]]) as usize } else { usize::from(u16_at(o)) };
+    let version = [u16_at(4), u16_at(6), u16_at(8), u16_at(10)];
+    let blob = index(16, t.blob_idx);
+    let name = t.string_at(block, index(16 + t.blob_idx, t.string_idx))?;
+    let culture = t.string_at(block, index(16 + t.blob_idx + t.string_idx, t.string_idx))?;
+    let key = t.blob_at(block, blob).unwrap_or_default();
+    let token = if key.is_empty() {
+        "null".to_string()
+    } else {
+        let digest = sha1(&key);
+        digest[12..].iter().rev().map(|b| format!("{b:02x}")).collect()
+    };
+    let culture = if culture.is_empty() { "neutral".to_string() } else { culture };
+    Some(format!(
+        "{name}, Version={}.{}.{}.{}, Culture={culture}, PublicKeyToken={token}",
+        version[0], version[1], version[2], version[3]
+    ))
+}
+
+/// Whether the assembly defines the top-level type `namespace.name`
+/// (`Assembly.GetType` without nested types), or `None` when the metadata
+/// cannot be read.
+pub fn defines_type(bytes: &[u8], namespace: &str, name: &str) -> Option<bool> {
+    let (start, size) = metadata_block(bytes).ok()??;
+    let block = &bytes[start..start + size];
+    let t = MetadataTables::read(block).ok()?;
+    let table_offset = |table: usize| -> usize {
+        t.tables_start + (0..table).map(|i| t.rows[i] as usize * t.row_size(i)).sum::<usize>()
+    };
+    let read = |at: usize, width: usize| -> Option<usize> {
+        let b = block.get(at..at + width)?;
+        Some(if width == 4 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize } else { usize::from(u16::from_le_bytes([b[0], b[1]])) })
+    };
+    // NestedClass rows: (NestedClass, EnclosingClass), both TypeDef references.
+    let nested_ref = t.reference_size(0x29, TYPE_DEF);
+    let nested_at = table_offset(0x29);
+    let mut nested = Vec::new();
+    for row in 0..t.rows[0x29] as usize {
+        nested.push(read(nested_at + row * t.row_size(0x29), nested_ref)?);
+    }
+    let type_at = table_offset(TYPE_DEF);
+    for row in 0..t.rows[TYPE_DEF] as usize {
+        let at = type_at + row * t.row_size(TYPE_DEF);
+        let type_name = t.string_at(block, read(at + 4, t.string_idx)?)?;
+        let type_namespace = t.string_at(block, read(at + 4 + t.string_idx, t.string_idx)?)?;
+        if type_name == name && type_namespace == namespace && !nested.contains(&(row + 1)) {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+/// SHA-1 (FIPS 180-4), for the public key token.
+fn sha1(data: &[u8]) -> [u8; 20] {
+    let mut h: [u32; 5] = [0x6745_2301, 0xEFCD_AB89, 0x98BA_DCFE, 0x1032_5476, 0xC3D2_E1F0];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    for chunk in msg.chunks(64) {
+        let mut w = [0u32; 80];
+        for i in 0..16 {
+            w[i] = u32::from_be_bytes([chunk[4 * i], chunk[4 * i + 1], chunk[4 * i + 2], chunk[4 * i + 3]]);
+        }
+        for i in 16..80 {
+            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e) = (h[0], h[1], h[2], h[3], h[4]);
+        for (i, &wi) in w.iter().enumerate() {
+            let (f, k) = match i {
+                0..=19 => ((b & c) | (!b & d), 0x5A82_7999),
+                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1),
+                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
+                _ => (b ^ c ^ d, 0xCA62_C1D6),
+            };
+            let temp = a.rotate_left(5).wrapping_add(f).wrapping_add(e).wrapping_add(k).wrapping_add(wi);
+            e = d;
+            d = c;
+            c = b.rotate_left(30);
+            b = a;
+            a = temp;
+        }
+        for (x, y) in h.iter_mut().zip([a, b, c, d, e]) {
+            *x = x.wrapping_add(y);
+        }
+    }
+    let mut out = [0u8; 20];
+    for (i, v) in h.iter().enumerate() {
+        out[4 * i..4 * i + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+/// `PEHeaders`, `HasMetadata` and `CorHeader`: the metadata block's file
+/// offset and size, or `None` when there is no metadata or no CLI header.
+fn metadata_block(bytes: &[u8]) -> R<Option<(usize, usize)>> {
+    let mut r = PeReader { d: bytes, pos: 0 };
+    let image = bytes.len() as i64;
     // SkipDosHeader.
     let dos = r.u16()?;
     let coff_only = if dos != 0x5A4D {
         if dos != 0 || r.u16()? != 0xFFFF {
-            r.pos = 0;
+            r.seek(0)?;
             true
         } else {
             return bad("Unknown file format.");
@@ -114,12 +330,9 @@ fn metadata_block(bytes: &[u8]) -> R<(usize, usize)> {
         false
     };
     if !coff_only {
-        r.pos = 0x3C;
+        r.seek(0x3C)?;
         let nt = r.u32()? as i32;
-        if nt < 0 {
-            return bad("Invalid PE signature.");
-        }
-        r.pos = nt as usize;
+        r.seek(nt)?;
         if r.u32()? != 0x0000_4550 {
             return bad("Invalid PE signature.");
         }
@@ -127,110 +340,99 @@ fn metadata_block(bytes: &[u8]) -> R<(usize, usize)> {
     // CoffHeader.
     let _machine = r.u16()?;
     let number_of_sections = r.u16()? as i16;
-    r.take(12)?; // TimeDateStamp, PointerToSymbolTable, NumberOfSymbols
+    r.fixed(12)?; // TimeDateStamp, PointerToSymbolTable, NumberOfSymbols
     let _size_of_optional_header = r.u16()?;
     let _characteristics = r.u16()?;
-    if coff_only {
-        // COFF object: section headers follow the COFF header; metadata, if
-        // any, is the `.cormeta` section (`CalculateMetadataLocation`).
-        if number_of_sections < 0 {
-            return bad("Invalid number of sections in declared in PE header.");
-        }
-        let mut cormeta = None;
-        for _ in 0..number_of_sections {
-            let name = r.take(8)?;
-            r.take(8)?; // VirtualSize, VirtualAddress
-            let size_of_raw = r.u32()? as i32;
-            let pointer = r.u32()? as i32;
-            r.take(16)?;
-            if cormeta.is_none() && name == b".cormeta" {
-                cormeta = Some((pointer, size_of_raw));
-            }
-        }
-        let Some((start, size)) = cormeta else { return Ok((0, 0)) };
-        let image = bytes.len() as i64;
-        if start < 0 || i64::from(start) >= image || size <= 0 || i64::from(start) > image - i64::from(size) {
-            return bad("Invalid metadata section span.");
-        }
-        return Ok((start as usize, size as usize));
-    }
     // PEHeader: read field by field, as its constructor does (fixed layout,
     // all 16 directories, independent of SizeOfOptionalHeader).
-    let magic = r.u16()?;
-    let pe32_plus = match magic {
-        0x10B => false,
-        0x20B => true,
-        _ => return bad("Unknown PE Magic value."),
-    };
-    r.take(2 + 4 * 5)?; // linker versions, code/data sizes, entry point, BaseOfCode
-    if !pe32_plus {
-        r.take(4)?; // BaseOfData
-    }
-    r.take(if pe32_plus { 8 } else { 4 })?; // ImageBase
-    r.take(4 * 2 + 2 * 6 + 4 * 4 + 2 * 2)?; // alignments .. DllCharacteristics
-    r.take(if pe32_plus { 32 } else { 16 })?; // stack/heap reserve/commit
-    r.take(4)?; // LoaderFlags
-    let _rva_count = r.u32()?;
-    let mut dirs = [(0u32, 0u32); 16];
-    for d in dirs.iter_mut() {
-        *d = (r.u32()?, r.u32()?);
+    let mut dirs = [(0i32, 0i32); 16];
+    if !coff_only {
+        let magic = r.u16()?;
+        let pe32_plus = match magic {
+            0x10B => false,
+            0x20B => true,
+            _ => return bad("Unknown PE Magic value."),
+        };
+        r.fixed(2 + 4 * 5)?; // linker versions, code/data sizes, entry point, BaseOfCode
+        if !pe32_plus {
+            r.fixed(4)?; // BaseOfData
+        }
+        r.fixed(if pe32_plus { 8 } else { 4 })?; // ImageBase
+        r.fixed(4 * 2 + 2 * 6 + 4 * 4 + 2 * 2)?; // alignments .. DllCharacteristics
+        r.fixed(if pe32_plus { 32 } else { 16 })?; // stack/heap reserve/commit
+        r.fixed(4)?; // LoaderFlags
+        let _rva_count = r.u32()?;
+        for d in dirs.iter_mut() {
+            *d = (r.u32()? as i32, r.u32()? as i32);
+        }
     }
     // ReadSectionHeaders.
     if number_of_sections < 0 {
-        return bad("Invalid number of sections in declared in PE header.");
+        return bad("Invalid number of sections declared in PE header.");
     }
     let mut sections = Vec::with_capacity(number_of_sections as usize);
+    let mut cormeta = None;
     for _ in 0..number_of_sections {
-        r.take(8)?; // Name
-        let virtual_size = r.u32()?;
-        let virtual_address = r.u32()?;
-        let _size_of_raw = r.u32()?;
-        let pointer_to_raw_data = r.u32()?;
-        r.take(16)?;
-        sections.push(Section { virtual_size, virtual_address, pointer_to_raw_data });
+        let name = r.bytes(8)?;
+        let virtual_size = r.u32()? as i32;
+        let virtual_address = r.u32()? as i32;
+        let size_of_raw_data = r.u32()? as i32;
+        let pointer_to_raw_data = r.u32()? as i32;
+        r.fixed(4 + 4 + 2 + 2 + 4)?;
+        let name_end = name.iter().position(|&b| b == 0).unwrap_or(8);
+        if cormeta.is_none() && &name[..name_end] == b".cormeta" {
+            cormeta = Some(sections.len());
+        }
+        sections.push(Section { virtual_size, virtual_address, size_of_raw_data, pointer_to_raw_data });
     }
 
-    // TryCalculateCorHeaderOffset.
+    // CalculateMetadataLocation; a COFF object never has a CorHeader.
+    let span = |start: i32, size: i32| -> R<()> {
+        if start < 0 || i64::from(start) >= image || size <= 0 || i64::from(start) > image - i64::from(size) {
+            return bad("Invalid metadata section span.");
+        }
+        Ok(())
+    };
+    if coff_only {
+        if let Some(i) = cormeta {
+            span(sections[i].pointer_to_raw_data, sections[i].size_of_raw_data)?;
+        }
+        return Ok(None);
+    }
+    // TryCalculateCorHeaderOffset, then the CorHeader.
     let (cor_rva, cor_size) = dirs[14];
     let Some(cor_offset) = directory_offset(&sections, cor_rva, cor_size)? else {
-        return Ok((0, 0));
+        return Ok(None);
     };
     if cor_size < 72 {
         return bad("Invalid COR header size.");
     }
-    // CorHeader: cb, major, minor, then the metadata directory.
-    let mut c = Reader::at(bytes, cor_offset);
-    c.take(4 + 2 + 2)?;
-    let md_rva = c.u32()?;
-    let md_size = c.u32()?;
-    c.take(72 - 16)?;
-
-    // CalculateMetadataLocation.
+    r.seek(cor_offset)?;
+    r.fixed(8)?; // cb, major, minor
+    let md_rva = r.u32()? as i32;
+    let md_size = r.u32()? as i32;
+    r.fixed(72 - 16)?;
     let Some(start) = directory_offset(&sections, md_rva, md_size)? else {
         return bad("Missing data directory.");
     };
-    let size = md_size as i32;
-    let image = bytes.len() as i64;
-    if (start as i64) >= image || size <= 0 || start as i64 > image - i64::from(size) {
-        return bad("Invalid metadata section span.");
-    }
-    Ok((start, size as usize))
+    span(start, md_size)?;
+    Ok(Some((start as usize, md_size as usize)))
 }
 
-/// `PEHeaders.TryGetDirectoryOffset(..., canCrossSectionBoundary: false)`.
-fn directory_offset(sections: &[Section], rva: u32, size: u32) -> R<Option<usize>> {
-    let rva = rva as i32;
-    let Some(s) = sections.iter().find(|s| {
-        let va = s.virtual_address as i32;
-        rva >= va && (rva as i64) < va as i64 + s.virtual_size as i32 as i64
-    }) else {
+/// `PEHeaders.TryGetDirectoryOffset(..., canCrossSectionBoundary: false)`, in
+/// `int` arithmetic.
+fn directory_offset(sections: &[Section], rva: i32, size: i32) -> R<Option<i32>> {
+    let Some(s) = sections
+        .iter()
+        .find(|s| s.virtual_address <= rva && rva < s.virtual_address.wrapping_add(s.virtual_size))
+    else {
         return Ok(None);
     };
-    let relative = rva as i64 - s.virtual_address as i32 as i64;
-    if size as i32 as i64 > s.virtual_size as i32 as i64 - relative {
+    let relative = rva.wrapping_sub(s.virtual_address);
+    if size > s.virtual_size.wrapping_sub(relative) {
         return bad("Section too small.");
     }
-    Ok(Some((s.pointer_to_raw_data as i32 as i64 + relative) as usize))
+    Ok(Some(s.pointer_to_raw_data.wrapping_add(relative)))
 }
 
 // Table numbers used below.
@@ -263,19 +465,6 @@ const LOCAL_CONSTANT: usize = 0x34;
 const IMPORT_SCOPE: usize = 0x35;
 const TABLE_COUNT: usize = 0x38;
 
-/// Tables `System.Reflection.Metadata` knows: 0x00..0x2C and the portable
-/// PDB tables 0x30..0x37. Any other bit is "unknown tables present".
-const VALID_TABLES: u64 = ((1u64 << 0x2D) - 1) | (0xFFu64 << 0x30);
-
-struct MetadataTables {
-    rows: [u32; TABLE_COUNT],
-    tables_start: usize,
-    string_idx: usize,
-    guid_idx: usize,
-    blob_idx: usize,
-    strings: (usize, usize),
-}
-
 /// A column of a table row.
 #[derive(Clone, Copy)]
 enum Col {
@@ -284,6 +473,9 @@ enum Col {
     Guid,
     Blob,
     Table(usize),
+    /// A list column of a table that may have a pointer table (`ptr`):
+    /// large when the pointer table's references are large.
+    List(usize, usize),
     Coded(u32, &'static [usize]),
 }
 
@@ -325,11 +517,11 @@ fn schema(table: usize) -> &'static [Col] {
     match table {
         0x00 => &[Fixed(2), Str, Guid, Guid, Guid],
         0x01 => &[RESOLUTION_SCOPE, Str, Str],
-        0x02 => &[Fixed(4), Str, Str, TYPE_DEF_OR_REF, Table(FIELD), Table(METHOD_DEF)],
+        0x02 => &[Fixed(4), Str, Str, TYPE_DEF_OR_REF, List(0x03, FIELD), List(0x05, METHOD_DEF)],
         0x03 => &[Table(FIELD)],
         0x04 => &[Fixed(2), Str, Blob],
         0x05 => &[Table(METHOD_DEF)],
-        0x06 => &[Fixed(4), Fixed(2), Fixed(2), Str, Blob, Table(PARAM)],
+        0x06 => &[Fixed(4), Fixed(2), Fixed(2), Str, Blob, List(0x07, PARAM)],
         0x07 => &[Table(PARAM)],
         0x08 => &[Fixed(2), Fixed(2), Str],
         0x09 => &[Table(TYPE_DEF), TYPE_DEF_OR_REF],
@@ -341,10 +533,10 @@ fn schema(table: usize) -> &'static [Col] {
         0x0F => &[Fixed(2), Fixed(4), Table(TYPE_DEF)],
         0x10 => &[Fixed(4), Table(FIELD)],
         0x11 => &[Blob],
-        0x12 => &[Table(TYPE_DEF), Table(EVENT)],
+        0x12 => &[Table(TYPE_DEF), List(0x13, EVENT)],
         0x13 => &[Table(EVENT)],
         0x14 => &[Fixed(2), Str, TYPE_DEF_OR_REF],
-        0x15 => &[Table(TYPE_DEF), Table(PROPERTY)],
+        0x15 => &[Table(TYPE_DEF), List(0x16, PROPERTY)],
         0x16 => &[Table(PROPERTY)],
         0x17 => &[Fixed(2), Str, Blob],
         0x18 => &[Fixed(2), Table(METHOD_DEF), HAS_SEMANTICS],
@@ -380,93 +572,222 @@ fn schema(table: usize) -> &'static [Col] {
     }
 }
 
+/// `TableMask.TypeSystemTables | TableMask.DebugTables` (.NET 8): 0x00..0x2C
+/// without AssemblyProcessor, AssemblyOS, AssemblyRefProcessor and
+/// AssemblyRefOS (0x21, 0x22, 0x24, 0x25), and the portable PDB tables.
+const VALID_TABLES: u64 = 0x0000_1FC9_FFFF_FFFF | 0x00FF_0000_0000_0000;
+/// `TableMask.PtrTables | TableMask.EnCMap`: not allowed in a `#~` stream.
+const COMPRESSED_ILLEGAL: u64 = (1 << 0x03) | (1 << 0x05) | (1 << 0x07) | (1 << 0x13) | (1 << 0x16) | (1 << 0x1F);
+
+struct MetadataTables {
+    rows: [u32; 64],
+    tables_start: usize,
+    string_idx: usize,
+    guid_idx: usize,
+    blob_idx: usize,
+    minimal_delta: bool,
+    /// Row counts of the type-system tables a standalone `#Pdb` stream refers to.
+    external: Option<[u32; 64]>,
+    /// The `#Strings` heap after `StringHeap.TrimEnd`.
+    strings: (usize, usize),
+    /// The `#Blob` heap.
+    blobs: (usize, usize),
+    /// Offset of the table stream header in the block.
+    header_start: usize,
+}
+
+/// `TableMask.ValidPortablePdbExternalTables`.
+const VALID_PDB_EXTERNAL_TABLES: u64 = 0x0000_1FC9_3FB7_FF57;
+
+/// `ReadMetadataTableRowCounts`.
+fn read_row_counts(r: &mut BlobReader<'_>, present: u64) -> R<[u32; 64]> {
+    let mut rows = [0u32; 64];
+    for (i, row) in rows.iter_mut().enumerate() {
+        if present & (1u64 << i) != 0 {
+            if r.remaining() < 4 {
+                return bad("Table row count space to small.");
+            }
+            let n = r.u32()?;
+            if n > 0x00FF_FFFF {
+                return bad(format!("Invalid row count: {n}"));
+            }
+            *row = n;
+        }
+    }
+    Ok(rows)
+}
+
+/// `BlobReader` over the metadata block.
+struct BlobReader<'a> {
+    d: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BlobReader<'a> {
+    fn remaining(&self) -> usize {
+        self.d.len() - self.pos
+    }
+    fn take(&mut self, n: usize) -> R<&'a [u8]> {
+        if n > self.remaining() {
+            return bad(OUT_OF_BOUNDS);
+        }
+        let s = &self.d[self.pos..self.pos + n];
+        self.pos += n;
+        Ok(s)
+    }
+    fn u8(&mut self) -> R<u8> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> R<u16> {
+        let b = self.take(2)?;
+        Ok(u16::from_le_bytes([b[0], b[1]]))
+    }
+    fn u32(&mut self) -> R<u32> {
+        let b = self.take(4)?;
+        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    }
+    fn u64(&mut self) -> R<u64> {
+        let b = self.take(8)?;
+        let mut a = [0u8; 8];
+        a.copy_from_slice(b);
+        Ok(u64::from_le_bytes(a))
+    }
+}
+
+/// `MemoryBlock.GetMemoryBlockAt(offset, length)` bounds:
+/// `(uint)offset + (uint)length > Length` is "Read out of bounds.".
+fn check_bounds(len: usize, offset: i32, length: i32) -> R<()> {
+    if u64::from(offset as u32) + u64::from(length as u32) > len as u64 {
+        return bad(OUT_OF_BOUNDS);
+    }
+    Ok(())
+}
+
 impl MetadataTables {
-    /// The `MetadataReader` constructor's header, stream and table checks.
+    /// The `MetadataReader` constructor.
     fn read(block: &[u8]) -> R<MetadataTables> {
+        Self::read_phased(block, &mut false)
+    }
+
+    /// [`read`](Self::read); `in_tables` is set once the metadata root and
+    /// stream headers have been read and the table stream header is next.
+    fn read_phased(block: &[u8], in_tables: &mut bool) -> R<MetadataTables> {
         // ReadMetadataHeader.
-        if block.len() < 16 {
+        let mut r = BlobReader { d: block, pos: 0 };
+        if r.remaining() < 16 {
             return bad("Metadata header too small.");
         }
-        let mut r = Reader::at(block, 0);
         if r.u32()? != 0x424A_5342 {
             return bad("Invalid COR20 header signature.");
         }
         r.take(2 + 2 + 4)?; // major, minor, reserved
         let version_len = r.u32()? as i32;
-        if version_len < 0 || (block.len() - r.pos) < version_len as usize {
+        if (r.remaining() as i64) < i64::from(version_len) {
             return bad("Not enough space for version string.");
         }
-        r.take(version_len as usize)?;
+        check_bounds(block.len(), r.pos as i32, version_len)?;
+        r.pos += version_len as usize;
 
         // ReadStreamHeaders.
-        if block.len() - r.pos < 4 {
-            return bad("Metadata header too small.");
-        }
         let _flags = r.u16()?;
         let stream_count = r.u16()? as i16;
-        let mut tables: Option<(usize, usize)> = None;
-        let mut strings: Option<(usize, usize)> = None;
-        for _ in 0..stream_count.max(0) {
-            if block.len() - r.pos < 8 {
+        if stream_count < 0 {
+            return Err(ClrError::Overflow);
+        }
+        let mut headers: Vec<(u32, i32, &[u8])> = Vec::new();
+        for _ in 0..stream_count {
+            if r.remaining() < 8 {
                 return bad("Stream header too small.");
             }
             let offset = r.u32()?;
-            let size = r.u32()?;
-            // Name: NUL-terminated, at most 32 bytes, padded to 4.
-            let name_start = r.pos;
-            let mut name_end = None;
-            for i in 0..32 {
-                match block.get(name_start + i) {
-                    Some(0) => {
-                        name_end = Some(name_start + i);
-                        break;
-                    }
-                    Some(_) => {}
-                    None => return bad("Not enough space for stream header name."),
-                }
-            }
-            let Some(name_end) = name_end else {
-                return bad("Not enough space for stream header name.");
-            };
-            let name = &block[name_start..name_end];
-            r.pos = (name_end + 1 + 3) & !3;
-            if r.pos > block.len() {
+            let size = r.u32()? as i32;
+            // `ReadUtf8NullTerminated`: up to the NUL or the end of the block.
+            let rest = &block[r.pos..];
+            let end = rest.iter().position(|&b| b == 0);
+            let name = &rest[..end.unwrap_or(rest.len())];
+            r.pos += name.len() + usize::from(end.is_some());
+            // `TryAlign(4)` and at least one byte left.
+            let pad = (4 - r.pos % 4) % 4;
+            if pad > r.remaining() || r.remaining() - pad == 0 {
                 return bad("Not enough space for stream header name.");
             }
-            // `InitializeStreamReaders` checks the span of the streams it
-            // uses; other stream headers are skipped.
-            let (what, used): (&'static str, bool) = match name {
-                b"#Strings" => ("Not enough space for String stream.", true),
-                b"#US" => ("Not enough space for UserString stream.", true),
-                b"#Blob" => ("Not enough space for Blob stream.", true),
-                b"#GUID" => ("Not enough space for GUID stream.", true),
-                b"#~" | b"#-" => ("Not enough space for Metadata stream.", true),
-                b"#JTD" | b"#Pdb" => ("Stream header too small.", true),
-                _ => ("", false),
+            r.pos += pad;
+            headers.push((offset, size, name));
+        }
+
+        // InitializeStreamReaders: the streams it knows, in order; a later
+        // stream of the same name replaces an earlier one.
+        let mut tables: Option<(usize, usize, bool)> = None;
+        let mut pdb: Option<(usize, usize)> = None;
+        let mut strings: Option<(usize, usize)> = None;
+        let mut blobs: Option<(usize, usize)> = None;
+        let mut minimal_delta = false;
+        for &(offset, size, name) in &headers {
+            let message = match name {
+                b"#Strings" => "Not enough space for String stream.",
+                b"#Blob" | b"#US" => "Not enough space for Blob stream.",
+                b"#GUID" => "Not enough space for GUID stream.",
+                b"#~" | b"#-" | b"#JTD" | b"#Pdb" => "Not enough space for Metadata stream.",
+                _ => continue,
             };
-            if !used {
-                continue;
+            if (block.len() as i64) < i64::from(offset) + i64::from(size) {
+                return bad(message);
             }
-            if offset as usize > block.len() || size as usize > block.len() - offset as usize {
-                return bad(what);
+            if name != b"#JTD" {
+                check_bounds(block.len(), offset as i32, size)?;
             }
             let span = (offset as usize, size as usize);
             match name {
                 b"#Strings" => strings = Some(span),
-                b"#~" | b"#-" => tables = Some(span),
+                b"#Blob" => blobs = Some(span),
+                b"#~" => tables = Some((span.0, span.1, true)),
+                b"#-" => tables = Some((span.0, span.1, false)),
+                b"#JTD" => minimal_delta = true,
+                b"#Pdb" => pdb = Some(span),
                 _ => {}
             }
         }
-        let Some((t_start, t_size)) = tables else {
-            return bad("Metadata table stream missing.");
+        if minimal_delta && !matches!(tables, Some((_, _, false))) {
+            return bad("Invalid Metadata stream format.");
+        }
+        // `StringHeap.TrimEnd`: drop the zero padding after the last string,
+        // keeping one terminator.
+        let strings = strings.map_or((0, 0), |(s, n)| {
+            let heap = &block[s..s + n];
+            match heap.iter().rposition(|&b| b != 0) {
+                Some(i) if i + 1 < n => (s, i + 2),
+                Some(_) => (s, n),
+                None if n == 0 => (s, 0),
+                None => (s, 1),
+            }
+        });
+
+        // ReadStandalonePortablePdbStream.
+        let external = match pdb {
+            Some((p_start, p_size)) if p_size > 0 => {
+                let mut p = BlobReader { d: &block[p_start..p_start + p_size], pos: 0 };
+                p.take(20)?; // PDB id
+                let entry_point = p.u32()?;
+                if entry_point != 0 && (entry_point & 0xFF00_0000 != 0x0600_0000 || entry_point & 0x00FF_FFFF == 0) {
+                    // SR.InvalidEntryPointToken is "0x{0:8X}": "8X" is a custom format of two literals.
+                    return bad("Invalid entry point token: 0x8X");
+                }
+                let mask = p.u64()?;
+                if mask & !VALID_PDB_EXTERNAL_TABLES != 0 {
+                    return bad(format!("Unknown tables: 0x{mask:016x}."));
+                }
+                Some(read_row_counts(&mut p, mask)?)
+            }
+            _ => None,
         };
-        let strings = strings.unwrap_or((0, 0));
 
         // ReadMetadataTableHeader.
-        if t_size < 24 {
+        *in_tables = true;
+        let (t_start, t_size, compressed) = tables.unwrap_or((0, 0, false));
+        let mut t = BlobReader { d: &block[t_start..t_start + t_size], pos: 0 };
+        if t.remaining() < 24 {
             return bad("Metadata table header too small.");
         }
-        let mut t = Reader::at(&block[..t_start + t_size], t_start);
         t.take(4)?; // reserved
         t.take(2)?; // major, minor
         let heap_sizes = t.u8()?;
@@ -474,56 +795,102 @@ impl MetadataTables {
         let present = t.u64()?;
         let _sorted = t.u64()?;
         if present & !VALID_TABLES != 0 {
-            return bad("Unknown tables present.");
+            return bad(format!("Unknown tables: 0x{present:016x}."));
         }
-        let mut rows = [0u32; TABLE_COUNT];
-        for (i, row) in rows.iter_mut().enumerate() {
-            if present & (1u64 << i) != 0 {
-                let n = t.u32()?;
-                if n > 0x00FF_FFFF {
-                    return bad("Invalid row count.");
-                }
-                *row = n;
-            }
+        if compressed && present & COMPRESSED_ILLEGAL != 0 {
+            return bad("Illegal tables in compressed metadata stream.");
         }
+        let rows = read_row_counts(&mut t, present)?;
         if heap_sizes & 0x40 != 0 {
             t.u32()?; // extra data
         }
-        let tables_start = t.pos;
         let md = MetadataTables {
             rows,
-            tables_start,
+            tables_start: t_start + t.pos,
             string_idx: if heap_sizes & 0x01 != 0 { 4 } else { 2 },
             guid_idx: if heap_sizes & 0x02 != 0 { 4 } else { 2 },
             blob_idx: if heap_sizes & 0x04 != 0 { 4 } else { 2 },
+            minimal_delta,
+            external,
             strings,
+            blobs: blobs.unwrap_or((0, 0)),
+            header_start: t_start,
         };
-        let mut required: u64 = 0;
+        // InitializeTableReaders: each table's block in turn.
+        let available = t.remaining();
+        let mut offset: i32 = 0;
         for table in 0..TABLE_COUNT {
-            required += u64::from(md.rows[table]) * md.row_size(table) as u64;
+            let length = (md.row_size(table) as i32).wrapping_mul(md.rows[table] as i32);
+            check_bounds(available, offset, length)?;
+            offset = offset.wrapping_add(length);
         }
-        if required > (t_start + t_size - tables_start) as u64 {
-            return bad("Metadata table stream too small.");
+        if md.external.is_none() && md.rows[MODULE] == 0 {
+            return bad("Invalid number of rows of Module table: 0.");
         }
         Ok(md)
     }
 
-    fn col_size(&self, col: Col) -> usize {
+    /// The row count used for references from `table`'s columns: debug
+    /// tables of a standalone PDB see the external type-system counts
+    /// (`CombineRowCounts`).
+    fn count(&self, from: usize, table: usize) -> u32 {
+        match &self.external {
+            Some(ext) if from >= DOCUMENT && table < DOCUMENT => ext[table],
+            _ => self.rows[table],
+        }
+    }
+
+    /// `GetReferenceSize`.
+    fn reference_size(&self, from: usize, table: usize) -> usize {
+        if self.count(from, table) < 0x10000 && !self.minimal_delta { 2 } else { 4 }
+    }
+
+    fn col_size(&self, from: usize, col: Col) -> usize {
         match col {
             Col::Fixed(n) => n,
             Col::Str => self.string_idx,
             Col::Guid => self.guid_idx,
             Col::Blob => self.blob_idx,
-            Col::Table(t) => if self.rows[t] > 0xFFFF { 4 } else { 2 },
+            Col::Table(t) => self.reference_size(from, t),
+            Col::List(ptr, t) => {
+                if self.reference_size(from, ptr) > 2 { 4 } else { self.reference_size(from, t) }
+            }
             Col::Coded(bits, tables) => {
                 let limit = 1u32 << (16 - bits);
-                if tables.iter().any(|&t| self.rows[t] >= limit) { 4 } else { 2 }
+                if self.minimal_delta || tables.iter().any(|&t| self.count(from, t) >= limit) { 4 } else { 2 }
             }
         }
     }
 
     fn row_size(&self, table: usize) -> usize {
-        schema(table).iter().map(|&c| self.col_size(c)).sum()
+        schema(table).iter().map(|&c| self.col_size(table, c)).sum()
+    }
+
+    /// A `#Strings` entry by offset, or `None` outside the heap.
+    fn string_at(&self, block: &[u8], index: usize) -> Option<String> {
+        let (s_start, s_size) = self.strings;
+        if index > s_size {
+            return None;
+        }
+        let bytes = &block[s_start + index..s_start + s_size];
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+        Some(String::from_utf8_lossy(&bytes[..end]).into_owned())
+    }
+
+    /// A `#Blob` entry (compressed length prefix) by offset.
+    fn blob_at(&self, block: &[u8], index: usize) -> Option<Vec<u8>> {
+        let (b_start, b_size) = self.blobs;
+        let heap = block.get(b_start..b_start + b_size)?;
+        let first = *heap.get(index)?;
+        let (len, skip) = if first & 0x80 == 0 {
+            (usize::from(first), 1)
+        } else if first & 0xC0 == 0x80 {
+            ((usize::from(first & 0x3F) << 8) | usize::from(*heap.get(index + 1)?), 2)
+        } else {
+            let b = heap.get(index..index + 4)?;
+            ((usize::from(b[0] & 0x1F) << 24) | (usize::from(b[1]) << 16) | (usize::from(b[2]) << 8) | usize::from(b[3]), 4)
+        };
+        heap.get(index + skip..index + skip + len).map(<[u8]>::to_vec)
     }
 
     /// `GetString(GetAssemblyDefinition().Name)`.
@@ -534,17 +901,22 @@ impl MetadataTables {
         }
         // HashAlgId, version (4 x u16), Flags, PublicKey (blob) precede Name.
         offset += 4 + 8 + 4 + self.blob_idx;
-        let mut r = Reader::at(block, offset);
-        let index = if self.string_idx == 4 { r.u32()? as usize } else { r.u16()? as usize };
-        let (s_start, s_size) = self.strings;
-        if index >= s_size {
-            if index == 0 {
-                return Ok(String::new());
+        let index = if self.string_idx == 4 {
+            let v = u32::from_le_bytes([block[offset], block[offset + 1], block[offset + 2], block[offset + 3]]);
+            // `PeekHeapReference`: bits 29-31 are reserved.
+            if v & !0x1FFF_FFFF != 0 {
+                return bad("Row ID or heap offset is too large.");
             }
-            return bad("Read out of bounds.");
+            v as usize
+        } else {
+            usize::from(u16::from_le_bytes([block[offset], block[offset + 1]]))
+        };
+        // `PeekUtf8NullTerminated`: `CheckBounds(offset, 0)`.
+        let (s_start, s_size) = self.strings;
+        if index > s_size {
+            return bad(OUT_OF_BOUNDS);
         }
-        let heap = &block[s_start..s_start + s_size];
-        let bytes = &heap[index..];
+        let bytes = &block[s_start + index..s_start + s_size];
         let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
         Ok(String::from_utf8_lossy(&bytes[..end]).into_owned())
     }
@@ -674,5 +1046,41 @@ pub(crate) mod tests {
         assert!(matches!(validate_managed_assembly(&pe), Err(ClrError::BadImage(_))));
         let truncated = &managed_dll("X", 1)[..0x200 + 72 + 40];
         assert!(validate_managed_assembly(truncated).is_err());
+    }
+
+    /// Offset of the `#~` stream in [`managed_dll`]'s output.
+    fn tables_at(pe: &[u8]) -> usize {
+        let md = 0x200 + 72;
+        md + u32::from_le_bytes(pe[md + 32..md + 36].try_into().unwrap()) as usize
+    }
+
+    #[test]
+    fn system_reflection_metadata_messages() {
+        let bad = |m: &str| Err(ClrError::BadImage(m.to_string()));
+        let md = 0x200 + 72;
+        let mut pe = managed_dll("X", 1);
+        pe[md + 30..md + 32].copy_from_slice(&0x8000u16.to_le_bytes());
+        assert_eq!(validate_managed_assembly(&pe), Err(ClrError::Overflow));
+        let mut pe = managed_dll("X", 1);
+        let t = tables_at(&pe);
+        pe[t + 8 + 4] |= 0x02; // AssemblyProcessor (0x21)
+        assert_eq!(validate_managed_assembly(&pe), bad("Unknown tables: 0x0000000300000001."));
+        let mut pe = managed_dll("X", 1);
+        pe[t + 24..t + 28].copy_from_slice(&0x0100_0000u32.to_le_bytes());
+        assert_eq!(validate_managed_assembly(&pe), bad("Invalid row count: 16777216"));
+        let mut pe = managed_dll("X", 1);
+        pe[t + 24..t + 28].copy_from_slice(&0u32.to_le_bytes());
+        assert_eq!(validate_managed_assembly(&pe), bad("Invalid number of rows of Module table: 0."));
+        let mut pe = managed_dll("X", 1);
+        pe[t + 24..t + 28].copy_from_slice(&5000u32.to_le_bytes());
+        assert_eq!(validate_managed_assembly(&pe), bad("Read out of bounds."));
+        assert_eq!(validate_managed_assembly(b"M"), bad("Image is too small."));
+        assert_eq!(validate_managed_assembly(b"MZ"), bad("Image is either too small or contains an invalid byte offset or count."));
+        let mut pe = managed_dll("X", 1);
+        pe.truncate(0x7E);
+        assert_eq!(validate_managed_assembly(&pe), bad("Image is either too small or contains an invalid byte offset or count."));
+        let mut pe = managed_dll("X", 1);
+        pe[0x86..0x88].copy_from_slice(&0x8000u16.to_le_bytes());
+        assert_eq!(validate_managed_assembly(&pe), bad("Invalid number of sections declared in PE header."));
     }
 }

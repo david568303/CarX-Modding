@@ -417,15 +417,14 @@ fn configure_metadata_path(paths: &Paths) -> Result<(), BootError> {
 // RunDecoder / MetadataNormalizer.Decode
 // ---------------------------------------------------------------------------
 
-/// `Bootstrap.RunDecoder`: loads the adjacent Iced assembly (here: checks it
-/// is a managed assembly), then `MetadataNormalizer.Decode`.
+/// `Bootstrap.RunDecoder`: loads the adjacent Iced assembly (here: the
+/// acceptance check `Assembly.LoadFrom` applies, with its
+/// `BadImageFormatException` texts, see `clrmeta::load_from_check`), then
+/// `MetadataNormalizer.Decode`.
 pub fn run_decoder(paths: &Paths, product_version: &str, temporary: &Path, log: &mut Log<'_>) -> Result<(), BootError> {
     let iced = read(&paths.disassembler)?;
-    if crate::clrmeta::validate_managed_assembly(&iced).is_err() {
-        return Err(BootError::new(
-            "System.BadImageFormatException",
-            format!("Bad IL format. The format of the file '{}' is invalid.", paths.disassembler.display()),
-        ));
+    if let Err(e) = crate::clrmeta::load_from_check(&iced) {
+        return Err(BootError::new("System.BadImageFormatException", e.message(&paths.disassembler.display().to_string())));
     }
     decode(paths, product_version, temporary, log)
 }
