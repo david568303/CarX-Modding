@@ -22,6 +22,7 @@ mod proxy;
 mod proxy_exports;
 pub(crate) mod sysapi;
 mod win;
+pub(crate) mod winconfig;
 
 use std::path::PathBuf;
 use std::sync::OnceLock;

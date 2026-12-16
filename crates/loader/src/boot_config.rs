@@ -11,8 +11,9 @@ pub fn default_path(working_dir: &str, exe_stem: &str) -> String {
 }
 
 /// Returns `override_path` when `requested` names the default boot config, and
-/// `None` otherwise. `/` is treated as `\`, and the comparison ignores ASCII
-/// case, as the C code does.
+/// `None` otherwise. `/` is replaced with `\` and the paths are compared with
+/// `strcmpi` (`lstrcmpiW` on Windows, see [`eq_ci`]), as `create_file_hook`
+/// does.
 pub fn redirect(requested: &str, default: &str, override_path: &str) -> Option<String> {
     let normalised = normalise_separators(requested);
     if eq_ci(&normalised, default) {
