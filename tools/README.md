@@ -177,7 +177,7 @@ Do this in a copy of the game folder, not the only installation.
 the C loader and the C# metadata bootstrap. It uses the standard library and
 this workspace's crates only. External programs are run where the scripts ran
 them: `git`, `cargo` (Rust loader), the installed MSVC/CMake (Dobby) and dotnet
-SDK (Il2CppInterop.Common), and Windows PowerShell's `Invoke-WebRequest` for the
+SDK (Il2CppInterop Runtime and Common), and Windows PowerShell's `Invoke-WebRequest` for the
 pinned downloads, which are SHA-256 checked before use.
 
 Run it as `cargo run -p xtask -- <subcommand> [options]`. Script parameters
@@ -194,11 +194,11 @@ become `--kebab-case` options (`-Version` is `--version`, `-ArchiveOnly` is
 | `build.ps1 [-DebugNative]` | `build [--debug-native]` | prepare-bepinex, then build-doorstop. No MetadataBootstrap build. |
 | `build-capstone.ps1` | none | `CarX.Capstone.dll` was the C loader's decoder; the Rust loader uses `carx-disasm`. |
 | `build-dobby.ps1` | `build-dobby --build-root <dir> [--source-archive] [--cmake-path]` | Same pins, CMake arguments, MSVC environment (VsDevCmd `-arch=x64 -host_arch=x64`) and `build-provenance.json`. |
-| `build-il2cpp-common.ps1` | `build-il2cpp-common --source-zip <zip>` or `--runtime-zip <zip>` `[--build-root]` | Same pins, member checks, `global.json` change, dotnet arguments and `build-record.json`. |
-| `package.ps1` | `package --version --dobby-dll --il2cpp-common-dll [--destination] [--loader-repository]` | See the layout below. |
+| `build-il2cppinterop.ps1` (CarX-Modding `main`; replaced `build-il2cpp-common.ps1`) | `build-il2cppinterop --source-zip <zip> [--build-root]` | The script builds the committed `src/Il2CppInterop` (Il2CppInterop v1.6.0 `d4535df` with upstream #301 and #290 and the CarX changes). xtask takes the upstream v1.6.0 archive (`build-release` downloads it), checks its 269 files against a content pin, lays the CarX files of `xtask/il2cppinterop-carx` over it, and refuses any tree that differs from that `src/Il2CppInterop`. Then the same checks, dotnet arguments, `<BuildRoot>\Il2CppInterop` layout and `build-record.json` outputs; the Runtime and Common DLLs are byte-identical to the script's. |
+| `package.ps1` | `package --version --dobby-dll --il2cpp-runtime-dll --il2cpp-common-dll [--destination] [--loader-repository]` | See the layout below. |
 | `package-licenses.ps1` | `package-licenses` | Lists the license files in package order. |
 | `export-source.ps1` | `export-source --version` | Also exports this workspace under `carx-rs/`. |
-| `build-release.ps1` | `build-release --version [--destination] [--reviewed-runtime-zip] [--loader-repository]` | `-CapstoneIncludeDir` is gone with Capstone. |
+| `build-release.ps1` | `build-release --version [--destination] [--reviewed-runtime-zip] [--loader-repository]` | `-CapstoneIncludeDir` is gone with Capstone. Il2CppInterop Runtime and Common are always built, also with a reviewed runtime ZIP. |
 | `test-release.ps1` | `test-release --zip-path [--game-directory] [--run-base] [--reuse-game-copy-from] [--timeout-seconds] [--strip-debug-directories]` | Needs the game and `.work\build\VerificationPlugin\...\CarX.BepInEx.Verification.dll`; fails with the script's messages without them. |
 | `normalize_metadata.py` | `normalize-metadata` | Same arguments, outputs and messages. |
 | `infer_native_decoder.py` | `infer-native-decoder` | |
@@ -210,6 +210,11 @@ become `--kebab-case` options (`-Version` is `--version`, `-ArchiveOnly` is
 Everything the original package shipped, except:
 
 - `winhttp.dll` is `carx_loader.dll` from `crates\loader`.
+- `BepInEx\core\Il2CppInterop.Runtime.dll` and `Il2CppInterop.Common.dll` are
+  the 1.6.0 builds from `build-il2cppinterop`, as in CarX-Modding `main`;
+  Generator and HarmonySupport stay the official be.791 1.5.3 files. The
+  Il2CppInterop notice in `LICENSES` gets the version, URL and upstream of
+  CarX-Modding `main`'s licenses/manifest.json, also with an older checkout.
 - `BepInEx\core\BepInEx.MetadataBootstrap.dll` is not shipped: the loader runs
   the metadata step natively. `doorstop_config.ini` is byte-for-byte the
   original except `target_assembly=BepInEx\core\BepInEx.Unity.IL2CPP.dll`.

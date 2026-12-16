@@ -1,0 +1,163 @@
+﻿using System;
+using System.Linq;
+using System.Runtime.InteropServices;
+using Il2CppInterop.Common;
+using Il2CppInterop.Common.XrefScans;
+using Il2CppInterop.Runtime.Runtime;
+using Il2CppInterop.Runtime.Startup;
+using Microsoft.Extensions.Logging;
+
+namespace Il2CppInterop.Runtime.Injection.Hooks
+{
+    internal unsafe class MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook :
+        Hook<MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook.MethodDelegate>
+    {
+        public override string TargetMethodName => "MetadataCache::GetTypeInfoFromTypeDefinitionIndex";
+        public override MethodDelegate GetDetour() => Hook;
+
+        [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+        internal delegate Il2CppClass* MethodDelegate(int index);
+
+        private Il2CppClass* Hook(int index)
+        {
+            if (InjectorHelpers.s_InjectedClasses.TryGetValue(index, out IntPtr classPtr))
+                return (Il2CppClass*)classPtr;
+
+            return Original(index);
+        }
+
+        private IntPtr FindGetTypeInfoFromTypeDefinitionIndex(bool forceICallMethod = false)
+        {
+            IntPtr getTypeInfoFromTypeDefinitionIndex = IntPtr.Zero;
+
+            // il2cpp_image_get_class is added in 2018.3.0f1
+            if (Il2CppInteropRuntime.Instance.UnityVersion < new Version(2018, 3, 0) || forceICallMethod)
+            {
+                // (Kasuromi): RuntimeHelpers.InitializeArray calls an il2cpp icall, proxy function does some magic before it invokes it
+                // https://github.com/Unity-Technologies/mono/blob/unity-2018.2/mcs/class/corlib/System.Runtime.CompilerServices/RuntimeHelpers.cs#L53-L54
+                IntPtr runtimeHelpersInitializeArray = InjectorHelpers.GetIl2CppMethodPointer(
+                    typeof(Il2CppSystem.Runtime.CompilerServices.RuntimeHelpers)
+                        .GetMethod("InitializeArray", new Type[] { typeof(Il2CppSystem.Array), typeof(IntPtr) })
+                );
+                Logger.Instance.LogTrace("Il2CppSystem.Runtime.CompilerServices.RuntimeHelpers::InitializeArray: 0x{RuntimeHelpersInitializeArrayAddress}", runtimeHelpersInitializeArray.ToInt64().ToString("X2"));
+
+                var runtimeHelpersInitializeArrayICall = XrefScannerLowLevel.JumpTargets(runtimeHelpersInitializeArray).Last();
+                if (XrefScannerLowLevel.JumpTargets(runtimeHelpersInitializeArrayICall).Count() == 1)
+                {
+                    // is a thunk function
+                    Logger.Instance.LogTrace("RuntimeHelpers::thunk_InitializeArray: 0x{RuntimeHelpersInitializeArrayICallAddress}", runtimeHelpersInitializeArrayICall.ToInt64().ToString("X2"));
+                    runtimeHelpersInitializeArrayICall = XrefScannerLowLevel.JumpTargets(runtimeHelpersInitializeArrayICall).Single();
+                }
+
+                Logger.Instance.LogTrace("RuntimeHelpers::InitializeArray: 0x{RuntimeHelpersInitializeArrayICallAddress}", runtimeHelpersInitializeArrayICall.ToInt64().ToString("X2"));
+
+                var typeGetUnderlyingType = XrefScannerLowLevel.JumpTargets(runtimeHelpersInitializeArrayICall).ElementAt(1);
+                Logger.Instance.LogTrace("Type::GetUnderlyingType: 0x{TypeGetUnderlyingTypeAddress}", typeGetUnderlyingType.ToInt64().ToString("X2"));
+
+                getTypeInfoFromTypeDefinitionIndex = XrefScannerLowLevel.JumpTargets(typeGetUnderlyingType).First();
+            }
+            else
+            {
+                var imageGetClassAPI = InjectorHelpers.GetIl2CppExport(nameof(IL2CPP.il2cpp_image_get_class));
+                Logger.Instance.LogTrace("il2cpp_image_get_class: 0x{ImageGetClassApiAddress}", imageGetClassAPI.ToInt64().ToString("X2"));
+
+                var imageGetType = XrefScannerLowLevel.JumpTargets(imageGetClassAPI).First();
+                Logger.Instance.LogTrace("Image::GetType: 0x{ImageGetTypeAddress}", imageGetType.ToInt64().ToString("X2"));
+
+                var imageGetTypeXrefs = XrefScannerLowLevel.JumpTargets(imageGetType).ToArray();
+
+                if (imageGetTypeXrefs.Length == 0)
+                {
+                    // (Kasuromi): Image::GetType appears to be inlined in il2cpp_image_get_class on some occasions,
+                    // if the unconditional xrefs are 0 then we are in the correct method (seen on unity 2019.3.15)
+                    getTypeInfoFromTypeDefinitionIndex = imageGetType;
+                }
+                else getTypeInfoFromTypeDefinitionIndex = imageGetTypeXrefs[0];
+
+                if ((getTypeInfoFromTypeDefinitionIndex.ToInt64() & 0xF) != 0)
+                {
+                    Logger.Instance.LogTrace("Image::GetType xref wasn't aligned, attempting to resolve from icall");
+                    return FindGetTypeInfoFromTypeDefinitionIndex(true);
+                }
+
+                if (imageGetTypeXrefs.Count() > 1 && UnityVersionHandler.IsMetadataV29OrHigher)
+                {
+                    // (Kasuromi): metadata v29 introduces handles and adds extra calls, a check for unity versions might be necessary in the future
+
+                    Logger.Instance.LogTrace($"imageGetTypeXrefs.Length: {imageGetTypeXrefs.Length}");
+
+                    // Unity 6000.3 MSVC (seen on 6000.3.28f1): GetIndexForTypeDefinitionInternal is not inlined into
+                    // Image::GetType. Both of its paths call it and tail-jump to GetTypeInfoFromTypeDefinitionIndex with
+                    // the result, so the targets are [helper, target, helper, target]. The helper is a leaf that turns a
+                    // type definition pointer into an index; taking First() below would hook it with an (int index)
+                    // detour, truncating the pointer. Only this exact shape is handled; every other layout is unchanged.
+                    if (imageGetTypeXrefs.Length == 4 &&
+                        imageGetTypeXrefs[0] == imageGetTypeXrefs[2] && imageGetTypeXrefs[1] == imageGetTypeXrefs[3] &&
+                        imageGetTypeXrefs[0] != imageGetTypeXrefs[1] &&
+                        (imageGetTypeXrefs[1].ToInt64() & 0xF) == 0 &&
+                        !XrefScannerLowLevel.JumpTargets(imageGetTypeXrefs[0]).Any() &&
+                        XrefScannerLowLevel.JumpTargets(imageGetTypeXrefs[1]).Any())
+                    {
+                        Logger.Instance.LogTrace("Image::GetType converts the handle in 0x{Helper}, then calls 0x{Target}",
+                            imageGetTypeXrefs[0].ToInt64().ToString("X2"), imageGetTypeXrefs[1].ToInt64().ToString("X2"));
+                        return imageGetTypeXrefs[1];
+                    }
+
+                    // If the game is built as IL2CPP Master, GetAssemblyTypeHandle is inlined, xrefs length is 3 and it's the first function call,
+                    // if not, it's the last call.
+                    var getTypeInfoFromHandle = imageGetTypeXrefs.Length == 2 ? imageGetTypeXrefs.Last() : imageGetTypeXrefs.First();
+
+                    Logger.Instance.LogTrace($"getTypeInfoFromHandle: {getTypeInfoFromHandle:X2}");
+
+                    var getTypeInfoFromHandleXrefs = XrefScannerLowLevel.JumpTargets(getTypeInfoFromHandle).ToArray();
+
+                    // If getTypeInfoFromHandle xrefs is not a single call, it's the function we want, if not, we keep xrefing until we find it
+                    if (getTypeInfoFromHandleXrefs.Length != 1)
+                    {
+                        getTypeInfoFromTypeDefinitionIndex = getTypeInfoFromHandle;
+                        Logger.Instance.LogTrace($"Xrefs length was not 1, getTypeInfoFromTypeDefinitionIndex: {getTypeInfoFromTypeDefinitionIndex:X2}");
+                    }
+                    else
+                    {
+                        // Two calls, second one (GetIndexForTypeDefinitionInternal) is inlined
+                        getTypeInfoFromTypeDefinitionIndex = getTypeInfoFromHandleXrefs.Single();
+
+                        // Xref scanner is sometimes confused about getTypeInfoFromHandle so we walk all the thunks until we hit the big method we need
+                        while (XrefScannerLowLevel.JumpTargets(getTypeInfoFromTypeDefinitionIndex).ToArray().Length == 1)
+                        {
+                            var newTarget = XrefScannerLowLevel.JumpTargets(getTypeInfoFromTypeDefinitionIndex).Single();
+                            if (newTarget == getTypeInfoFromTypeDefinitionIndex)
+                                break;
+                            getTypeInfoFromTypeDefinitionIndex = newTarget;
+                        }
+
+                        // On ELF builds (GCC), GetTypeInfoFromHandle stays a function of its own: it turns the handle
+                        // into an index and tail-jumps to GetTypeInfoFromTypeDefinitionIndex, once from each of its two
+                        // division paths (64-bit and 32-bit). Image::GetType then has that single callee, so it is what
+                        // was picked, and the detour got a handle where it expects an index. Follow such a relay, a
+                        // function whose jumps all go to one target, to that target. MSVC builds emit a single jump
+                        // and are left as they were.
+                        while (getTypeInfoFromTypeDefinitionIndex != IntPtr.Zero)
+                        {
+                            var targets = XrefScannerLowLevel.JumpTargets(getTypeInfoFromTypeDefinitionIndex).ToArray();
+                            if (targets.Length < 2 || targets.Distinct().Count() != 1) break;
+                            var newTarget = targets.FirstOrDefault(x => x != IntPtr.Zero && x != getTypeInfoFromTypeDefinitionIndex);
+                            if (newTarget == IntPtr.Zero)
+                                break;
+                            Logger.Instance.LogTrace("0x{From} only relays to 0x{To}, following it",
+                                getTypeInfoFromTypeDefinitionIndex.ToInt64().ToString("X2"), newTarget.ToInt64().ToString("X2"));
+                            getTypeInfoFromTypeDefinitionIndex = newTarget;
+                        }
+                    }
+                }
+            }
+
+            return getTypeInfoFromTypeDefinitionIndex;
+        }
+
+        public override IntPtr FindTargetMethod()
+        {
+            return FindGetTypeInfoFromTypeDefinitionIndex();
+        }
+    }
+}

@@ -1,7 +1,7 @@
 //! Subcommand dispatch and `--flag value` parsing for the PowerShell ports.
 //! (The Python ports parse their arguments with `pyclis::parse_args`.)
 
-use crate::builds::{self, CommonInput, DobbyOptions, ReleaseOptions};
+use crate::builds::{self, DobbyOptions, ReleaseOptions};
 use crate::loader_dll;
 use crate::package::{self, ExportInputs, PackageInputs};
 use crate::pinned;
@@ -135,18 +135,13 @@ pub fn dispatch(args: &[String]) -> Res<u8> {
             };
             builds::build_dobby(&project_root(&opts), &o)?;
         }
-        "build-il2cpp-common" => {
-            opts.check_known(&["project-root", "source-zip", "runtime-zip", "build-root"])?;
-            let input = match (opts.path("source-zip"), opts.path("runtime-zip")) {
-                (Some(s), None) => CommonInput::SourceZip(s),
-                (None, Some(r)) => CommonInput::RuntimeZip(r),
-                (Some(_), Some(_)) => return Err("Parameter set cannot be resolved using the specified named parameters.".into()),
-                (None, None) => return Err("missing required option --source-zip (or --runtime-zip)".into()),
-            };
-            builds::build_il2cpp_common(&project_root(&opts), &input, opts.path("build-root").as_deref())?;
+        "build-il2cppinterop" => {
+            opts.check_known(&["project-root", "source-zip", "build-root"])?;
+            let source_zip = PathBuf::from(opts.req("source-zip")?);
+            builds::build_il2cppinterop(&project_root(&opts), &source_zip, opts.path("build-root").as_deref())?;
         }
         "package" => {
-            opts.check_known(&["project-root", "version", "destination", "dobby-dll", "il2cpp-common-dll", "loader-repository"])?;
+            opts.check_known(&["project-root", "version", "destination", "dobby-dll", "il2cpp-runtime-dll", "il2cpp-common-dll", "loader-repository"])?;
             let report = package::package(&PackageInputs {
                 project_root: project_root(&opts),
                 loader_root: workspace_root(),
@@ -154,6 +149,7 @@ pub fn dispatch(args: &[String]) -> Res<u8> {
                 version: opts.req("version")?.to_string(),
                 destination: opts.path("destination"),
                 dobby_dll: PathBuf::from(opts.req("dobby-dll")?),
+                il2cpp_runtime_dll: PathBuf::from(opts.req("il2cpp-runtime-dll")?),
                 il2cpp_common_dll: PathBuf::from(opts.req("il2cpp-common-dll")?),
                 bepinex_url: pinned::BEPINEX_URL.into(),
                 bepinex_sha256: pinned::BEPINEX_ARCHIVE_SHA256.into(),
@@ -250,6 +246,22 @@ mod tests {
     fn build_capstone_explains_removal() {
         let err = dispatch(&strings(&["build-capstone"])).unwrap_err();
         assert!(err.contains("carx-disasm"), "{err}");
+    }
+
+    #[test]
+    fn build_il2cppinterop_replaces_build_il2cpp_common() {
+        let err = dispatch(&strings(&["build-il2cppinterop"])).unwrap_err();
+        assert!(err.contains("--source-zip"), "{err}");
+        let err = dispatch(&strings(&["build-il2cppinterop", "--runtime-zip", "x"])).unwrap_err();
+        assert!(err.contains("--runtime-zip"), "{err}");
+        let err = dispatch(&strings(&["build-il2cpp-common", "--source-zip", "x"])).unwrap_err();
+        assert!(err.contains("unknown subcommand"), "{err}");
+    }
+
+    #[test]
+    fn package_requires_the_il2cppinterop_runtime() {
+        let err = dispatch(&strings(&["package", "--version", "2.0.0", "--dobby-dll", "d", "--il2cpp-common-dll", "c", "--loader-repository", "o/r"])).unwrap_err();
+        assert!(err.contains("--il2cpp-runtime-dll"), "{err}");
     }
 
     #[test]

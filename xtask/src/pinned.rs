@@ -2,7 +2,7 @@
 //! `CarX-Modding/tools/`. Every archive or patch the xtask consumes is checked
 //! against these SHA-256 values before use. Values are transcribed from:
 //!   prepare-bepinex.ps1, build-release.ps1, build-capstone.ps1,
-//!   build-dobby.ps1, build-il2cpp-common.ps1, package.ps1.
+//!   build-dobby.ps1, build-il2cppinterop.ps1 (CarX-Modding `main`), package.ps1.
 
 /// Official BepInEx 6.0.0-be.791 Windows x64 IL2CPP release (prepare-bepinex.ps1).
 /// The original script downloads it from BEPINEX_URL; xtask instead requires a
@@ -14,11 +14,12 @@ pub const BEPINEX_URL: &str =
 pub const BEPINEX_COMMIT: &str = "b782da4ac54e1072d2857f4a2f77c80c3ef08005";
 
 /// Reviewed 2026.11.07.2 runtime (build-release.ps1 -ReviewedRuntimeZip).
+/// Its Il2CppInterop 1.5.3 files are no longer used: Runtime and Common are
+/// always built by build-il2cppinterop.
 pub const REVIEWED_RUNTIME_SHA256: &str = "6a308327941689f6899a73dc2592ffa8738298582e0a4ea445a723f9c671da59";
-pub const REVIEWED_RUNTIME_DEPENDENCIES: [(&str, &str); 3] = [
+pub const REVIEWED_RUNTIME_DEPENDENCIES: [(&str, &str); 2] = [
     ("capstone.dll", "BepInEx/compatibility/python/Lib/site-packages/capstone/lib/capstone.dll"),
     ("dobby.dll", "BepInEx/core/dobby.dll"),
-    ("Il2CppInterop.Common.dll", "BepInEx/core/Il2CppInterop.Common.dll"),
 ];
 
 pub const DOBBY_COMMIT: &str = "888d971214900374edbca6206fad6ded8a2c1311";
@@ -37,10 +38,58 @@ pub const CAPSTONE_RESOURCE_SHA256: &str = "14103cdb3967c5836dd0a9581a41122746af
 pub const CAPSTONE_INTEGRATION: &str = "patches/capstone/5.0.9-msvc-provenance.cmake";
 pub const CAPSTONE_INTEGRATION_SHA256: &str = "3c4fa7ee9e07d3ecc97c6f07d24a15c520633f53f273d2c8ca644069554b0dd9";
 
-pub const IL2CPP_COMMIT: &str = "dbda1cb353b0f4253345dc45136d170b9e50a5a0";
-pub const IL2CPP_SOURCE_SHA256: &str = "96d223a475c885ef08118a3adaee0c2ed5d65edd83fbea9987e5a305f1123ac5";
-pub const IL2CPP_AUDITED_RUNTIME_SHA256: &str = "e5b17ff5e818e21d046f32de8fa86225425a7ddd57c6f8e55a3fb3f26d23c04e";
-pub const IL2CPP_ORIGINAL_COMMON_SHA256: &str = "070e04f2276a8963a6d2a7eb52d43b644f3ae9aa3816c34541124d3862f1b37f";
+/// Il2CppInterop (build-il2cppinterop.ps1). The runtime ships Runtime and
+/// Common 1.6.0 built from upstream v1.6.0 with the two cherry-picks and the
+/// CarX changes of CarX-Modding's `src/Il2CppInterop/CARX-CHANGES.md`;
+/// Generator and HarmonySupport stay the official be.791 1.5.3 files
+/// (IL2CPP_OFFICIAL_COMMIT).
+pub const IL2CPP_TAG: &str = "v1.6.0";
+pub const IL2CPP_COMMIT: &str = "d4535df0840963916a6bd2df2d935453e035b9eb";
+pub const IL2CPP_CHERRY_PICKS: [&str; 2] = ["06f1b3efdc5d0928727813ade594e60911404f5e", "0d422e3339dc68af78ed8c34361f551bf91717b7"];
+/// `-p:SourceRevisionId`: informational version `1.6.0+<commit>.carx`.
+pub const IL2CPP_SOURCE_REVISION_ID: &str = "d4535df0840963916a6bd2df2d935453e035b9eb.carx";
+/// Content pin of the upstream v1.6.0 source archive (`IL2CPP_SOURCE_URL`):
+/// `builds::source_content_sha256` over its 269 files. GitHub may regenerate
+/// archive bytes, so the files are pinned rather than the ZIP.
+pub const IL2CPP_SOURCE_CONTENT_SHA256: &str = "e668bb44c26d3611007a36f07aca612e43f7347d1d40a562ecf04fb6136a2d6d";
+/// The CarX files laid over upstream (`xtask/il2cppinterop-carx`, compiled
+/// into xtask): CARX-CHANGES.md is new, the others replace upstream files.
+pub const IL2CPP_CARX_OVERLAY_DIR: &str = "xtask/il2cppinterop-carx";
+pub const IL2CPP_CARX_OVERLAY: [(&str, &str); 8] = [
+    ("CARX-CHANGES.md", "80f5e1e4a085b006605133a7033215ebf81395ae701fb6f058d44ff8cf1c2799"),
+    ("global.json", "55882384ce8ee72f6149bcc80b8e0443409c20ca282e3e174a3edd2c874dcf6d"),
+    ("Il2CppInterop.Runtime/Il2CppInterop.Runtime.csproj", "bff550989f5dab5aa089ddb97523616c3b0a3af33e438be5d19d1c709db7ac8c"),
+    (
+        "Il2CppInterop.Runtime/Injection/Hooks/Class_GetFieldDefaultValue_Hook.cs",
+        "cf08a21b35a5362f46e47046bb0f185c28cff5e744e213ac6089aaf3e0d9fb3f",
+    ),
+    (
+        "Il2CppInterop.Runtime/Injection/Hooks/GenericMethod_GetMethod_Unity6_Hook.cs",
+        "6aafe9ca6adafcf03102f151acdca9148a6f37fdd21f1313b170ebc282bd42a6",
+    ),
+    (
+        "Il2CppInterop.Runtime/Injection/Hooks/MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook.cs",
+        "749be488439b74e23c61e446f75f41346b8cc29e4df33258afca2fc9a498dbea",
+    ),
+    ("Il2CppInterop.Runtime/Injection/InjectorHelpers.cs", "7d86ef21a2566373763ee39cec8bc547251e3860e963a935616a1e17435043f8"),
+    ("Il2CppInterop.Runtime/MemoryUtils.cs", "a8770212fd5f9edbc898f3f94c2dc78b50186c209f960d9f70f63c54612f3f59"),
+];
+/// The same content pin over CarX-Modding's `src/Il2CppInterop` (270 files):
+/// the patched tree must equal it before anything is built.
+pub const IL2CPP_CARX_FILES: usize = 270;
+pub const IL2CPP_CARX_CONTENT_SHA256: &str = "35c2966aa61a40445b157a10c2046678a5943c4db27db8354b1808209ffbe790";
+/// Built outputs: (file, target framework, path below the source root).
+pub const IL2CPP_OUTPUTS: [(&str, &str, &str); 2] = [
+    ("Il2CppInterop.Runtime.dll", "net6.0", "bin/Il2CppInterop.Runtime/net6.0/Il2CppInterop.Runtime.dll"),
+    ("Il2CppInterop.Common.dll", "netstandard2.0", "bin/Il2CppInterop.Common/netstandard2.0/Il2CppInterop.Common.dll"),
+];
+/// Upstream source of the official be.791 Il2CppInterop.Generator and
+/// Il2CppInterop.HarmonySupport 1.5.3 files.
+pub const IL2CPP_OFFICIAL_COMMIT: &str = "dbda1cb353b0f4253345dc45136d170b9e50a5a0";
+/// The Il2CppInterop notice of CarX-Modding's licenses/manifest.json.
+pub const IL2CPP_NOTICE_VERSION: &str = "Runtime and Common 1.6.0+d4535df, modified; Generator and HarmonySupport 1.5.3+dbda1cb";
+pub const IL2CPP_NOTICE_URL: &str = "https://raw.githubusercontent.com/BepInEx/Il2CppInterop/d4535df0840963916a6bd2df2d935453e035b9eb/LICENSE";
+pub const IL2CPP_NOTICE_UPSTREAM: &str = "https://github.com/BepInEx/Il2CppInterop/tree/d4535df0840963916a6bd2df2d935453e035b9eb";
 
 /// Notices dropped from the package (package.ps1, `$legacyNotices`).
 pub const LEGACY_NOTICES: [&str; 3] = ["Capstone-Python-BSD.txt", "Python-LICENSE.txt", "pefile-MIT.txt"];
@@ -87,5 +136,5 @@ auto_refresh=true\r\n";
 /// build-msvc.ps1: `Set-Content .doorstop_version -Value '4.6.0-binary-api-compatibility' -Encoding ascii`.
 pub const DOORSTOP_VERSION: &str = "4.6.0-binary-api-compatibility";
 
-/// Il2CppInterop source archive URL used by build-release.ps1.
-pub const IL2CPP_SOURCE_URL: &str = "https://codeload.github.com/BepInEx/Il2CppInterop/zip/dbda1cb353b0f4253345dc45136d170b9e50a5a0";
+/// Upstream Il2CppInterop v1.6.0 source archive that build-release downloads.
+pub const IL2CPP_SOURCE_URL: &str = "https://codeload.github.com/BepInEx/Il2CppInterop/zip/d4535df0840963916a6bd2df2d935453e035b9eb";

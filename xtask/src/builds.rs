@@ -1,5 +1,5 @@
 //! Ports of build.ps1, build-doorstop.ps1, build-dobby.ps1,
-//! build-il2cpp-common.ps1 and build-release.ps1.
+//! build-il2cppinterop.ps1 and build-release.ps1.
 //!
 //! * `build-doorstop` builds the Rust loader (`cargo build -p carx-loader
 //!   --release`, plus the `verbose` feature where build-msvc.ps1 added
@@ -10,7 +10,7 @@
 //!   (`shim.rs`) in its place.
 //! * build-capstone.ps1 has no port: `CarX.Capstone.dll` was only the C
 //!   loader's x86 decoder; the Rust loader uses `carx-disasm`.
-//! * `build-dobby` and `build-il2cpp-common` drive the installed MSVC/CMake
+//! * `build-dobby` and `build-il2cppinterop` drive the installed MSVC/CMake
 //!   and dotnet SDK with the same pinned, hash-checked inputs, arguments and
 //!   provenance records as the scripts.
 
@@ -432,57 +432,96 @@ fn fetch_pinned(archive: &Path, url: &str, sha: &str, mismatch: &str) -> Res<()>
     fs::rename(&partial, archive).map_err(|e| e.to_string())
 }
 
-// ------------------------------------------------------ build-il2cpp-common
+// ------------------------------------------------------ build-il2cppinterop
 
-pub enum CommonInput {
-    SourceZip(PathBuf),
-    RuntimeZip(PathBuf),
+/// `"<sha256>  <path>\n"` for every file, sorted by path (ordinal), hashed:
+/// the content pin of an Il2CppInterop source tree (pinned.rs).
+pub fn source_content_sha256(records: &[(String, String)]) -> String {
+    let mut sorted: Vec<&(String, String)> = records.iter().collect();
+    sorted.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut text = String::new();
+    for (path, sha) in sorted {
+        text.push_str(sha);
+        text.push_str("  ");
+        text.push_str(path);
+        text.push('\n');
+    }
+    sha256_hex(text.as_bytes())
 }
 
-/// Port of build-il2cpp-common.ps1. Returns the build record.
-pub fn build_il2cpp_common(project_root: &Path, input: &CommonInput, build_root: Option<&Path>) -> Res<Value> {
-    let build_root = full_path(&build_root.map(Path::to_path_buf).unwrap_or_else(|| project_root.wjoin(".work/build/Il2CppInterop.Common-source")));
+/// The CarX files laid over upstream v1.6.0, compiled in from
+/// `xtask/il2cppinterop-carx` (the same bytes as CarX-Modding's
+/// `src/Il2CppInterop`). Their hashes are pinned in `IL2CPP_CARX_OVERLAY`.
+pub const IL2CPP_CARX_OVERLAY_BYTES: [(&str, &[u8]); 8] = [
+    ("CARX-CHANGES.md", include_bytes!("../il2cppinterop-carx/CARX-CHANGES.md")),
+    ("global.json", include_bytes!("../il2cppinterop-carx/global.json")),
+    (
+        "Il2CppInterop.Runtime/Il2CppInterop.Runtime.csproj",
+        include_bytes!("../il2cppinterop-carx/Il2CppInterop.Runtime/Il2CppInterop.Runtime.csproj"),
+    ),
+    (
+        "Il2CppInterop.Runtime/Injection/Hooks/Class_GetFieldDefaultValue_Hook.cs",
+        include_bytes!("../il2cppinterop-carx/Il2CppInterop.Runtime/Injection/Hooks/Class_GetFieldDefaultValue_Hook.cs"),
+    ),
+    (
+        "Il2CppInterop.Runtime/Injection/Hooks/GenericMethod_GetMethod_Unity6_Hook.cs",
+        include_bytes!("../il2cppinterop-carx/Il2CppInterop.Runtime/Injection/Hooks/GenericMethod_GetMethod_Unity6_Hook.cs"),
+    ),
+    (
+        "Il2CppInterop.Runtime/Injection/Hooks/MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook.cs",
+        include_bytes!("../il2cppinterop-carx/Il2CppInterop.Runtime/Injection/Hooks/MetadataCache_GetTypeInfoFromTypeDefinitionIndex_Hook.cs"),
+    ),
+    (
+        "Il2CppInterop.Runtime/Injection/InjectorHelpers.cs",
+        include_bytes!("../il2cppinterop-carx/Il2CppInterop.Runtime/Injection/InjectorHelpers.cs"),
+    ),
+    ("Il2CppInterop.Runtime/MemoryUtils.cs", include_bytes!("../il2cppinterop-carx/Il2CppInterop.Runtime/MemoryUtils.cs")),
+];
+
+/// `Get-ChildItem -File -Recurse -Force`: every file below `dir`.
+fn all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res<()> {
+    for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(e.path()).map_err(|e| e.to_string())?;
+        if meta.is_dir() && !util::is_reparse_point(&meta) {
+            all_files(&e.path(), out)?;
+        } else if meta.is_file() {
+            out.push(e.path());
+        }
+    }
+    Ok(())
+}
+
+/// Port of build-il2cppinterop.ps1. The script copies the committed
+/// `src/Il2CppInterop` of CarX-Modding (upstream v1.6.0 with two upstream
+/// cherry-picks and the CarX changes). xtask builds the same tree from the
+/// pinned upstream v1.6.0 source archive with the CarX files of
+/// `xtask/il2cppinterop-carx` laid over it, and refuses any result whose
+/// content differs from that `src/Il2CppInterop`. The dotnet arguments, the
+/// `<BuildRoot>/Il2CppInterop` layout (and so the PathMap) and the outputs
+/// are the script's. Returns the build record.
+pub fn build_il2cppinterop(project_root: &Path, source_zip: &Path, build_root: Option<&Path>) -> Res<Value> {
+    let build_root = full_path(&build_root.map(Path::to_path_buf).unwrap_or_else(|| project_root.wjoin(".work/build/Il2CppInterop-source")));
     if build_root.exists() {
         return Err("BuildRoot must be a new directory; existing inputs and outputs are never overwritten.".into());
     }
-    let source_commit = pinned::IL2CPP_COMMIT;
-    let archive_root = format!("Il2CppInterop-{source_commit}");
-    let source_root = build_root.join(&archive_root);
-    let mut original_common: Option<Vec<u8>> = None;
-    let mut input_runtime_sha256: Option<String> = None;
+    let upstream_commit = pinned::IL2CPP_COMMIT;
+    let archive_root = format!("Il2CppInterop-{upstream_commit}");
+    let source_root = build_root.join("Il2CppInterop");
 
+    // Validate all input bytes before creating a build directory or executing tools.
+    let source_bytes = fs::read(full_path(source_zip)).map_err(|e| format!("{}: {e}", source_zip.display()))?;
+    let source_archive = Archive::parse_unchecked(source_bytes.clone()).map_err(|e| e.to_string())?;
     let read_member = |archive: &Archive, name: &str| -> Res<Vec<u8>> {
         let entry = archive.find(name).ok_or_else(|| format!("Required archive member is missing: {name}"))?;
         archive.read(entry).map_err(|e| e.to_string())
     };
-    let source_bytes = match input {
-        CommonInput::RuntimeZip(path) => {
-            let path = full_path(path);
-            let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-            let hash = sha256_hex(&bytes);
-            if hash != pinned::IL2CPP_AUDITED_RUNTIME_SHA256 {
-                return Err("RuntimeZip does not match the pinned audited build.".into());
-            }
-            input_runtime_sha256 = Some(hash);
-            let runtime = Archive::parse_unchecked(bytes).map_err(|e| e.to_string())?;
-            let source = read_member(&runtime, "BepInEx/compatibility/sources/Il2CppInterop-source-dbda1cb.zip")?;
-            let common = read_member(&runtime, "BepInEx/core/Il2CppInterop.Common.dll")?;
-            if sha256_hex(&common) != pinned::IL2CPP_ORIGINAL_COMMON_SHA256 {
-                return Err("Original Common DLL does not match the audited upstream file.".into());
-            }
-            original_common = Some(common);
-            source
-        }
-        CommonInput::SourceZip(path) => fs::read(full_path(path)).map_err(|e| format!("{}: {e}", path.display()))?,
-    };
-    if sha256_hex(&source_bytes) != pinned::IL2CPP_SOURCE_SHA256 {
-        return Err("SourceZip does not match the pinned official corresponding source.".into());
-    }
-    let source_archive = Archive::parse_unchecked(source_bytes.clone()).map_err(|e| e.to_string())?;
     let mut seen = HashSet::new();
     let prefix = format!("{}{}", build_root.display(), std::path::MAIN_SEPARATOR);
+    let mut upstream: Vec<(String, Vec<u8>)> = Vec::new();
     for entry in &source_archive.entries {
-        let destination = full_path(&build_root.join(&entry.name));
+        let relative = entry.name.strip_prefix(&format!("{archive_root}/")).unwrap_or("");
+        let destination = full_path(&source_root.join(relative));
         let inside = destination.to_string_lossy().to_lowercase().starts_with(&prefix.to_lowercase());
         if !inside || !entry.name.starts_with(&format!("{archive_root}/")) || entry.name.contains('\\') || entry.is_symlink() {
             return Err(format!("Unsafe source archive member: {}", entry.name));
@@ -493,57 +532,65 @@ pub fn build_il2cpp_common(project_root: &Path, input: &CommonInput, build_root:
         if !seen.insert(entry.name.to_lowercase()) {
             return Err("Duplicate source archive member.".into());
         }
+        upstream.push((relative.to_string(), read_member(&source_archive, &entry.name)?));
     }
+    let upstream_records: Vec<(String, String)> = upstream.iter().map(|(p, b)| (p.clone(), sha256_hex(b))).collect();
+    if source_content_sha256(&upstream_records) != pinned::IL2CPP_SOURCE_CONTENT_SHA256 {
+        return Err("SourceZip does not match the pinned upstream Il2CppInterop v1.6.0 source.".into());
+    }
+    for ((path, bytes), (pinned_path, sha)) in IL2CPP_CARX_OVERLAY_BYTES.iter().zip(pinned::IL2CPP_CARX_OVERLAY.iter()) {
+        if path != pinned_path || sha256_hex(bytes) != *sha {
+            return Err(format!("A pinned CarX Il2CppInterop file is missing or changed: {path}"));
+        }
+    }
+
     fs::create_dir_all(&build_root).map_err(|e| e.to_string())?;
     let input_root = build_root.join("inputs");
     fs::create_dir_all(&input_root).map_err(|e| e.to_string())?;
-    fs::write(input_root.join("Il2CppInterop-source-dbda1cb.zip"), &source_bytes).map_err(|e| e.to_string())?;
-    if let Some(common) = &original_common {
-        fs::write(input_root.join("Il2CppInterop.Common.original.dll"), common).map_err(|e| e.to_string())?;
-    }
-    let mut records: Vec<(String, String)> = Vec::new();
-    for entry in &source_archive.entries {
-        let destination = full_path(&build_root.join(&entry.name));
-        if entry.name.ends_with('/') {
-            fs::create_dir_all(&destination).map_err(|e| e.to_string())?;
-            continue;
-        }
-        let bytes = read_member(&source_archive, &entry.name)?;
+    fs::write(input_root.join(format!("Il2CppInterop-source-{}.zip", &upstream_commit[..7])), &source_bytes).map_err(|e| e.to_string())?;
+    for (relative, bytes) in &upstream {
+        let destination = source_root.wjoin(relative);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        fs::write(&destination, &bytes).map_err(|e| format!("{}: {e}", destination.display()))?;
-        records.push((entry.name[archive_root.len() + 1..].to_string(), sha256_hex(&bytes)));
+        fs::write(&destination, bytes).map_err(|e| format!("{}: {e}", destination.display()))?;
+    }
+    for (relative, bytes) in IL2CPP_CARX_OVERLAY_BYTES {
+        let destination = source_root.wjoin(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&destination, bytes).map_err(|e| format!("{}: {e}", destination.display()))?;
     }
 
-    // Supported SDK selection only: global.json rollForward latestFeature -> latestMajor.
-    let global_path = source_root.join("global.json");
-    let global_original = read_text(&global_path)?;
-    set_content(&input_root.join("global.original.json"), &[global_original.as_str()], false)?;
-    let mut global = json::parse(&global_original)?;
+    // From here on, the steps of build-il2cppinterop.ps1 after Copy-CommittedSource.
+    let props = read_text(&source_root.join("Directory.Build.props"))?;
+    if !props.contains("<VersionPrefix>1.6.0</VersionPrefix>") {
+        return Err("src/Il2CppInterop is not the Il2CppInterop 1.6.0 source this script builds.".into());
+    }
+    let global = json::parse(&read_text(&source_root.join("global.json"))?)?;
     let sdk_ok = global.get("sdk").map(|sdk| {
         let field = |k: &str| sdk.get(k).and_then(Value::as_str).map(str::to_lowercase);
-        field("version").as_deref() == Some("8.0.0") && field("rollForward").as_deref() == Some("latestfeature")
+        field("version").as_deref() == Some("8.0.0") && field("rollForward").as_deref() == Some("latestmajor")
     });
     if sdk_ok != Some(true) {
-        return Err("Unexpected upstream SDK selection configuration.".into());
+        return Err("Unexpected SDK selection in src/Il2CppInterop/global.json.".into());
     }
-    if let Value::Object(items) = &mut global {
-        for (k, v) in items.iter_mut() {
-            if k == "sdk" {
-                if let Value::Object(sdk) = v {
-                    for (sk, sv) in sdk.iter_mut() {
-                        if sk == "rollForward" {
-                            *sv = Value::s("latestMajor");
-                        }
-                    }
-                }
-            }
-        }
+    let mut files = Vec::new();
+    all_files(&source_root, &mut files)?;
+    let mut names: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    sort_like_full_names(&mut names);
+    let mut records: Vec<(String, String)> = Vec::new();
+    for name in &names {
+        let relative = name[source_root.to_string_lossy().len() + 1..].replace('\\', "/");
+        records.push((relative, file_sha256(Path::new(name))?));
     }
-    set_content(&global_path, &[global.to_dotnet()], false)?;
+    if records.len() != pinned::IL2CPP_CARX_FILES || source_content_sha256(&records) != pinned::IL2CPP_CARX_CONTENT_SHA256 {
+        return Err("The patched source does not match src/Il2CppInterop of CarX-Modding.".into());
+    }
 
-    let project = source_root.wjoin("Il2CppInterop.Common/Il2CppInterop.Common.csproj");
+    // Building Runtime also builds Common through its project reference.
+    let project = source_root.wjoin("Il2CppInterop.Runtime/Il2CppInterop.Runtime.csproj");
     let arguments: Vec<String> = vec![
         "build".into(),
         project.to_string_lossy().into_owned(),
@@ -552,8 +599,8 @@ pub fn build_il2cpp_common(project_root: &Path, input: &CommonInput, build_root:
         "--nologo".into(),
         "-p:ContinuousIntegrationBuild=true".into(),
         "-p:EnableSourceControlManagerQueries=false".into(),
-        format!("-p:SourceRevisionId={source_commit}"),
-        format!("-p:RepositoryCommit={source_commit}"),
+        format!("-p:SourceRevisionId={}", pinned::IL2CPP_SOURCE_REVISION_ID),
+        format!("-p:RepositoryCommit={upstream_commit}"),
         "-p:RepositoryUrl=https://github.com/BepInEx/Il2CppInterop".into(),
         format!("-p:PathMap={}=/_/Il2CppInterop", source_root.display()),
     ];
@@ -563,51 +610,76 @@ pub fn build_il2cpp_common(project_root: &Path, input: &CommonInput, build_root:
         _ => return Err("An existing dotnet SDK could not be selected. No compiler will be installed.".into()),
     };
     if !tee_command(Command::new("dotnet").args(&arguments).current_dir(&source_root), &build_root.join("build.log"))? {
-        return Err("The unchanged upstream Common project did not build successfully.".into());
+        return Err("The Il2CppInterop Runtime project did not build successfully.".into());
     }
+
+    // Guard against accidental source changes during the build.
     for (path, sha) in &records {
-        if path == "global.json" {
-            continue;
-        }
-        if file_sha256(&source_root.join(path))? != *sha {
-            return Err(format!("An upstream source file changed: {path}"));
+        if file_sha256(&source_root.wjoin(path))? != *sha {
+            return Err(format!("A source file changed during the build: {path}"));
         }
     }
     let record_values: Vec<Value> =
         records.iter().map(|(p, s)| Value::obj(vec![("path", Value::s(p.clone())), ("sha256", Value::s(s.clone()))])).collect();
     set_content(&input_root.join("source-files.json"), &[pipeline_json(&record_values)], false)?;
-    let built_dll = source_root.wjoin("bin/Il2CppInterop.Common/netstandard2.0/Il2CppInterop.Common.dll");
-    if !built_dll.is_file() {
-        return Err("Expected upstream Common output was not found.".into());
-    }
     let candidate_root = build_root.join("candidate");
     fs::create_dir_all(&candidate_root).map_err(|e| e.to_string())?;
-    let candidate = candidate_root.join("Il2CppInterop.Common.dll");
-    copy_item(&built_dll, &candidate)?;
-    let candidate_bytes = fs::read(&candidate).map_err(|e| e.to_string())?;
+    let mut outputs = Vec::new();
+    for (file, target_framework, built) in pinned::IL2CPP_OUTPUTS {
+        let built_dll = source_root.wjoin(built);
+        if !built_dll.is_file() {
+            return Err(format!("Expected build output was not found: {built}"));
+        }
+        let candidate = candidate_root.join(file);
+        copy_item(&built_dll, &candidate)?;
+        let bytes = fs::read(&candidate).map_err(|e| e.to_string())?;
+        outputs.push(Value::obj(vec![
+            ("file", Value::s(file)),
+            ("packagePath", Value::s(format!("BepInEx/core/{file}"))),
+            ("targetFramework", Value::s(target_framework)),
+            ("candidate", path_value(&candidate)),
+            ("bytes", Value::n(bytes.len() as u64)),
+            ("sha256", Value::s(sha256_hex(&bytes))),
+        ]));
+    }
     let mut command = vec![Value::s("dotnet")];
     command.extend(arguments.iter().map(|a| Value::s(a.clone())));
     let record = Value::obj(vec![
-        ("sourceCommit", Value::s(source_commit)),
-        ("sourceArchiveSha256", Value::s(pinned::IL2CPP_SOURCE_SHA256)),
+        ("component", Value::s("Il2CppInterop")),
+        ("version", Value::s("1.6.0")),
+        ("upstreamTag", Value::s(pinned::IL2CPP_TAG)),
+        ("upstreamCommit", Value::s(upstream_commit)),
+        ("upstreamUrl", Value::s(format!("https://github.com/BepInEx/Il2CppInterop/tree/{upstream_commit}"))),
+        ("cherryPicks", Value::Array(pinned::IL2CPP_CHERRY_PICKS.iter().map(|c| Value::s(*c)).collect())),
+        ("sourceRevisionId", Value::s(pinned::IL2CPP_SOURCE_REVISION_ID)),
         ("sourceArchiveUrl", Value::s(pinned::IL2CPP_SOURCE_URL)),
-        ("inputRuntimeSha256", opt_str(input_runtime_sha256)),
-        ("originalCommonSha256", Value::s(pinned::IL2CPP_ORIGINAL_COMMON_SHA256)),
+        ("sourceArchiveSha256", Value::s(sha256_hex(&source_bytes))),
+        ("sourceContentSha256", Value::s(pinned::IL2CPP_SOURCE_CONTENT_SHA256)),
+        ("carxFiles", Value::s(pinned::IL2CPP_CARX_OVERLAY_DIR)),
+        ("carxContentSha256", Value::s(pinned::IL2CPP_CARX_CONTENT_SHA256)),
+        ("sourceChanges", Value::s(format!("{}/CARX-CHANGES.md", pinned::IL2CPP_CARX_OVERLAY_DIR))),
         ("sdk", Value::s(sdk)),
         ("configuration", Value::s("Release")),
-        ("targetFramework", Value::s("netstandard2.0")),
         ("debugType", Value::s("embedded")),
         ("sourceFilesVerified", Value::n(records.len() as u64)),
-        ("sourceChanges", Value::Array(vec![Value::s("global.json: sdk.rollForward latestFeature -> latestMajor; SDK selection only")])),
         ("command", Value::Array(command)),
-        ("candidate", path_value(&candidate)),
-        ("bytes", Value::n(candidate_bytes.len() as u64)),
-        ("sha256", Value::s(sha256_hex(&candidate_bytes))),
-        ("note", Value::s("The DLL is a compatible source-build candidate; a scanner result must be verified separately.")),
+        ("outputs", Value::Array(outputs)),
+        ("note", Value::s("Generator and HarmonySupport are not built; the runtime keeps the official BepInEx 6.0.0-be.791 files.")),
     ]);
     set_content(&build_root.join("build-record.json"), &[record.to_dotnet()], false)?;
     println!("{}", record.to_dotnet());
     Ok(record)
+}
+
+/// The candidate path of one output in a build-il2cppinterop record.
+pub fn il2cppinterop_candidate(record: &Value, file: &str) -> Res<PathBuf> {
+    record
+        .get("outputs")
+        .and_then(Value::as_array)
+        .and_then(|outputs| outputs.iter().find(|o| o.get("file").and_then(Value::as_str) == Some(file)))
+        .and_then(|o| o.get("candidate").and_then(Value::as_str))
+        .map(PathBuf::from)
+        .ok_or_else(|| format!("build-record.json has no {file} candidate"))
 }
 
 /// `& cmd 2>&1 | Tee-Object -FilePath <log>`: stdout and stderr lines go to
@@ -651,7 +723,7 @@ pub fn build_release(project_root: &Path, workspace: &Path, opts: &ReleaseOption
     package::validate_version(&opts.version)?;
     let scratch = std::env::temp_dir().join(format!("carx-{}", &util::guid_n()[..12]));
     fs::create_dir(&scratch).map_err(|e| format!("{}: {e}", scratch.display()))?;
-    let (dobby_dll, common_dll) = if let Some(zip) = &opts.reviewed_runtime_zip {
+    let dobby_dll = if let Some(zip) = &opts.reviewed_runtime_zip {
         let runtime = fs::canonicalize(zip).map(|p| util::strip_verbatim(&p)).map_err(|e| format!("{}: {e}", zip.display()))?;
         let bytes = fs::read(&runtime).map_err(|e| e.to_string())?;
         if !sha256_hex(&bytes).eq_ignore_ascii_case(pinned::REVIEWED_RUNTIME_SHA256) {
@@ -668,18 +740,20 @@ pub fn build_release(project_root: &Path, workspace: &Path, opts: &ReleaseOption
             }
             util::write_with_time(&target, &data, localtime::system_time_of_dos(entry.modified))?;
         }
-        (scratch.join("dobby.dll"), scratch.join("Il2CppInterop.Common.dll"))
+        scratch.join("dobby.dll")
     } else {
         let dobby_root = scratch.join("dobby");
-        let common_root = scratch.join("common");
         let dobby = build_dobby(project_root, &DobbyOptions { build_root: dobby_root, source_archive: None, cmake_path: None })?;
-        let common_zip = scratch.join("Il2CppInterop-source.zip");
-        util::download(pinned::IL2CPP_SOURCE_URL, &common_zip)?;
-        let common = build_il2cpp_common(project_root, &CommonInput::SourceZip(common_zip), Some(&common_root))?;
-        let dobby_dll = dobby.get("dll").and_then(Value::as_str).ok_or("build-provenance.json has no dll")?.to_string();
-        let common_dll = common.get("candidate").and_then(Value::as_str).ok_or("build-record.json has no candidate")?.to_string();
-        (PathBuf::from(dobby_dll), PathBuf::from(common_dll))
+        PathBuf::from(dobby.get("dll").and_then(Value::as_str).ok_or("build-provenance.json has no dll")?)
     };
+    // Il2CppInterop Runtime and Common are always built: the reviewed runtime
+    // holds the 1.5.3 files they replace.
+    let interop_root = scratch.join("il2cppinterop");
+    let interop_zip = scratch.join("Il2CppInterop-source.zip");
+    util::download(pinned::IL2CPP_SOURCE_URL, &interop_zip)?;
+    let interop = build_il2cppinterop(project_root, &interop_zip, Some(&interop_root))?;
+    let runtime_dll = il2cppinterop_candidate(&interop, "Il2CppInterop.Runtime.dll")?;
+    let common_dll = il2cppinterop_candidate(&interop, "Il2CppInterop.Common.dll")?;
     build(project_root, workspace, false)?;
     let report = package::package(&PackageInputs {
         project_root: project_root.to_path_buf(),
@@ -688,6 +762,7 @@ pub fn build_release(project_root: &Path, workspace: &Path, opts: &ReleaseOption
         version: opts.version.clone(),
         destination: opts.destination.clone(),
         dobby_dll,
+        il2cpp_runtime_dll: runtime_dll,
         il2cpp_common_dll: common_dll,
         bepinex_url: pinned::BEPINEX_URL.into(),
         bepinex_sha256: pinned::BEPINEX_ARCHIVE_SHA256.into(),
@@ -731,16 +806,57 @@ mod tests {
     }
 
     #[test]
-    fn il2cpp_common_rejects_wrong_source_before_creating_build_root() {
-        let dir = std::env::temp_dir().join(format!("xtask-common-{}", util::guid_n()));
+    fn il2cppinterop_rejects_wrong_source_before_creating_build_root() {
+        let dir = std::env::temp_dir().join(format!("xtask-il2cppinterop-{}", util::guid_n()));
         fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("build");
+        // Not a ZIP at all.
         let zip = dir.join("src.zip");
         fs::write(&zip, b"not the pinned archive").unwrap();
-        let root = dir.join("build");
-        let err = build_il2cpp_common(&dir, &CommonInput::SourceZip(zip), Some(&root)).unwrap_err();
-        assert!(err.contains("pinned official corresponding source"), "{err}");
+        assert!(build_il2cppinterop(&dir, &zip, Some(&root)).is_err());
+        assert!(!root.exists());
+        // A well-formed archive whose files are not upstream v1.6.0.
+        let mut w = crate::zip::Writer::new();
+        let t = crate::zip::DosTime::from_parts(2026, 12, 2, 0, 0, 0);
+        let top = format!("Il2CppInterop-{}/", pinned::IL2CPP_COMMIT);
+        w.add_dir(&top, t).unwrap();
+        w.add_file(&format!("{top}global.json"), b"{}", t).unwrap();
+        fs::write(&zip, w.finish().unwrap()).unwrap();
+        let err = build_il2cppinterop(&dir, &zip, Some(&root)).unwrap_err();
+        assert!(err.contains("pinned upstream Il2CppInterop v1.6.0 source"), "{err}");
+        assert!(!root.exists());
+        // Members outside the archive root are refused.
+        let mut w = crate::zip::Writer::new();
+        w.add_file("elsewhere/global.json", b"{}", t).unwrap();
+        fs::write(&zip, w.finish().unwrap()).unwrap();
+        let err = build_il2cppinterop(&dir, &zip, Some(&root)).unwrap_err();
+        assert!(err.contains("Unsafe source archive member"), "{err}");
         assert!(!root.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn il2cppinterop_overlay_matches_pins() {
+        assert_eq!(IL2CPP_CARX_OVERLAY_BYTES.len(), pinned::IL2CPP_CARX_OVERLAY.len());
+        for ((path, bytes), (pinned_path, sha)) in IL2CPP_CARX_OVERLAY_BYTES.iter().zip(pinned::IL2CPP_CARX_OVERLAY.iter()) {
+            assert_eq!(path, pinned_path);
+            assert_eq!(sha256_hex(bytes), *sha, "{path}");
+        }
+        let notes = std::str::from_utf8(IL2CPP_CARX_OVERLAY_BYTES[0].1).unwrap();
+        assert!(notes.contains(pinned::IL2CPP_COMMIT) && notes.contains(pinned::IL2CPP_SOURCE_REVISION_ID));
+        assert!(pinned::IL2CPP_CHERRY_PICKS.iter().all(|c| notes.contains(c)));
+        let global = std::str::from_utf8(IL2CPP_CARX_OVERLAY_BYTES[1].1).unwrap();
+        assert!(global.contains("\"rollForward\": \"latestMajor\""));
+        let project = std::str::from_utf8(IL2CPP_CARX_OVERLAY_BYTES[2].1).unwrap();
+        assert!(!project.contains("TerraFX"));
+    }
+
+    #[test]
+    fn source_content_digest_is_order_independent() {
+        let a = vec![("b/x.cs".to_string(), "01".to_string()), ("a.txt".to_string(), "02".to_string())];
+        let b = vec![a[1].clone(), a[0].clone()];
+        assert_eq!(source_content_sha256(&a), source_content_sha256(&b));
+        assert_eq!(source_content_sha256(&a), sha256_hex(b"02  a.txt\n01  b/x.cs\n"));
     }
 
     #[test]
