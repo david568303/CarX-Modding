@@ -9,7 +9,7 @@
 use crate::json::{self, Value};
 use crate::localtime;
 use crate::sha256::sha256_hex;
-use crate::util::{self, file_sha256, full_path, set_content, Res};
+use crate::util::{WinJoin, self, file_sha256, full_path, set_content, Res};
 use crate::zip::Archive;
 use std::collections::HashSet;
 use std::fs;
@@ -378,7 +378,7 @@ pub fn test_release(project_root: &Path, opts: &TestOptions) -> Res<PathBuf> {
     if !(1..=300).contains(&opts.timeout_seconds) {
         return Err("Cannot validate argument on parameter 'TimeoutSeconds'. The argument must be between 1 and 300.".into());
     }
-    let plugin_source = project_root.join(".work/build/VerificationPlugin/Release/net6.0/CarX.BepInEx.Verification.dll");
+    let plugin_source = project_root.wjoin(".work/build/VerificationPlugin/Release/net6.0/CarX.BepInEx.Verification.dll");
     if !plugin_source.is_file() {
         return Err("Build tests/VerificationPlugin before running the release test.".into());
     }
@@ -411,10 +411,10 @@ pub fn test_release(project_root: &Path, opts: &TestOptions) -> Res<PathBuf> {
     }
 
     let player_log = run_root.join("Player.release-test.log");
-    let bep_log = run_root.join("BepInEx/LogOutput.log");
-    let proof_path = run_root.join("BepInEx/verification-plugin.json");
-    let metadata_log = run_root.join("BepInEx/metadata-bootstrap.log");
-    let api_log = run_root.join("BepInEx/api-refresh.log");
+    let bep_log = run_root.wjoin("BepInEx/LogOutput.log");
+    let proof_path = run_root.wjoin("BepInEx/verification-plugin.json");
+    let metadata_log = run_root.wjoin("BepInEx/metadata-bootstrap.log");
+    let api_log = run_root.wjoin("BepInEx/api-refresh.log");
     let mut st = RunState {
         exit_code: None,
         process_id: None,
@@ -673,7 +673,7 @@ fn run_test(
         return Err("The copied original metadata changed during staging.".into());
     }
     st.isolated_copy_verified = true;
-    let plugin_directory = run_root.join("BepInEx/plugins");
+    let plugin_directory = run_root.wjoin("BepInEx/plugins");
     fs::create_dir_all(&plugin_directory).map_err(|e| e.to_string())?;
     fs::copy(plugin_source, plugin_directory.join("CarX.BepInEx.Verification.dll")).map_err(|e| e.to_string())?;
     for relative in ["doorstop_api.ini", "BepInEx/cache", "BepInEx/interop", "BepInEx/unity-libs"] {
@@ -780,7 +780,7 @@ fn run_test(
             return Err(format!("The runtime recreated a legacy compatibility directory: {relative}"));
         }
     }
-    let interop_dir = run_root.join("BepInEx/interop");
+    let interop_dir = run_root.wjoin("BepInEx/interop");
     st.interop_count = fs::read_dir(&interop_dir)
         .map_err(|_| format!("Cannot find path '{}' because it does not exist.", interop_dir.display()))?
         .filter_map(Result::ok)

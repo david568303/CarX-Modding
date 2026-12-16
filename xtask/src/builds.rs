@@ -19,7 +19,7 @@ use crate::localtime;
 use crate::package::{self, ExportInputs, PackageInputs};
 use crate::pinned;
 use crate::sha256::sha256_hex;
-use crate::util::{self, file_sha256, full_path, read_text, set_content, Res};
+use crate::util::{WinJoin, self, file_sha256, full_path, read_text, set_content, Res};
 use crate::zip::Archive;
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -38,7 +38,7 @@ const VC_COMPONENT: &str = "Microsoft.VisualStudio.Component.VC.Tools.x86.x64";
 
 fn vswhere_path() -> PathBuf {
     let pf86 = std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
-    Path::new(&pf86).join("Microsoft Visual Studio/Installer/vswhere.exe")
+    Path::new(&pf86).wjoin("Microsoft Visual Studio/Installer/vswhere.exe")
 }
 
 fn vswhere_property(vswhere: &Path, property: &str) -> Option<String> {
@@ -187,11 +187,11 @@ fn cargo_target_dir(workspace: &Path) -> PathBuf {
 
 /// Port of build-doorstop.ps1 / build-msvc.ps1 for the Rust loader.
 pub fn build_doorstop(project_root: &Path, workspace: &Path, release: bool) -> Res<PathBuf> {
-    let loader_manifest = workspace.join("crates/loader/Cargo.toml");
+    let loader_manifest = workspace.wjoin("crates/loader/Cargo.toml");
     if !loader_manifest.is_file() {
         return Err("The Rust loader source (crates/loader) was not found.".into());
     }
-    let build_root = full_path(&project_root.join(".work/build/doorstop-x64"));
+    let build_root = full_path(&project_root.wjoin(".work/build/doorstop-x64"));
     fs::create_dir_all(&build_root).map_err(|e| format!("{}: {e}", build_root.display()))?;
     let vswhere = vswhere_path();
     let vs_root = vswhere_property(&vswhere, "installationPath")
@@ -203,7 +203,7 @@ pub fn build_doorstop(project_root: &Path, workspace: &Path, release: bool) -> R
         cmd.args(["--features", "verbose"]);
     }
     util::run(&mut cmd, "Native DLL linking failed.")?;
-    let built_dll = cargo_target_dir(workspace).join("release/carx_loader.dll");
+    let built_dll = cargo_target_dir(workspace).wjoin("release/carx_loader.dll");
     if !built_dll.is_file() {
         return Err(format!("Native DLL linking failed: {} was not produced.", built_dll.display()));
     }
@@ -226,7 +226,7 @@ pub fn build_doorstop(project_root: &Path, workspace: &Path, release: bool) -> R
 
 /// Port of build.ps1: prepare the official runtime, then build the loader.
 pub fn build(project_root: &Path, workspace: &Path, debug_native: bool) -> Res<()> {
-    fs::create_dir_all(project_root.join(".work/build")).map_err(|e| e.to_string())?;
+    fs::create_dir_all(project_root.wjoin(".work/build")).map_err(|e| e.to_string())?;
     package::prepare_bepinex(project_root, false)?;
     build_doorstop(project_root, workspace, !debug_native)?;
     Ok(())
@@ -247,7 +247,7 @@ pub fn build_dobby(project_root: &Path, opts: &DobbyOptions) -> Res<Value> {
     let resource = project_root.join(pinned::DOBBY_RESOURCE);
     let integration = project_root.join(pinned::DOBBY_INTEGRATION);
     let output_root = full_path(&opts.build_root);
-    let long_include = output_root.join(format!(
+    let long_include = output_root.wjoin(format!(
         "source/Dobby-{source_commit}/source/InstructionRelocation/x86/x86_insn_decode/x86_opcode_modrm_reg_group.c"
     ));
     if long_include.to_string_lossy().encode_utf16().count() >= 260 {
@@ -260,7 +260,7 @@ pub fn build_dobby(project_root: &Path, opts: &DobbyOptions) -> Res<Value> {
         }
     }
     let archive = full_path(
-        &opts.source_archive.clone().unwrap_or_else(|| project_root.join(format!(".work/downloads/Dobby-{source_commit}.zip"))),
+        &opts.source_archive.clone().unwrap_or_else(|| project_root.wjoin(format!(".work/downloads/Dobby-{source_commit}.zip"))),
     );
     fetch_pinned(&archive, &source_url, pinned::DOBBY_SOURCE_SHA256, "Downloaded Dobby archive checksum mismatch; the archive was not accepted.")?;
     if !archive.is_file() || file_sha256(&archive)? != pinned::DOBBY_SOURCE_SHA256 {
@@ -440,7 +440,7 @@ pub enum CommonInput {
 
 /// Port of build-il2cpp-common.ps1. Returns the build record.
 pub fn build_il2cpp_common(project_root: &Path, input: &CommonInput, build_root: Option<&Path>) -> Res<Value> {
-    let build_root = full_path(&build_root.map(Path::to_path_buf).unwrap_or_else(|| project_root.join(".work/build/Il2CppInterop.Common-source")));
+    let build_root = full_path(&build_root.map(Path::to_path_buf).unwrap_or_else(|| project_root.wjoin(".work/build/Il2CppInterop.Common-source")));
     if build_root.exists() {
         return Err("BuildRoot must be a new directory; existing inputs and outputs are never overwritten.".into());
     }
@@ -542,7 +542,7 @@ pub fn build_il2cpp_common(project_root: &Path, input: &CommonInput, build_root:
     }
     set_content(&global_path, &[global.to_dotnet()], false)?;
 
-    let project = source_root.join("Il2CppInterop.Common/Il2CppInterop.Common.csproj");
+    let project = source_root.wjoin("Il2CppInterop.Common/Il2CppInterop.Common.csproj");
     let arguments: Vec<String> = vec![
         "build".into(),
         project.to_string_lossy().into_owned(),
@@ -575,7 +575,7 @@ pub fn build_il2cpp_common(project_root: &Path, input: &CommonInput, build_root:
     let record_values: Vec<Value> =
         records.iter().map(|(p, s)| Value::obj(vec![("path", Value::s(p.clone())), ("sha256", Value::s(s.clone()))])).collect();
     set_content(&input_root.join("source-files.json"), &[pipeline_json(&record_values)], false)?;
-    let built_dll = source_root.join("bin/Il2CppInterop.Common/netstandard2.0/Il2CppInterop.Common.dll");
+    let built_dll = source_root.wjoin("bin/Il2CppInterop.Common/netstandard2.0/Il2CppInterop.Common.dll");
     if !built_dll.is_file() {
         return Err("Expected upstream Common output was not found.".into());
     }
@@ -745,7 +745,7 @@ mod tests {
     #[test]
     fn dobby_rejects_changed_pinned_inputs() {
         let dir = std::env::temp_dir().join(format!("xtask-dobby-{}", util::guid_n()));
-        fs::create_dir_all(dir.join("patches/dobby")).unwrap();
+        fs::create_dir_all(dir.wjoin("patches/dobby")).unwrap();
         fs::write(dir.join(pinned::DOBBY_RESOURCE), b"changed").unwrap();
         fs::write(dir.join(pinned::DOBBY_INTEGRATION), b"changed").unwrap();
         let err = build_dobby(&dir, &DobbyOptions { build_root: dir.join("b"), source_archive: None, cmake_path: None }).unwrap_err();

@@ -118,4 +118,16 @@ mod tests {
             ["Capstone-LLVM.txt", "Capstone.NET-MIT.txt", "Dobby-Apache-2.0.txt", "dotnet-LICENSE.txt", "Microsoft.y.txt", "MSVC-x.txt", "pefile-MIT.txt", "Python-LICENSE.txt"]
         );
     }
+    /// Prints `$XTASK_SORT_LIST` (one relative path per line) in package
+    /// order, for comparison with .NET's `CurrentCultureIgnoreCase` sort.
+    #[test]
+    #[ignore]
+    fn print_sorted_list() {
+        let Some(p) = std::env::var_os("XTASK_SORT_LIST") else { return };
+        let text = std::fs::read_to_string(p).unwrap();
+        let mut v: Vec<String> = text.lines().filter(|l| !l.is_empty()).map(|l| l.replace('\\', "/")).collect();
+        sort_like_full_names(&mut v);
+        let out = std::env::var_os("XTASK_SORT_OUT").unwrap();
+        std::fs::write(out, v.join("\n")).unwrap();
+    }
 }

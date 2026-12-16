@@ -118,6 +118,22 @@ pub fn get_revision(dir: &Path) -> Res<String> {
     }
 }
 
+/// `Join-Path` with a `/`-separated relative path: PowerShell normalizes the
+/// separators, so the joined path uses `\` on Windows.
+pub trait WinJoin {
+    fn wjoin(&self, rel: impl AsRef<str>) -> PathBuf;
+}
+
+impl WinJoin for Path {
+    fn wjoin(&self, rel: impl AsRef<str>) -> PathBuf {
+        let mut p = self.to_path_buf();
+        for c in rel.as_ref().split('/').filter(|c| !c.is_empty()) {
+            p.push(c);
+        }
+        p
+    }
+}
+
 /// `[IO.Path]::GetFullPath`: absolute, `.`/`..` collapsed, no symlink resolution.
 pub fn full_path(p: &Path) -> PathBuf {
     std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
@@ -315,5 +331,25 @@ mod tests {
         assert!(member_target(d, "a/b.txt").is_ok());
         assert!(member_target(d, "../b.txt").is_err());
         assert!(member_target(d, "a/../../b").is_err());
+    }
+    #[test]
+    fn expand_archive_force_and_timestamps() {
+        let dir = std::env::temp_dir().join(format!("xtask-expand-{}", guid_n()));
+        fs::create_dir_all(&dir).unwrap();
+        let t = crate::zip::DosTime::from_parts(2023, 3, 4, 5, 6, 8);
+        let mut w = crate::zip::Writer::new();
+        w.add_dir("d/", t).unwrap();
+        w.add_file("d/f.txt", b"new", t).unwrap();
+        let zip = dir.join("a.zip");
+        fs::write(&zip, w.finish().unwrap()).unwrap();
+        let dest = dir.join("out");
+        fs::create_dir_all(dest.join("d")).unwrap();
+        fs::write(dest.join("d/f.txt"), b"old").unwrap();
+        assert!(expand_archive(&zip, &dest, false).is_err());
+        expand_archive(&zip, &dest, true).unwrap();
+        assert_eq!(fs::read(dest.join("d/f.txt")).unwrap(), b"new");
+        let m = fs::metadata(dest.join("d/f.txt")).unwrap().modified().unwrap();
+        assert_eq!(localtime::dos_time(m), t);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

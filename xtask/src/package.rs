@@ -23,7 +23,7 @@ use crate::json::{self, Value};
 use crate::localtime;
 use crate::pinned;
 use crate::sha256::sha256_hex;
-use crate::util::{self, file_sha256, full_path, get_revision, git_opt, guid_n, read_text, set_content};
+use crate::util::{WinJoin, self, file_sha256, full_path, get_revision, git_opt, guid_n, read_text, set_content};
 use crate::zip::{Archive, Writer};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -150,8 +150,8 @@ pub fn prepare_bepinex(project_root: &Path, archive_only: bool) -> Res<PathBuf> 
 }
 
 pub fn prepare_bepinex_with(project_root: &Path, archive_only: bool, url: &str, expected: &str) -> Res<PathBuf> {
-    let download_root = project_root.join(".work/downloads");
-    let runtime_root = project_root.join(".work/vendor/BepInEx");
+    let download_root = project_root.wjoin(".work/downloads");
+    let runtime_root = project_root.wjoin(".work/vendor/BepInEx");
     let archive = download_root.join(pinned::BEPINEX_ARCHIVE_NAME);
     fs::create_dir_all(&download_root).map_err(|e| format!("{}: {e}", download_root.display()))?;
     if !archive.exists() {
@@ -165,7 +165,7 @@ pub fn prepare_bepinex_with(project_root: &Path, archive_only: bool, url: &str, 
     }
     fs::create_dir_all(&runtime_root).map_err(|e| format!("{}: {e}", runtime_root.display()))?;
     util::expand_archive(&archive, &runtime_root, true)?;
-    if !runtime_root.join("BepInEx/core/BepInEx.Unity.IL2CPP.dll").exists() || !runtime_root.join("dotnet/coreclr.dll").exists() {
+    if !runtime_root.wjoin("BepInEx/core/BepInEx.Unity.IL2CPP.dll").exists() || !runtime_root.wjoin("dotnet/coreclr.dll").exists() {
         return Err("The pinned BepInEx archive is missing its IL2CPP loader or portable runtime.".into());
     }
     Ok(runtime_root)
@@ -218,7 +218,7 @@ pub fn cmd_package_licenses(root: &Path) -> Res<()> {
 }
 
 fn load_license_manifest(root: &Path) -> Res<Value> {
-    json::parse(&read_text(&root.join("licenses/manifest.json"))?)
+    json::parse(&read_text(&root.wjoin("licenses/manifest.json"))?)
 }
 
 fn excluded_notice(file: &str) -> bool {
@@ -341,7 +341,7 @@ fn add_package_file(source: &Path, stage: &Path, relative: &str) -> Res<()> {
 
 fn licenses_lines(inp: &PackageInputs, manifest: &Value, srcs: &[Source], loader_rev: &str) -> Res<Vec<String>> {
     let root = &inp.project_root;
-    let doorstop_root = root.join("src/Doorstop");
+    let doorstop_root = root.wjoin("src/Doorstop");
     let source_compliance = "licenses/SOURCE-COMPLIANCE.txt";
     let mut lines = vec![
         "CarX Drift Racing Online 2 runtime licenses and notices".to_string(),
@@ -388,7 +388,7 @@ fn licenses_lines(inp: &PackageInputs, manifest: &Value, srcs: &[Source], loader
 pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
     validate_version(&inp.version)?;
     let project_root = &inp.project_root;
-    let doorstop_root = project_root.join("src/Doorstop");
+    let doorstop_root = project_root.wjoin("src/Doorstop");
     let root_rev = get_revision(project_root)?;
     let native_rev = get_revision(&doorstop_root)?;
     let pinned_native = git_opt(project_root, &["rev-parse", "HEAD:src/Doorstop"]).map(|s| s.trim().to_string());
@@ -398,7 +398,7 @@ pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
     let loader_rev = get_revision(&inp.loader_root)?;
 
     let destination = inp.destination.clone().unwrap_or_else(|| {
-        project_root.join(format!("release/CarX-Drift-Racing-Online-2-BepInEx-Runtime-{}.zip", inp.version))
+        project_root.wjoin(format!("release/CarX-Drift-Racing-Online-2-BepInEx-Runtime-{}.zip", inp.version))
     });
     let zip_path = full_path(&destination);
     let ext_ok = zip_path.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("zip")).unwrap_or(false);
@@ -408,7 +408,7 @@ pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
     if let Some(parent) = zip_path.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
-    let stage = project_root.join(".work/package").join(format!("stage-{}", guid_n()));
+    let stage = project_root.wjoin(".work/package").join(format!("stage-{}", guid_n()));
     fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
 
     let official_path = prepare_bepinex_with(project_root, true, &inp.bepinex_url, &inp.bepinex_sha256)?;
@@ -430,7 +430,7 @@ pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
         let bytes = official.read(entry).map_err(|e| e.to_string())?;
         util::write_with_time(&target, &bytes, localtime::system_time_of_dos(entry.modified))?;
     }
-    let build = project_root.join(".work/build/doorstop-x64");
+    let build = project_root.wjoin(".work/build/doorstop-x64");
     add_package_file(&inp.il2cpp_common_dll, &stage, "BepInEx/core/Il2CppInterop.Common.dll")?;
     add_package_file(&inp.dobby_dll, &stage, "BepInEx/core/dobby.dll")?;
     add_package_file(&build.join("winhttp.dll"), &stage, "winhttp.dll")?;
@@ -548,7 +548,7 @@ pub struct ExportInputs {
 pub fn export_source(inp: &ExportInputs) -> Res<PathBuf> {
     validate_plain_name(&inp.version)?;
     let project_root = full_path(&inp.project_root);
-    let submodule_root = project_root.join("src/Doorstop");
+    let submodule_root = project_root.wjoin("src/Doorstop");
     let loader_root = full_path(&inp.loader_root);
     let release_root = project_root.join("release");
     fs::create_dir_all(&release_root).map_err(|e| e.to_string())?;
@@ -752,7 +752,7 @@ mod tests {
     fn end_to_end_package_and_export_source() {
         let base = std::env::temp_dir().join(format!("xtask-e2e-{}", guid_n()));
         let proj = base.join("CarX-Modding");
-        let door = proj.join("src/Doorstop");
+        let door = proj.wjoin("src/Doorstop");
         let rs = base.join("carx-rs");
         write(&door.join("LICENSE"), b"LGPL fork text\n");
         run_git(&door, &["init", "-q"]);
@@ -768,15 +768,15 @@ mod tests {
             sha256_hex(iced),
             sha256_hex(cap)
         );
-        write(&proj.join("licenses/manifest.json"), manifest.as_bytes());
-        write(&proj.join("licenses/Iced-MIT.txt"), iced);
-        write(&proj.join("licenses/Capstone-LLVM.txt"), cap);
-        write(&proj.join("licenses/dotnet-LICENSE.txt"), b"dotnet\n");
-        write(&proj.join("licenses/SOURCE-COMPLIANCE.txt"), b"Read SOURCE-DOWNLOADS.txt at the root of the runtime ZIP.\n");
+        write(&proj.wjoin("licenses/manifest.json"), manifest.as_bytes());
+        write(&proj.wjoin("licenses/Iced-MIT.txt"), iced);
+        write(&proj.wjoin("licenses/Capstone-LLVM.txt"), cap);
+        write(&proj.wjoin("licenses/dotnet-LICENSE.txt"), b"dotnet\n");
+        write(&proj.wjoin("licenses/SOURCE-COMPLIANCE.txt"), b"Read SOURCE-DOWNLOADS.txt at the root of the runtime ZIP.\n");
         run_git(&proj, &["init", "-q"]);
         run_git(&proj, &["add", "-A"]);
         run_git(&proj, &["commit", "-q", "-m", "p"]);
-        write(&rs.join("src/lib.rs"), b"// loader\n");
+        write(&rs.wjoin("src/lib.rs"), b"// loader\n");
         run_git(&rs, &["init", "-q"]);
         run_git(&rs, &["add", "-A"]);
         run_git(&rs, &["commit", "-q", "-m", "r"]);
@@ -797,11 +797,11 @@ mod tests {
             if name.ends_with('/') { w.add_dir(name, t).unwrap() } else { w.add_file(name, data, t).unwrap() }
         }
         let archive = w.finish().unwrap();
-        write(&proj.join(".work/downloads").join(pinned::BEPINEX_ARCHIVE_NAME), &archive);
-        write(&proj.join(".work/build/doorstop-x64/winhttp.dll"), b"MZ rust loader");
-        write(&proj.join(".work/build/doorstop-x64/.doorstop_version"), b"4.6.0-binary-api-compatibility\r\n");
-        write(&base.join("in/dobby.dll"), b"dobby");
-        write(&base.join("in/common.dll"), b"common");
+        write(&proj.wjoin(".work/downloads").join(pinned::BEPINEX_ARCHIVE_NAME), &archive);
+        write(&proj.wjoin(".work/build/doorstop-x64/winhttp.dll"), b"MZ rust loader");
+        write(&proj.wjoin(".work/build/doorstop-x64/.doorstop_version"), b"4.6.0-binary-api-compatibility\r\n");
+        write(&base.wjoin("in/dobby.dll"), b"dobby");
+        write(&base.wjoin("in/common.dll"), b"common");
 
         let inp = PackageInputs {
             project_root: proj.clone(),
@@ -809,13 +809,13 @@ mod tests {
             loader_repository: "owner/carx-rs".into(),
             version: "2.0.0".into(),
             destination: None,
-            dobby_dll: base.join("in/dobby.dll"),
-            il2cpp_common_dll: base.join("in/common.dll"),
+            dobby_dll: base.wjoin("in/dobby.dll"),
+            il2cpp_common_dll: base.wjoin("in/common.dll"),
             bepinex_url: "http://127.0.0.1:9/unused".into(),
             bepinex_sha256: sha256_hex(&archive),
         };
         let report = package(&inp).expect("package");
-        assert_eq!(report.zip_path, proj.join("release/CarX-Drift-Racing-Online-2-BepInEx-Runtime-2.0.0.zip"));
+        assert_eq!(report.zip_path, proj.wjoin("release/CarX-Drift-Racing-Online-2-BepInEx-Runtime-2.0.0.zip"));
         assert_eq!(verify_zip(&report.zip_path).unwrap(), report.sha256);
         let side = fs::read(with_suffix(&report.zip_path, ".sha256")).unwrap();
         assert_eq!(side, format!("{}  CarX-Drift-Racing-Online-2-BepInEx-Runtime-2.0.0.zip\r\n", report.sha256).into_bytes());

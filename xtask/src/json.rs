@@ -375,4 +375,13 @@ mod tests {
         assert!(parse("[1,]").is_err());
         assert!(parse("1 2").is_err());
     }
+    #[test]
+    fn newtonsoft_layout() {
+        let v = Value::obj(vec![
+            ("a", Value::n(1)),
+            ("b", Value::Array(vec![])),
+            ("c", Value::obj(vec![("d", Value::s("x\u{2028}\u{8}\"")), ("e", Value::Null)])),
+        ]);
+        assert_eq!(v.to_dotnet(), "{\r\n  \"a\": 1,\r\n  \"b\": [],\r\n  \"c\": {\r\n    \"d\": \"x\\u2028\\b\\\"\",\r\n    \"e\": null\r\n  }\r\n}");
+    }
 }
