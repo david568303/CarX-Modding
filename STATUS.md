@@ -14,7 +14,7 @@ untracked).
 |---|---|
 | UnityDoorstop C loader (`winhttp.dll`) | `crates/loader` (cdylib, shipped as `winhttp.dll`; the name only makes the game load it, its exports forward to the system DLL) |
 | C# `BepInEx.MetadataBootstrap.dll` | a generated managed shim of the same name (`xtask/src/shim.rs`, 10.5 KB, emitted by our own Rust code, with the original's version resource and assembly attributes) for the managed steps of `Entrypoint.Start`, plus native code inside the loader (`managed_boot`, `unity_libs`, `metadata`) for `FromEnvironment` through `Bootstrap.Prepare` |
-| `CarX.Capstone.dll` (Capstone 5.0.9) | `crates/disasm` (`capstone.rs` view over the in-house decoder) — no longer shipped |
+| `CarX.Capstone.dll` (Capstone 5.0.9) | `crates/disasm` (`capstone.rs` view over the in-house decoder) â€” no longer shipped |
 | Iced (C# metadata decoding) | `crates/il2cpp` native decoder port over `crates/disasm` |
 | PowerShell `tools/*.ps1`, Python CLIs | `xtask` subcommands |
 
@@ -61,7 +61,7 @@ hosts CoreCLR with a fake bootstrap API (see `xtask/src/shim_host.rs`);
 `.work/verify-d/shim_drive.py` runs the original DLL and the shim on the same
 fixtures and compares logs, stdout, stderr and exit codes. On .NET 6.0.7, 10
 BepInEx scenarios (start, `Start` throwing, `Start(int)`+`Start()`, `int Start()`,
-assembly name ≠ file name, missing type, missing method, missing dependency,
+assembly name â‰  file name, missing type, missing method, missing dependency,
 corrupt DLL, missing DLL) are byte-identical including stack frames, and 5
 corrupt `Iced.dll` files give the original's failure entry byte for byte.
 
@@ -132,8 +132,9 @@ is a change to the original algorithms, not part of the port.
   its own assembly file). The file name plays no part: one cache rebuild after
   upgrading.
 - Downloads run the original's `Download` IL on .NET's `HttpClient` through
-  the shim. Without the shim (unit tests) the loader's WinHTTP client stands
-  in.
+  the shim (identical by construction, including IE/PAC proxies and proxy
+  authentication). Without the shim's downloader a download fails with a
+  `DownloadError` naming it; the loader has no network code of its own.
 - Package ZIPs match .NET 10 (PowerShell 7.6) byte for byte, not .NET 8
   (PowerShell 7.4). Key order of PowerShell-hashtable JSON objects was random
   in the original; xtask uses the script order.

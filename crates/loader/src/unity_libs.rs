@@ -3,8 +3,8 @@
 //! BepInEx's interop generator unstrips against.
 //!
 //! The network, clock and log are passed in ([`Host`]), so the decision logic
-//! is tested without a network; the loader supplies WinHTTP and the Windows
-//! clock. File access is `std::fs`. No `unsafe`.
+//! is tested without a network; in the game the shim's .NET `HttpClient`
+//! (the original `Download` IL) and the Windows clock are supplied. File access is `std::fs`. No `unsafe`.
 
 use std::fs;
 use std::io;
@@ -22,8 +22,6 @@ pub const DEFAULT_SOURCE: &str = "https://unity.bepinex.dev/libraries/{VERSION}.
 pub const MAXIMUM_ARCHIVE_BYTES: u64 = 64 * 1024 * 1024;
 /// The overall download deadline.
 pub const DEADLINE: Duration = Duration::from_secs(45);
-/// `HttpClient.Timeout` and the per-download cancellation.
-pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A failure of one download.
 #[derive(Debug, Clone, PartialEq, Eq)]
