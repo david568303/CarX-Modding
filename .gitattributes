@@ -3,3 +3,9 @@
 *.patch -text -whitespace
 # Exact upstream notice and asset bytes are covered by checksum manifests.
 /licenses/** -text -whitespace
+# Upstream runtime sources keep their original bytes; their own
+# .gitattributes files still apply inside each directory.
+/src/BepInEx/** -text -whitespace
+/src/Il2CppInterop/** -text -whitespace
+/src/Dobby/** -text -whitespace
+/src/Capstone/** -text -whitespace
