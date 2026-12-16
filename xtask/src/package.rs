@@ -14,9 +14,10 @@
 //! Byte-level fidelity: member order (`Sort-Object FullName`, see
 //! `culture.rs`), DOS timestamps (staged file times; `CreateEntry` uses now),
 //! .NET ZIP header layout (`zip.rs`), CRLF from `Set-Content`, and
-//! Newtonsoft JSON layout are reproduced. Deflate bytes differ (`deflate.rs`)
-//! and so do key orders the original took from unordered hashtables, which
-//! .NET randomizes per process.
+//! Newtonsoft JSON layout are reproduced, and so is the DEFLATE data
+//! (`deflate.rs`, the zlib-ng 2.2.5 compressor of .NET 10). Only key orders the
+//! original took from unordered hashtables differ: .NET randomizes them per
+//! process.
 
 use crate::culture::{ntfs_cmp, sort_like_full_names};
 use crate::json::{self, Value};
@@ -478,17 +479,7 @@ pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
     set_content(&manifest_path, &[manifest.to_dotnet()], false)?;
 
     let temporary = with_suffix(&zip_path, &format!(".{}.partial", guid_n()));
-    let mut w = Writer::new();
-    for dir in ["BepInEx/plugins/", "BepInEx/patchers/"] {
-        w.add_dir(dir, localtime::dos_now()).map_err(|e| e.to_string())?;
-    }
-    for name in names.iter().map(String::as_str).chain([pinned::MANIFEST_PATH]) {
-        let path = stage.join(name);
-        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mtime = fs::metadata(&path).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
-        w.add_file(name, &bytes, localtime::dos_time(mtime)).map_err(|e| e.to_string())?;
-    }
-    let bytes = w.finish().map_err(|e| e.to_string())?;
+    let bytes = runtime_zip_bytes(&stage, &names, localtime::dos_now())?;
     fs::write(&temporary, &bytes).map_err(|e| format!("{}: {e}", temporary.display()))?;
 
     let check = Archive::parse_unchecked(fs::read(&temporary).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
@@ -509,6 +500,23 @@ pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
     let hash = file_sha256(&zip_path)?;
     write_sidecar(&zip_path, &hash)?;
     Ok(PackageReport { zip_path, stage_path: stage, sha256: hash, file_count: records.len() + 1 })
+}
+
+/// The ZIP package.ps1 writes from the staging directory: the two directory
+/// entries (`CreateEntry`, current time), every staged file in `names` order,
+/// then the manifest (`CreateEntryFromFile(..., Optimal)`, file time).
+pub fn runtime_zip_bytes(stage: &Path, names: &[String], dir_time: crate::zip::DosTime) -> Res<Vec<u8>> {
+    let mut w = Writer::new();
+    for dir in ["BepInEx/plugins/", "BepInEx/patchers/"] {
+        w.add_dir(dir, dir_time).map_err(|e| e.to_string())?;
+    }
+    for name in names.iter().map(String::as_str).chain([pinned::MANIFEST_PATH]) {
+        let path = stage.join(name);
+        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+        w.add_file(name, &bytes, localtime::dos_time(mtime)).map_err(|e| e.to_string())?;
+    }
+    w.finish().map_err(|e| e.to_string())
 }
 
 fn package_manifest(version: &str, root_rev: &str, native_rev: &str, srcs: &[Source], records: &[(String, u64, String)]) -> Value {
@@ -607,7 +615,7 @@ pub fn export_source(inp: &ExportInputs) -> Res<PathBuf> {
         ("loaderRevision", Value::s(loader_revision)),
         ("version", Value::s(inp.version.clone())),
     ]);
-    zip.add_file("SOURCE-REVISION.json", revision_json.to_dotnet().as_bytes(), localtime::dos_now()).map_err(|e| e.to_string())?;
+    zip.add_text("SOURCE-REVISION.json", &revision_json.to_dotnet(), localtime::dos_now()).map_err(|e| e.to_string())?;
     let bytes = zip.finish().map_err(|e| e.to_string())?;
     fs::write(&output, &bytes).map_err(|e| format!("{}: {e}", output.display()))?;
     write_sidecar(&output, &sha256_hex(&bytes))?;
@@ -896,5 +904,50 @@ mod tests {
         assert!(rev.starts_with("{\r\n  \"repository\": \"https://github.com/david568303/CarX-Modding\",\r\n"));
         assert!(rev.ends_with("\"version\": \"2.0.0\"\r\n}"));
         let _ = fs::remove_dir_all(&base);
+    }
+    /// Whole-archive differential check against .NET 10 (`XTASK_ZIP_DIFF`
+    /// holds `stage/`, `pkg-net.zip(.names)`, `export.list`, `rev.txt` and
+    /// `exp-net.zip` written by a scratch C# program).
+    #[test]
+    #[ignore]
+    fn archives_match_dotnet() {
+        let Some(base) = std::env::var_os("XTASK_ZIP_DIFF").map(PathBuf::from) else { return };
+        let net = fs::read(base.join("pkg-net.zip")).unwrap();
+        let dir_time = Archive::parse_unchecked(net.clone()).unwrap().entries[0].modified;
+        let stage = base.join("stage");
+        let mut all = Vec::new();
+        child_items(&stage, &mut all).unwrap();
+        let mut names: Vec<String> = all
+            .iter()
+            .filter(|(_, m)| m.is_file())
+            .map(|(p, _)| relative_slash(&stage, p).unwrap())
+            .filter(|n| n != pinned::MANIFEST_PATH)
+            .collect();
+        crate::culture::sort_like_full_names(&mut names);
+        let net_names: Vec<String> = fs::read_to_string(base.join("pkg-net.zip.names")).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(names, net_names);
+        let ours = runtime_zip_bytes(&stage, &names, dir_time).unwrap();
+        let at = ours.iter().zip(&net).position(|(a, b)| a != b);
+        assert!(ours == net, "package zip differs: {} vs {} bytes, first difference at {at:?}", ours.len(), net.len());
+
+        let net = fs::read(base.join("exp-net.zip")).unwrap();
+        let rev_time = Archive::parse_unchecked(net.clone()).unwrap().entries.last().unwrap().modified;
+        let mut w = Writer::new();
+        for line in fs::read_to_string(base.join("export.list")).unwrap().lines() {
+            let (path, entry) = line.split_once('|').unwrap();
+            let bytes = fs::read(path).unwrap();
+            let mtime = fs::metadata(path).unwrap().modified().unwrap();
+            w.add_file(entry, &bytes, localtime::dos_time(mtime)).unwrap();
+        }
+        w.add_text("SOURCE-REVISION.json", &fs::read_to_string(base.join("rev.txt")).unwrap(), rev_time).unwrap();
+        let ours = w.finish().unwrap();
+        let (za, zb) = (Archive::parse_unchecked(ours.clone()).unwrap(), Archive::parse_unchecked(net.clone()).unwrap());
+        for (a, b) in za.entries.iter().zip(&zb.entries) {
+            if (a.name.as_str(), a.crc, a.compressed_size, a.size, a.modified) != (b.name.as_str(), b.crc, b.compressed_size, b.size, b.modified) {
+                eprintln!("entry {} ours ({}, {}, {:?}) net {} ({}, {}, {:?})", a.name, a.compressed_size, a.size, a.modified, b.name, b.compressed_size, b.size, b.modified);
+            }
+        }
+        let at = ours.iter().zip(&net).position(|(a, b)| a != b);
+        assert!(ours == net, "export zip differs: {} vs {} bytes, first difference at {at:?}", ours.len(), net.len());
     }
 }

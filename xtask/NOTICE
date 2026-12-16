@@ -1,0 +1,16 @@
+xtask
+
+xtask/src/deflate.rs is a Rust translation of parts of zlib-ng 2.2.5
+(https://github.com/zlib-ng/zlib-ng/tree/2.2.5): deflate.c (deflate,
+fill_window, read_buf, flush_pending), deflate_medium.c, deflate_p.h,
+insert_string.c/insert_string_tpl.h, match_tpl.h, trees.c and trees_emit.h.
+It reproduces the DEFLATE output of .NET 10's System.IO.Compression, which
+bundles that zlib-ng release, so release ZIPs are byte-identical to the ones
+the original PowerShell packagers wrote.
+
+zlib-ng is (C) 1995-2024 Jean-loup Gailly and Mark Adler and the zlib-ng
+contributors; deflate_medium.c is (C) 2013 Intel Corporation (Arjan van de
+Ven). It is distributed under the zlib license, reproduced in
+licenses/zlib-ng-Zlib.txt. This translation is an altered version of that
+software: it was rewritten in Rust and reduced to the raw-deflate, level-6,
+memLevel-8 configuration .NET uses.
