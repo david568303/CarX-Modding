@@ -168,7 +168,7 @@ fn run(
 
     unity_libs::prepare(platform, &context.bepinex_root, &context.metadata.config, &log_path, version)?;
     log(platform, &log_path, "Preparing metadata before BepInEx startup.")?;
-    metadata::prepare_logged(&context.metadata, &product, &mut |line| log(platform, &log_path, line))?;
+    metadata::prepare(&context.metadata, &product, &mut |line| log(platform, &log_path, line))?;
 
     // BepInEx reads these variables inside its own Start(). Use its real
     // assembly path so its normal path discovery remains authoritative.

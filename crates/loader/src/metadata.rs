@@ -109,22 +109,8 @@ pub fn paths_for(
 /// `Bootstrap.Prepare(context, logPath)` with the real decoder.
 /// `product_version` is `FileVersionInfo.GetVersionInfo(UnityPlayer.dll).ProductVersion`
 /// (`""` for none), which `MetadataNormalizer.GetSchema` reads.
-pub fn prepare_logged(paths: &Paths, product_version: &str, log: &mut Log<'_>) -> Result<Prepared, BootError> {
+pub fn prepare(paths: &Paths, product_version: &str, log: &mut Log<'_>) -> Result<Prepared, BootError> {
     prepare_with(paths, log, &mut |p, temporary, log| run_decoder(p, product_version, temporary, log))
-}
-
-/// [`prepare_logged`] for the native entry (`ffi/entry.rs`), which has no
-/// bootstrap log: reads the product version itself, discards the log lines,
-/// and returns the exception as text.
-pub fn prepare(paths: &Paths) -> Result<Prepared, String> {
-    #[cfg(windows)]
-    let product = crate::ffi::sysapi::product_version(&paths.unity_player.to_string_lossy())
-        .ok()
-        .flatten()
-        .unwrap_or_default();
-    #[cfg(not(windows))]
-    let product = String::new();
-    prepare_logged(paths, &product, &mut |_| Ok(())).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
