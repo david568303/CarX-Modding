@@ -5,7 +5,6 @@
 //! Matches `DllEntry`, `inject` and `il2cpp_doorstop_bootstrap` in the C code.
 
 use crate::config::Config;
-use crate::winpath::file_name;
 
 /// Name of the managed entry point the bootstrap invokes.
 pub const ENTRYPOINT_TYPE: &str = "Doorstop.Entrypoint";
@@ -72,7 +71,7 @@ pub struct ManagedEnv {
 /// with `;`, as the C code does.
 pub fn managed_env(config: &Config, process_path: &str, corlib_dir: &str) -> Option<ManagedEnv> {
     let target = config.target_assembly.as_deref()?;
-    let target_dir = crate::winpath::folder_name(target);
+    let target_dir = c_folder_name(target);
     Some(ManagedEnv {
         initialized: "TRUE",
         invoke_dll_path: target.to_string(),
@@ -85,7 +84,52 @@ pub fn managed_env(config: &Config, process_path: &str, corlib_dir: &str) -> Opt
 /// Returns the managed entry point's assembly name (the target file name
 /// without its extension), which CoreCLR's `create_delegate` takes.
 pub fn target_assembly_name(target: &str) -> String {
-    file_name(target, false)
+    c_file_name(target, false)
+}
+
+/// `PathParts` of `split_path` in `src/windows/util.c`, in UTF-16 units:
+/// `(ext, parent, len)`.
+///
+/// The C loop runs `for (i = len - 1; i > 0; i--)`: index 0 is never
+/// inspected, and `parent` is 0 when no separator was found. The first `.`
+/// seen from the end (before any separator) is the extension start.
+fn c_split_path(path: &[u16]) -> (usize, usize, usize) {
+    let len = path.len();
+    let mut ext = len;
+    let mut i = len.saturating_sub(1);
+    while i > 0 {
+        let c = path[i];
+        if c == u16::from(b'.') && ext == len {
+            ext = i;
+        } else if c == u16::from(b'\\') || c == u16::from(b'/') {
+            break;
+        }
+        i -= 1;
+    }
+    (ext, i, len)
+}
+
+/// `get_folder_name` (`src/windows/util.c`): the units before the last
+/// separator, or the empty string when there is none. Separators are kept as
+/// they are (a `/` stays a `/`).
+pub fn c_folder_name(path: &str) -> String {
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let (_, parent, _) = c_split_path(&units);
+    String::from_utf16_lossy(&units[..parent])
+}
+
+/// `get_file_name` (`src/windows/util.c`). Copies from `parent + 1`, so a
+/// path with no separator loses its first unit (`"winhttp.dll"` gives
+/// `"inhttp"`, as in C), and a dotfile has an empty stem.
+pub fn c_file_name(path: &str, with_ext: bool) -> String {
+    let units: Vec<u16> = path.encode_utf16().collect();
+    let (ext, parent, len) = c_split_path(&units);
+    let end = if with_ext { len } else { ext };
+    let result_len = end - parent;
+    if result_len <= 1 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&units[parent + 1..parent + result_len])
 }
 
 #[cfg(test)]
@@ -137,6 +181,22 @@ mod tests {
     #[test]
     fn managed_env_needs_a_target() {
         assert!(managed_env(&Config::default(), "C:\\G\\x.exe", "C:\\c").is_none());
+    }
+
+    #[test]
+    fn c_path_helpers_match_util_c() {
+        assert_eq!(c_folder_name("C:\\Game\\CarX.exe"), "C:\\Game");
+        assert_eq!(c_folder_name("C:/Game/x.dll"), "C:/Game");
+        assert_eq!(c_folder_name("x.dll"), "");
+        assert_eq!(c_file_name("C:\\Game\\winhttp.dll", false), "winhttp");
+        assert_eq!(c_file_name("C:\\Game\\winhttp.dll", true), "winhttp.dll");
+        assert_eq!(c_file_name("winhttp.dll", false), "inhttp");
+        assert_eq!(c_file_name("winhttp.dll", true), "inhttp.dll");
+        assert_eq!(c_file_name("C:\\d\\.name", false), "");
+        assert_eq!(c_file_name("C:\\d\\a.b.c", false), "a.b");
+        assert_eq!(c_file_name("C:\\d.x\\name", false), "name");
+        assert_eq!(c_file_name("\\foo", true), "foo");
+        assert_eq!(c_file_name("a", false), "");
     }
 
     #[test]

@@ -1,353 +1,481 @@
-//! IL2CPP startup: the `il2cpp_init` redirect and `il2cpp_doorstop_bootstrap`.
+//! IL2CPP startup and the native export resolver.
 //!
-//! Port of the `il2cpp_init` branch of `get_proc_address_detour`,
-//! `init_il2cpp` and `il2cpp_doorstop_bootstrap` in `src/bootstrap.c` and
-//! `src/windows/entrypoint.c`.
+//! Ports, step for step:
 //!
-//! Every decision goes through the pure modules: `config`, `bootstrap::decide`
-//! (already applied in `entry`), `bootstrap::managed_env` and
-//! `bootstrap::target_assembly_name`. This file performs only the Win32 and
-//! CoreCLR calls those decisions require.
-//!
-//! Not ported here, and why:
-//!
-//! * The native export alias (`doorstop_export_alias`) is wired. The map is
-//!   built in memory by `api_map::ensure_once`, which runs from `bind` when
-//!   GameAssembly does not export `il2cpp_init`. Its result is stored in
-//!   `State.alias_ini`. If the build fails, only the canonical name is used.
-//! * The CoreCLR `GetProcAddress` resolver (`doorstop_get_proc_address`). Its
-//!   detour in `coreclr_iat` is a pass-through to the loader's kernel32. The
-//!   native-binding fallback is not ported.
+//! * `il2cpp_resolver.c`: `doorstop_export_alias`, `doorstop_resolve_export`
+//!   (the C `dlsym`), `doorstop_get_proc_address` (the CoreCLR detour).
+//! * `doorstop_prepare_api_map` and `doorstop_find_native_api`
+//!   (`map_refresh.c`): the guard (GameAssembly without `il2cpp_init`, not on
+//!   the preparing thread), the one-time preparation through
+//!   `InitOnceExecuteOnce`, and the lookup against the prepared module. The
+//!   discovery and publication themselves are `api_map::ensure_once`.
+//! * `begin_runtime_binding`/`end_runtime_binding` (`entrypoint.c`).
+//! * The `il2cpp_init` branch of `get_proc_address_detour` (`bind_init`).
+//! * `init_il2cpp` and `il2cpp_doorstop_bootstrap` (`bootstrap.c`). When the
+//!   target assembly is `BepInEx.Unity.IL2CPP.dll`, the managed bootstrap that
+//!   the C# `Doorstop.Entrypoint.Start` ran is done natively here
+//!   (`managed_boot::prepare`) between `coreclr_initialize` and
+//!   `coreclr_create_delegate`.
 
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
-
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
+use std::path::Path;
 use std::sync::OnceLock;
 
-use super::{api_map, coreclr_iat, iat, trace, win};
-use crate::alias::{init_target, InitTarget};
-use crate::bootstrap::{managed_env, target_assembly_name, ENTRYPOINT_METHOD, ENTRYPOINT_TYPE};
+use super::boot_platform::NativePlatform;
+use super::clog::{clog, Arg};
+use super::{api_map, coreclr_iat, win};
+use crate::alias::alias_for;
+use crate::bootstrap::{c_file_name, c_folder_name, ENTRYPOINT_METHOD, ENTRYPOINT_TYPE};
 use crate::config::Config;
 use crate::ini::Ini;
-use crate::log::Level;
-use crate::winpath::folder_name;
+use crate::managed_boot;
+use crate::unity_libs::BootError;
 
-/// `int il2cpp_init(const char *domain_name)`, the game's own export.
-pub type Il2CppInitFn = unsafe extern "C" fn(*const u8) -> i32;
+/// The target file name that selects the native managed bootstrap.
+const BEPINEX_IL2CPP_ASSEMBLY: &str = "BepInEx.Unity.IL2CPP.dll";
 
-/// Runtime exports that `load_il2cpp_funcs` requires before the redirect is
-/// published. `il2cpp_init` is not in this list: it is resolved through
-/// `init_target`, which accepts the canonical name or the mapped alias.
-const REQUIRED_RUNTIME_EXPORTS: [&str; 2] = ["il2cpp_runtime_invoke", "il2cpp_method_get_name"];
-
-/// Address of the game's real `il2cpp_init`. Zero until `bind` runs.
-static ORIGINAL_INIT: AtomicUsize = AtomicUsize::new(0);
-/// The configuration and paths the bootstrap reads. Written once by `publish`
-/// before any hook is installed, and never freed.
-static STATE: AtomicPtr<State> = AtomicPtr::new(core::ptr::null_mut());
-/// Set by `arm` only after every IAT hook is in place. `bind` refuses until
-/// then, so a failed install never redirects `il2cpp_init`.
-static ARMED: AtomicBool = AtomicBool::new(false);
-/// Set by the first `bootstrap_coreclr` call. Later calls to the game's
-/// `il2cpp_init` skip the bootstrap.
-///
-/// Deliberate deviation from the C IL2CPP path, which has no guard. This avoids
-/// a double startup (a second coreclr load and a second `Doorstop.Entrypoint.Start`).
-/// The C mono path does have one (`bootstrap.c:25`).
-static BOOTSTRAPPED: AtomicBool = AtomicBool::new(false);
-
-/// Everything the bootstrap reads, published once.
+/// Everything the runtime paths read: the C globals `config` and the
+/// `DoorstopPaths` values that outlive `DllEntry`.
 #[derive(Debug)]
 pub struct State {
     pub config: Config,
-    /// Full path of the game executable (`program_path()` in C).
-    pub process_path: String,
-    /// Parsed alias map (the `[Exports]` text that `doorstop_api.ini` holds),
-    /// built in memory by `api_map::ensure_once`. Empty until that runs, or
-    /// when the build fails. While empty, `bind` uses the canonical
-    /// `il2cpp_init` only.
+    /// This loader's module path (`paths->doorstop_path`).
+    pub doorstop_path: String,
+    /// The `[Exports]` map built by `api_map::ensure_once`.
     pub alias_ini: OnceLock<Ini>,
 }
 
-/// Publishes the state. The first call wins; a later call is dropped, which
-/// matches the one-time globals in the C code.
-pub fn publish(config: Config, process_path: String) {
-    let raw = Box::into_raw(Box::new(State { config, process_path, alias_ini: OnceLock::new() }));
-    if STATE
-        .compare_exchange(core::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        // SAFETY: `raw` came from Box::into_raw above and was never stored, so
-        // this is the only owner.
+static STATE: AtomicPtr<State> = AtomicPtr::new(core::ptr::null_mut());
+
+/// Publishes the loaded configuration. Called once from `DllMain`.
+pub fn publish(config: Config, doorstop_path: String) {
+    let raw = Box::into_raw(Box::new(State { config, doorstop_path, alias_ini: OnceLock::new() }));
+    if STATE.compare_exchange(core::ptr::null_mut(), raw, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        // SAFETY: `raw` came from Box::into_raw above and was never stored.
         drop(unsafe { Box::from_raw(raw) });
     }
 }
 
-/// Marks the redirect as allowed. Called by `inject::install` after every hook
-/// has succeeded. Until then `bind` returns `None`.
-pub fn arm() {
-    ARMED.store(true, Ordering::Release);
+/// The published state, or `None` before `publish`.
+pub fn state() -> Option<&'static State> {
+    let p = STATE.load(Ordering::Acquire);
+    // SAFETY: a non-null pointer was stored by `publish` from Box::into_raw
+    // and is never freed, so it is valid for 'static.
+    if p.is_null() { None } else { Some(unsafe { &*p }) }
 }
 
-/// Stores the alias map built by `api_map`. Returns false if the state is not
-/// published or a map is already stored.
+/// Stores the map built by `api_map`. False if a map is already stored or
+/// the state is not published.
 pub fn store_alias_ini(ini: Ini) -> bool {
     state().is_some_and(|s| s.alias_ini.set(ini).is_ok())
 }
 
-/// Directory of the game executable (`app_dir`), or `None` before `publish`.
+/// The game folder (`get_folder_name(program_path())`), or `None` before
+/// `publish`.
 pub fn app_dir() -> Option<String> {
-    state().map(|s| folder_name(&s.process_path))
+    state()?;
+    Some(c_folder_name(&win::module_file_name(core::ptr::null_mut()).unwrap_or_default()))
 }
 
-fn state() -> Option<&'static State> {
-    let p = STATE.load(Ordering::Acquire);
-    // SAFETY: a non-null pointer was stored by `publish` from Box::into_raw.
-    // It is never freed, so it is valid for 'static.
-    if p.is_null() { None } else { Some(unsafe { &*p }) }
+// ---------------------------------------------------------------------------
+// Win32 synchronisation used by the C code
+// ---------------------------------------------------------------------------
+
+type InitOnceFn = unsafe extern "system" fn(*mut c_void, *mut c_void, *mut *mut c_void) -> i32;
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn InitOnceExecuteOnce(once: *mut c_void, f: InitOnceFn, parameter: *mut c_void, context: *mut *mut c_void) -> i32;
+    fn AcquireSRWLockExclusive(lock: *mut c_void);
+    fn ReleaseSRWLockExclusive(lock: *mut c_void);
 }
 
-/// Replacement for `il2cpp_init`. Calls the game's original, then runs the
-/// CoreCLR bootstrap, and returns the original's result. Mirrors `init_il2cpp`.
+/// `IS_INTRESOURCE(name)`.
+pub fn is_intresource(name: *const u8) -> bool {
+    (name as usize) >> 16 == 0
+}
+
+// ---------------------------------------------------------------------------
+// map_refresh.c: doorstop_prepare_api_map / doorstop_find_native_api
+// ---------------------------------------------------------------------------
+
+/// `preparation` (`INIT_ONCE_STATIC_INIT`).
+static PREPARATION: AtomicUsize = AtomicUsize::new(0);
+/// `preparation_owner`.
+static PREPARATION_OWNER: AtomicU32 = AtomicU32::new(0);
+/// `prepared_module`: set only when a map was built and published.
+static PREPARED_MODULE: AtomicUsize = AtomicUsize::new(0);
+
+/// `prepare_once`: the callback run once, by the first thread.
+unsafe extern "system" fn prepare_once(_once: *mut c_void, parameter: *mut c_void, _context: *mut *mut c_void) -> i32 {
+    PREPARATION_OWNER.store(win::current_thread_id(), Ordering::SeqCst);
+    if let Some(dir) = app_dir() {
+        api_map::ensure_once(parameter, &dir);
+        if state().is_some_and(|s| s.alias_ini.get().is_some()) {
+            // The map owns a reference to GameAssembly for the process
+            // lifetime, as C keeps the one taken with GetModuleHandleExW.
+            win::pin_module_from_address(parameter);
+            PREPARED_MODULE.store(parameter as usize, Ordering::SeqCst);
+        }
+    }
+    PREPARATION_OWNER.store(0, Ordering::SeqCst);
+    1
+}
+
+/// `doorstop_prepare_api_map(module)`.
+pub fn prepare_api_map(module: win::Module) {
+    if !module.is_null()
+        && win::module_handle_loaded("GameAssembly.dll") == Some(module)
+        && win::proc_address(module, "il2cpp_init").is_none()
+        && PREPARATION_OWNER.load(Ordering::SeqCst) != win::current_thread_id()
+    {
+        // SAFETY: PREPARATION is a pointer-sized, zero-initialised static,
+        // which is INIT_ONCE_STATIC_INIT. `prepare_once` has the PINIT_ONCE_FN
+        // signature. Other threads block until the first call completes, as in C.
+        unsafe { InitOnceExecuteOnce(PREPARATION.as_ptr().cast(), prepare_once, module, core::ptr::null_mut()) };
+    }
+}
+
+/// One verified binding: the actual export name and its address.
+pub struct Binding {
+    pub actual: String,
+    pub address: usize,
+}
+
+/// `doorstop_find_native_api(module, canonical)`: the binding with exactly
+/// this canonical name (`strcmp`), only on the prepared module.
+pub fn find_native_api(module: win::Module, canonical: &[u8]) -> Option<Binding> {
+    if module.is_null() || module as usize != PREPARED_MODULE.load(Ordering::SeqCst) {
+        return None;
+    }
+    let name = core::str::from_utf8(canonical).ok()?;
+    let ini = state()?.alias_ini.get()?;
+    let alias = alias_for(ini, name)?;
+    Some(Binding { actual: alias.actual, address: module as usize + alias.export_rva as usize })
+}
+
+/// `doorstop_export_alias(module, canonical, alias, capacity)`.
+pub fn export_alias(module: win::Module, canonical: &str, capacity: usize) -> Option<String> {
+    if capacity < 2 {
+        return None;
+    }
+    let binding = find_native_api(module, canonical.as_bytes())?;
+    if binding.actual.len() >= capacity {
+        return None;
+    }
+    Some(binding.actual)
+}
+
+/// `doorstop_resolve_export(module, canonical)`: the real export first; for
+/// a name (not an ordinal) that is missing, the verified binding's address.
 ///
 /// # Safety
-/// The game calls this through its IAT in place of `il2cpp_init`. `domain` is
-/// the NUL-terminated name the game passes, forwarded unchanged.
-pub unsafe extern "C" fn init_il2cpp(domain: *const u8) -> i32 {
-    let original = ORIGINAL_INIT.load(Ordering::Acquire);
-    if original == 0 {
-        // No bound original. The detour is only handed out after `bind`, so
-        // this is unreachable in practice. Fail rather than jump to 0.
-        return -1;
+/// `name` is null, an ordinal, or a NUL-terminated string.
+pub unsafe fn resolve_export(module: win::Module, name: *const u8) -> *mut c_void {
+    if module.is_null() || name.is_null() {
+        return core::ptr::null_mut();
     }
-    // SAFETY: `original` is the game's `il2cpp_init`, stored by `bind` from
-    // `GetProcAddress` on the game module. Its ABI is `int (const char *)`.
-    // SAFETY: the transmute is between a fn pointer and usize of the same size.
-    let f: Il2CppInitFn = unsafe { core::mem::transmute::<usize, Il2CppInitFn>(original) };
-    // SAFETY: `domain` is forwarded unchanged, as the caller supplied it.
-    let result = unsafe { f(domain) };
-    bootstrap_coreclr();
-    result
+    // SAFETY: caller contract on `name`.
+    let address = unsafe { win::get_proc_address_raw(module, name) };
+    if !address.is_null() || is_intresource(name) {
+        return address;
+    }
+    // SAFETY: `name` is a NUL-terminated string (not null, not an ordinal).
+    let bytes = unsafe { win::narrow_ptr_bytes(name) };
+    find_native_api(module, &bytes).map_or(core::ptr::null_mut(), |b| b.address as *mut c_void)
 }
 
-/// Binds the redirect if the game module exports the runtime functions the C
-/// code needs. Returns the detour address to hand back to the game, or `None`
-/// (the caller then returns the real export unchanged).
+/// `dlsym(handle, name)` = `doorstop_resolve_export` with a literal name.
+pub fn dlsym(module: win::Module, name: &core::ffi::CStr) -> usize {
+    // SAFETY: `name` is a NUL-terminated string.
+    unsafe { resolve_export(module, name.as_ptr().cast()) as usize }
+}
+
+/// `doorstop_get_proc_address`: the CoreCLR `GetProcAddress` detour.
 ///
-/// `module` is the game module handle that `GetProcAddress` was called on.
+/// # Safety
+/// Called through coreclr's IAT with the arguments of `GetProcAddress`.
+pub unsafe extern "system" fn doorstop_get_proc_address(module: win::Module, name: *const u8) -> *mut c_void {
+    // SAFETY: the caller passes GetProcAddress arguments.
+    unsafe { resolve_export(module, name) }
+}
+
+// ---------------------------------------------------------------------------
+// entrypoint.c: begin_runtime_binding / end_runtime_binding
+// ---------------------------------------------------------------------------
+
+/// `runtime_binding_lock` (`SRWLOCK_INIT`).
+static BINDING_LOCK: AtomicUsize = AtomicUsize::new(0);
+/// `runtime_binding_owner`.
+static BINDING_OWNER: AtomicU32 = AtomicU32::new(0);
+
+/// `begin_runtime_binding`: false on re-entry from the binding thread.
+pub fn begin_runtime_binding() -> bool {
+    let thread = win::current_thread_id();
+    if BINDING_OWNER.load(Ordering::SeqCst) == thread {
+        return false;
+    }
+    // SAFETY: BINDING_LOCK is a pointer-sized, zero-initialised static,
+    // which is SRWLOCK_INIT. It is released by `end_runtime_binding`.
+    unsafe { AcquireSRWLockExclusive(BINDING_LOCK.as_ptr().cast()) };
+    BINDING_OWNER.store(thread, Ordering::SeqCst);
+    true
+}
+
+/// `end_runtime_binding`.
+pub fn end_runtime_binding() {
+    BINDING_OWNER.store(0, Ordering::SeqCst);
+    // SAFETY: the lock is held by this thread (`begin_runtime_binding`).
+    unsafe { ReleaseSRWLockExclusive(BINDING_LOCK.as_ptr().cast()) };
+}
+
+// ---------------------------------------------------------------------------
+// The il2cpp struct (runtimes/il2cpp.h) and init_il2cpp
+// ---------------------------------------------------------------------------
+
+static IL2CPP_INIT: AtomicUsize = AtomicUsize::new(0);
+static IL2CPP_RUNTIME_INVOKE: AtomicUsize = AtomicUsize::new(0);
+static IL2CPP_METHOD_GET_NAME: AtomicUsize = AtomicUsize::new(0);
+/// `il2cpp_initialized`.
+static IL2CPP_INITIALIZED: AtomicBool = AtomicBool::new(false);
+
+/// `int il2cpp_init(const char *domain_name)`.
+type Il2CppInitFn = unsafe extern "C" fn(*const u8) -> i32;
+
+/// `load_il2cpp_funcs(module)`.
+fn load_il2cpp_funcs(module: win::Module) {
+    IL2CPP_INIT.store(dlsym(module, c"il2cpp_init"), Ordering::SeqCst);
+    IL2CPP_RUNTIME_INVOKE.store(dlsym(module, c"il2cpp_runtime_invoke"), Ordering::SeqCst);
+    IL2CPP_METHOD_GET_NAME.store(dlsym(module, c"il2cpp_method_get_name"), Ordering::SeqCst);
+}
+
+/// True when `name` is `il2cpp_init` or the alias of `il2cpp_init` on
+/// `module` (`lstrcmpA`, case-sensitive).
 ///
-/// Refuses (returns `None`) when the redirect is not armed, or when no
-/// `il2cpp_init` can be bound. The canonical export is used when present. When
-/// it is absent, the alias from the published ini is used if one is known. With
-/// no alias it fails and logs, rather than succeeding silently.
-pub fn bind(module: win::Module) -> Option<usize> {
-    if !ARMED.load(Ordering::Acquire) {
-        trace(Level::Warn, "il2cpp_init redirect requested before install completed; not bound");
-        return None;
+/// # Safety
+/// `name` is a NUL-terminated string.
+pub unsafe fn is_init_request(module: win::Module, name: *const u8) -> bool {
+    // SAFETY: both strings are NUL-terminated.
+    if unsafe { win::lstrcmp_a_eq(name, c"il2cpp_init".as_ptr().cast()) } {
+        return true;
     }
-    for name in REQUIRED_RUNTIME_EXPORTS {
-        win::proc_address(module, name)?;
-    }
-    let canonical_present = win::proc_address(module, "il2cpp_init").is_some();
-    // The map condition is about GameAssembly itself, not whichever module
-    // asked for `il2cpp_init`. If GameAssembly does not export it, build the
-    // alias map once, in memory. Failure is logged inside `api_map` and leaves
-    // the canonical-only behaviour in place.
-    if let Some(game) = win::module_handle_loaded(api_map::GAME_ASSEMBLY) {
-        if win::proc_address(game, "il2cpp_init").is_none() {
-            if let Some(dir) = app_dir() {
-                api_map::ensure_once(game, &dir);
-            }
+    match export_alias(module, "il2cpp_init", 256) {
+        Some(alias) => {
+            let mut a = alias.into_bytes();
+            a.push(0);
+            // SAFETY: both strings are NUL-terminated.
+            unsafe { win::lstrcmp_a_eq(name, a.as_ptr()) }
         }
-    } else {
-        trace(Level::Warn, "GameAssembly.dll is not loaded; api map not built");
-    }
-    let ini = state().and_then(|s| s.alias_ini.get());
-    let export = match init_target(ini, "il2cpp_init", canonical_present) {
-        InitTarget::Canonical => "il2cpp_init".to_string(),
-        InitTarget::Alias(actual) => actual,
-        InitTarget::Missing => {
-            trace(Level::Error, "il2cpp_init not exported and no alias known; redirect not bound");
-            return None;
-        }
-    };
-    let Some(original) = win::proc_address(module, &export) else {
-        trace(Level::Error, &format!("il2cpp_init export {export} did not resolve; redirect not bound"));
-        return None;
-    };
-    ORIGINAL_INIT.store(original, Ordering::Release);
-    trace(Level::Info, &format!("il2cpp_init bound to export {export}"));
-    Some(init_il2cpp as *const () as usize)
-}
-
-/// `il2cpp_doorstop_bootstrap` in `bootstrap.c`. Each early return matches a C
-/// `return` and is in the same order.
-/// Load order follows `bootstrap.c`: dlopen coreclr, IAT hook (log and continue on failure), load funcs, coreclr_initialize.
-fn bootstrap_coreclr() {
-    // Once only. A second call returns before any load or managed call.
-    if BOOTSTRAPPED.swap(true, Ordering::AcqRel) {
-        return;
-    }
-    let Some(state) = state() else { return };
-    let config = &state.config;
-
-    let (Some(coreclr_path), Some(corlib_dir)) = (
-        config.clr_runtime_coreclr_path.as_deref(),
-        config.clr_corlib_dir.as_deref(),
-    ) else {
-        return;
-    };
-    if !win::file_exists(coreclr_path) || !win::folder_exists(corlib_dir) {
-        return;
-    }
-    let Some(env) = managed_env(config, &state.process_path, corlib_dir) else {
-        return;
-    };
-    let Some(target) = config.target_assembly.as_deref() else { return };
-
-    // C: LoadLibrary (`dlopen`) of coreclr, then `load_coreclr_funcs`.
-    let Some(coreclr) = win::load_library(coreclr_path) else { return };
-
-    // C: iat_hook(coreclr). A failure is logged and bootstrap continues. Slots
-    // written here are recorded so that a later failure before
-    // coreclr_initialize succeeds can restore them.
-    let mut hooked: Vec<(*mut c_void, iat::Written)> = Vec::new();
-    // SAFETY: `coreclr` is the module handle that `load_library` just returned.
-    // It is loaded and nothing in this function frees it. `coreclr_iat::install`
-    // checks the import and verifies the slot before it writes.
-    match unsafe { coreclr_iat::install(coreclr) } {
-        Ok(written) => {
-            trace(Level::Info, "hooked coreclr GetProcAddress");
-            hooked.push((coreclr, written));
-        }
-        Err(e) => trace(Level::Error, &format!("hook coreclr GetProcAddress failed: {e}; continuing")),
-    }
-
-    let (Some(initialize), Some(create_delegate)) = (
-        win::proc_address(coreclr, "coreclr_initialize"),
-        win::proc_address(coreclr, "coreclr_create_delegate"),
-    ) else {
-        rollback_coreclr_iat(&hooked);
-        return;
-    };
-
-    // C: setenv() of the DOORSTOP_* variables, before coreclr.initialize.
-    win::env_set("DOORSTOP_INITIALIZED", Some(env.initialized));
-    win::env_set("DOORSTOP_INVOKE_DLL_PATH", Some(&env.invoke_dll_path));
-    win::env_set("DOORSTOP_PROCESS_PATH", Some(&env.process_path));
-    win::env_set("DOORSTOP_MANAGED_FOLDER_DIR", Some(&env.managed_folder_dir));
-    win::env_set("DOORSTOP_DLL_SEARCH_DIRS", Some(&env.dll_search_dirs));
-
-    // C: `app_paths_env` is corlib_dir + PATH_SEP + target_dir. The same
-    // string is the APP_PATHS property value.
-    let app_paths = env.dll_search_dirs.as_str();
-    // SAFETY: both addresses are exports of `coreclr` that we just resolved
-    // by name. Their signatures are those of `coreclr.h`. The transmutes are
-    // between a fn pointer and usize of the same size.
-    let host_init: CoreclrInitFn = unsafe { core::mem::transmute::<usize, CoreclrInitFn>(initialize) };
-    // SAFETY: as above, for `coreclr_create_delegate`.
-    let create: CoreclrCreateDelegateFn = unsafe { core::mem::transmute::<usize, CoreclrCreateDelegateFn>(create_delegate) };
-
-    let exe = cstr(&state.process_path);
-    let friendly = cstr("Doorstop Domain");
-    let key = cstr("APP_PATHS");
-    let value = cstr(app_paths);
-    let keys = [key.as_ptr()];
-    let values = [value.as_ptr()];
-
-    let mut host: *mut c_void = core::ptr::null_mut();
-    let mut domain_id: u32 = 0;
-    // SAFETY: `exe`, `friendly`, `keys` and `values` are NUL-terminated and
-    // outlive the call, and `keys`/`values` each hold `count` = 1 entry. `host`
-    // and `domain_id` are valid out-pointers. `initialize` is the
-    // `coreclr_initialize` export of `coreclr`, which we just loaded.
-    let result = unsafe {
-        host_init(
-            exe.as_ptr(),
-            friendly.as_ptr(),
-            1,
-            keys.as_ptr(),
-            values.as_ptr(),
-            &mut host,
-            &mut domain_id,
-        )
-    };
-    if result != 0 {
-        rollback_coreclr_iat(&hooked);
-        return;
-    }
-
-    let assembly = cstr(&target_assembly_name(target));
-    let type_name = cstr(ENTRYPOINT_TYPE);
-    let method = cstr(ENTRYPOINT_METHOD);
-    let mut startup: *mut c_void = core::ptr::null_mut();
-    // SAFETY: `host` came from a successful `coreclr_initialize`. All three
-    // names are NUL-terminated and outlive the call. `startup` is a valid
-    // out-pointer.
-    let result = unsafe {
-        create(host, domain_id, assembly.as_ptr(), type_name.as_ptr(), method.as_ptr(), &mut startup)
-    };
-    if result != 0 || startup.is_null() {
-        return;
-    }
-
-    // SAFETY: `startup` is the delegate for `Doorstop.Entrypoint.Start`, a
-    // static method with no parameters, which is the signature `StartFn`
-    // describes. It is non-null (checked above).
-    // SAFETY: a non-null pointer of the same size as a fn pointer, checked
-    // above.
-    let start: StartFn = unsafe { core::mem::transmute::<*mut c_void, StartFn>(startup) };
-    // SAFETY: the runtime is initialized and the delegate is live. The call
-    // runs managed code on this thread, as the C `startup()` does.
-    unsafe { start() };
-}
-
-/// Restores the coreclr slots recorded in `hooked`, in reverse order. Mirrors
-/// `inject::rollback`.
-fn rollback_coreclr_iat(hooked: &[(*mut c_void, iat::Written)]) {
-    for (module, written) in hooked.iter().rev() {
-        // SAFETY: `module` is the coreclr handle that `coreclr_iat::install`
-        // hooked earlier in this call, and it is still loaded. `slot_rva` was
-        // computed from that image, so the 8 bytes are inside it. The verify
-        // closure accepts any value, because this restores the value read
-        // before our own write.
-        let r = unsafe { iat::write_slot(*module as *mut u8, written.slot_rva, written.previous, |_| Ok(())) };
-        if let Err(e) = r {
-            trace(Level::Error, &format!("rollback of slot {:#x} failed: {e}", written.slot_rva));
-        }
+        None => false,
     }
 }
 
-/// NUL-terminated UTF-8 copy of `s`. Interior NULs cannot be represented, so
-/// they are cut at the first one, as a C string would be.
+/// The `il2cpp_init` branch of `get_proc_address_detour`, after the name
+/// matched.
+///
+/// # Safety
+/// `name` is a NUL-terminated string.
+pub unsafe fn bind_init(module: win::Module, name: *const u8) -> *mut c_void {
+    if !begin_runtime_binding() {
+        // SAFETY: GetProcAddress arguments, forwarded.
+        return unsafe { win::get_proc_address_raw(module, name) };
+    }
+    if !IL2CPP_INITIALIZED.load(Ordering::SeqCst) {
+        load_il2cpp_funcs(module);
+        let ok = IL2CPP_INIT.load(Ordering::SeqCst) != 0
+            && IL2CPP_RUNTIME_INVOKE.load(Ordering::SeqCst) != 0
+            && IL2CPP_METHOD_GET_NAME.load(Ordering::SeqCst) != 0;
+        IL2CPP_INITIALIZED.store(ok, Ordering::SeqCst);
+        if ok {
+            clog!("Resolved IL2CPP initialization and supporting APIs");
+        }
+    }
+    let ready = IL2CPP_INITIALIZED.load(Ordering::SeqCst);
+    end_runtime_binding();
+    if !ready {
+        clog!("IL2CPP API resolution failed; leaving original init unchanged");
+        // SAFETY: GetProcAddress arguments, forwarded.
+        return unsafe { win::get_proc_address_raw(module, name) };
+    }
+    init_il2cpp as *const () as *mut c_void
+}
+
+/// `init_il2cpp`: the game's `il2cpp_init`, then the CoreCLR bootstrap.
+///
+/// # Safety
+/// Called by the game in place of `il2cpp_init`, with its argument.
+pub unsafe extern "C" fn init_il2cpp(domain_name: *const u8) -> i32 {
+    if cfg!(feature = "verbose") {
+        // SAFETY: the game passes a NUL-terminated domain name.
+        let d = unsafe { win::narrow_ptr_bytes(domain_name) };
+        clog!("Starting IL2CPP domain \"%s\"", Arg::W(&String::from_utf8_lossy(&d)));
+    }
+    let init = IL2CPP_INIT.load(Ordering::SeqCst);
+    if init == 0 {
+        win::call_null();
+    }
+    // SAFETY: `init` is the resolved il2cpp_init (non-zero), whose ABI is
+    // `int (const char *)`; fn pointer and usize have the same size.
+    let f = unsafe { core::mem::transmute::<usize, Il2CppInitFn>(init) };
+    // SAFETY: the argument is forwarded unchanged.
+    let orig_result = unsafe { f(domain_name) };
+    il2cpp_doorstop_bootstrap();
+    orig_result
+}
+
+// ---------------------------------------------------------------------------
+// bootstrap.c: il2cpp_doorstop_bootstrap
+// ---------------------------------------------------------------------------
+
+type CoreclrInitFn =
+    unsafe extern "system" fn(*const u8, *const u8, i32, *const *const u8, *const *const u8, *mut *mut c_void, *mut u32) -> i32;
+type CoreclrCreateDelegateFn =
+    unsafe extern "system" fn(*mut c_void, u32, *const u8, *const u8, *const u8, *mut *mut c_void) -> i32;
+type StartFn = unsafe extern "system" fn();
+
+/// NUL-terminated UTF-8 (`narrow`).
 fn cstr(s: &str) -> Vec<u8> {
-    let end = s.find('\0').unwrap_or(s.len());
-    let mut v = Vec::with_capacity(end + 1);
-    v.extend_from_slice(&s.as_bytes()[..end]);
+    let mut v = s.as_bytes().to_vec();
     v.push(0);
     v
 }
 
-/// `coreclr_initialize` from `coreclr.h`.
-type CoreclrInitFn = unsafe extern "system" fn(
-    *const u8,
-    *const u8,
-    i32,
-    *const *const u8,
-    *const *const u8,
-    *mut *mut c_void,
-    *mut u32,
-) -> i32;
+/// `il2cpp_doorstop_bootstrap`.
+fn il2cpp_doorstop_bootstrap() {
+    let Some(state) = state() else { return };
+    let config = &state.config;
+    let (Some(corlib_dir), Some(coreclr_path)) = (config.clr_corlib_dir.as_deref(), config.clr_runtime_coreclr_path.as_deref())
+    else {
+        clog!("No CoreCLR paths set, skipping loading");
+        return;
+    };
 
-/// `coreclr_create_delegate` from `coreclr.h`.
-type CoreclrCreateDelegateFn = unsafe extern "system" fn(
-    *mut c_void,
-    u32,
-    *const u8,
-    *const u8,
-    *const u8,
-    *mut *mut c_void,
-) -> i32;
+    clog!("CoreCLR runtime path: %s", Arg::W(coreclr_path));
+    clog!("CoreCLR corlib dir: %s", Arg::W(corlib_dir));
 
-/// The managed `Doorstop.Entrypoint.Start` delegate: `void Start()`.
-type StartFn = unsafe extern "system" fn();
+    if !win::file_exists(coreclr_path) || !win::folder_exists(corlib_dir) {
+        clog!("CoreCLR startup dirs are not set up skipping invoking Doorstop");
+        return;
+    }
+
+    let coreclr_module = win::load_library(coreclr_path).unwrap_or(core::ptr::null_mut());
+    clog!("Loaded coreclr.dll: %p", Arg::U(coreclr_module as usize));
+    if coreclr_module.is_null() {
+        clog!("Failed to load CoreCLR runtime!");
+        return;
+    }
+
+    // SAFETY: `coreclr_module` was just loaded and is never freed.
+    if unsafe { coreclr_iat::install(coreclr_module, doorstop_get_proc_address as *const () as usize) } {
+        clog!("Installed CoreCLR IL2CPP export resolver");
+    } else {
+        clog!("CoreCLR export hook unavailable; managed canonical API lookup may fail");
+    }
+
+    // load_coreclr_funcs(coreclr_module).
+    let initialize = dlsym(coreclr_module, c"coreclr_initialize");
+    let create_delegate = dlsym(coreclr_module, c"coreclr_create_delegate");
+
+    let target = config.target_assembly.clone().unwrap_or_default();
+    let app_path = win::module_file_name(core::ptr::null_mut()).unwrap_or_default();
+    let target_dir = c_folder_name(&target);
+    let target_name = c_file_name(&target, false);
+    let app_paths_env = format!("{corlib_dir};{target_dir}");
+
+    clog!("App path: %s", Arg::W(&app_path));
+    clog!("Target dir: %s", Arg::W(&target_dir));
+    clog!("Target name: %s", Arg::W(&target_name));
+    clog!("APP_PATHS: %s", Arg::W(&app_paths_env));
+
+    win::env_set("DOORSTOP_INITIALIZED", Some("TRUE"));
+    win::env_set("DOORSTOP_INVOKE_DLL_PATH", Some(&target));
+    win::env_set("DOORSTOP_MANAGED_FOLDER_DIR", Some(corlib_dir));
+    win::env_set("DOORSTOP_PROCESS_PATH", Some(&app_path));
+    win::env_set("DOORSTOP_DLL_SEARCH_DIRS", Some(&app_paths_env));
+
+    let app_path_n = cstr(&app_path);
+    let friendly = cstr("Doorstop Domain");
+    let props = cstr("APP_PATHS");
+    let app_paths_env_n = cstr(&app_paths_env);
+    let keys = [props.as_ptr()];
+    let values = [app_paths_env_n.as_ptr()];
+    let mut host: *mut c_void = core::ptr::null_mut();
+    let mut domain_id: u32 = 0;
+    if initialize == 0 {
+        win::call_null();
+    }
+    // SAFETY: `initialize` is coreclr's `coreclr_initialize` (non-zero), with
+    // the `coreclr.h` signature; fn pointer and usize have the same size.
+    let init_fn = unsafe { core::mem::transmute::<usize, CoreclrInitFn>(initialize) };
+    // SAFETY: every string is NUL-terminated and outlives the call; `keys` and
+    // `values` hold one entry each; `host` and `domain_id` are out-pointers.
+    let result = unsafe {
+        init_fn(app_path_n.as_ptr(), friendly.as_ptr(), 1, keys.as_ptr(), values.as_ptr(), &mut host, &mut domain_id)
+    };
+    if result != 0 {
+        clog!("Failed to initialize CoreCLR: 0x%08x", Arg::U(result as u32 as usize));
+        return;
+    }
+
+    let create = |assembly: &str| -> (i32, *mut c_void) {
+        if create_delegate == 0 {
+            win::call_null();
+        }
+        // SAFETY: `create_delegate` is coreclr's `coreclr_create_delegate`
+        // (non-zero); fn pointer and usize have the same size.
+        let f = unsafe { core::mem::transmute::<usize, CoreclrCreateDelegateFn>(create_delegate) };
+        let a = cstr(assembly);
+        let t = cstr(ENTRYPOINT_TYPE);
+        let m = cstr(ENTRYPOINT_METHOD);
+        let mut startup: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `host`/`domain_id` come from a successful initialize; the
+        // names are NUL-terminated and outlive the call; `startup` is an
+        // out-pointer.
+        let r = unsafe { f(host, domain_id, a.as_ptr(), t.as_ptr(), m.as_ptr(), &mut startup) };
+        (r, startup)
+    };
+    let invoke = |startup: *mut c_void| {
+        if startup.is_null() {
+            win::call_null();
+        }
+        // SAFETY: `startup` is the non-null delegate for the static,
+        // parameterless `Doorstop.Entrypoint.Start`.
+        let start = unsafe { core::mem::transmute::<*mut c_void, StartFn>(startup) };
+        // SAFETY: the runtime is initialized; the call runs managed code on
+        // this thread, as the C `startup()` does.
+        unsafe { start() };
+    };
+
+    if !win::strcmpi_eq(&c_file_name(&target, true), BEPINEX_IL2CPP_ASSEMBLY) {
+        // Any other target: the C flow unchanged.
+        let (result, startup) = create(&target_name);
+        if result != 0 {
+            clog!("Failed to get entrypoint delegate: 0x%08x", Arg::U(result as u32 as usize));
+            return;
+        }
+        clog!("Invoking Doorstop.Entrypoint.Start()");
+        invoke(startup);
+        return;
+    }
+
+    // BepInEx target: the original ran the C# MetadataBootstrap's Start here.
+    clog!("Invoking Doorstop.Entrypoint.Start()");
+    let core_dir = Path::new(&target_dir);
+    let mut platform = NativePlatform::new(core_dir);
+    let Some(assembly_path) = managed_boot::prepare(&mut platform, core_dir, Path::new(&state.doorstop_path)) else {
+        return;
+    };
+    let assembly_path = assembly_path.to_string_lossy().into_owned();
+    win::env_set("DOORSTOP_INVOKE_DLL_PATH", Some(&assembly_path));
+    let (result, startup) = create(&c_file_name(&assembly_path, false));
+    if result != 0 || startup.is_null() {
+        let error = BootError::new("System.MissingMethodException", "BepInEx Doorstop.Entrypoint.Start was not found.");
+        managed_boot::report_failure(&platform, Some(managed_boot::log_path(core_dir)), &error);
+        return;
+    }
+    if !managed_boot::announce_start(&mut platform, core_dir) {
+        return;
+    }
+    invoke(startup);
+}
