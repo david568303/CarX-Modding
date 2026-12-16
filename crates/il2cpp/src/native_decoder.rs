@@ -1199,13 +1199,18 @@ fn find_sections(image: &Image<'_>, ins: &[Ins], header: &HeaderLoop) -> NetResu
         }
 
         let mut expression: Option<(i64, i64)> = None;
+        // The loop counter is rcx in the builds the original knew; the CarX
+        // build of 2026-12-05 also counts in another register (`xor [rbx+rsi],
+        // al`), which is the XOR's base register.
+        let counter = ins[xor].base;
+        let is_counter = |reg: Option<&'static str>| reg == Some("rcx") || (reg.is_some() && reg == counter);
         for setup in &ins[(copy + 1).max(xor.saturating_sub(8))..xor] {
             if destination(setup) != Some("rax") {
                 continue;
             }
-            if setup.mn == Mn::Lea && setup.op1 == Op::Memory && setup.base == Some("rcx") && setup.index.is_none() {
+            if setup.mn == Mn::Lea && setup.op1 == Op::Memory && is_counter(setup.base) && setup.index.is_none() {
                 expression = Some((0, setup.disp));
-            } else if setup.mn == Mn::Movzx && source(setup) == Some("rcx") {
+            } else if setup.mn == Mn::Movzx && is_counter(source(setup)) {
                 expression = Some((0, 0));
             } else if matches!(setup.mn, Mn::Add | Mn::Sub)
                 && let Some((size, constant)) = expression

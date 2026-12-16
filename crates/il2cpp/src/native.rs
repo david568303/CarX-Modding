@@ -511,6 +511,10 @@ pub fn extract_sections(
         // Affine XOR expression: [index coefficient, size coefficient, constant].
         let mut expression: Option<[i64; 3]> = None;
         let lo = (copy_at + 1).max(xor_at.saturating_sub(8));
+        // The loop counter is rcx in the builds the original knew; the CarX
+        // build of 2026-12-05 also counts in the XOR's base register (rbx).
+        let counter = mem_of(span[xor_at].operands.first()).map(|m| memreg(m, false));
+        let is_counter = |reg: &str| reg == "rcx" || counter.as_deref() == Some(reg);
         for x in &span[lo..xor_at] {
             let Some(dst) = x.operands.first() else {
                 continue;
@@ -518,13 +522,13 @@ pub fn extract_sections(
             let dst_reg = reg_full_of(Some(dst));
             if x.mnemonic == "lea" && dst_reg.as_deref() == Some("rax") {
                 if let Some(m) = mem_of(x.operands.get(1)) {
-                    if memreg(m, false) == "rcx" && m.index.is_none() {
+                    if is_counter(&memreg(m, false)) && m.index.is_none() {
                         expression = Some([1, 0, m.disp]);
                     }
                 }
             } else if x.mnemonic == "movzx"
                 && dst_reg.as_deref() == Some("rax")
-                && reg_full_of(x.operands.get(1)).as_deref() == Some("rcx")
+                && reg_full_of(x.operands.get(1)).as_deref().is_some_and(is_counter)
             {
                 expression = Some([1, 0, 0]);
             } else if (x.mnemonic == "add" || x.mnemonic == "sub")

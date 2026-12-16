@@ -11,11 +11,12 @@ metadata bootstrap and the PowerShell/Python tools from the
 It uses only the Rust standard library and Windows system DLLs, no
 third-party crates.
 
-> **Status: experimental, not tested in a real game session yet.** On the game
-> build of 2026-12-05, neither this port nor the original loader starts
-> BepInEx: API discovery stops at `il2cpp_method_get_flags`. Use the `main`
-> branch's releases for anything else. See [STATUS.md](STATUS.md) for what
-> has been verified and the known differences.
+> **Status: experimental, not tested in a real game session yet.** The game
+> build of 2026-12-05 breaks the original loader (API discovery stops at
+> `il2cpp_method_get_flags`; metadata decoding stops at a section XOR loop).
+> This port handles both. On copies of that build's files the API map and the
+> metadata cache are now produced. See [STATUS.md](STATUS.md) for what has
+> been verified and the known differences.
 
 ## What replaces what
 

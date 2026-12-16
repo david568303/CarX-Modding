@@ -133,6 +133,10 @@ struct Faults {
     drop_last_site: bool,
     no_pdata_game: bool,
     no_exports: bool,
+    /// Bodies shaped like the CarX build of 2026-12-05 (inlined getters).
+    inlined: bool,
+    /// With `inlined`: `used_size` subtracts from a different first cell.
+    inlined_bad_heap: bool,
 }
 
 /// Import table with one entry `name` (dll `KERNEL32.dll`) at `at` in .rdata;
@@ -219,6 +223,10 @@ fn game(faults: &Faults) -> TestView {
             "il2cpp_method_get_param_count" => {
                 a.raw(&[0x0F, 0xB6, 0x41, 0x52]).ret();
             }
+            "il2cpp_method_get_flags" if faults.inlined => {
+                // test rdx,rdx; je +6; movzx eax,word [rcx+0x4e]; mov [rdx],eax; movzx eax,word [rcx+0x4c]; ret
+                a.raw(&[0x48, 0x85, 0xD2, 0x74, 0x06, 0x0F, 0xB7, 0x41, 0x4E, 0x89, 0x02, 0x0F, 0xB7, 0x41, 0x4C]).ret();
+            }
             "il2cpp_method_get_flags" => {
                 a.call(flags_getter).call(iflags_getter).ret();
             }
@@ -275,6 +283,18 @@ fn game(faults: &Faults) -> TestView {
             }
             "il2cpp_offset_of_array_bounds_in_array_object_header" => {
                 a.raw(&[0xB8, 0x10, 0, 0, 0]).ret();
+            }
+            // mov rax,[total]; sub rax,[other]; ret
+            "il2cpp_gc_get_heap_size" if faults.inlined => {
+                a.rip(&[0x48, 0x8B, 0x05], DATA + 0x60, &[]).rip(&[0x48, 0x2B, 0x05], DATA + 0x68, &[]).ret();
+            }
+            "il2cpp_gc_get_used_size" if faults.inlined => {
+                let total = if faults.inlined_bad_heap { DATA + 0x78 } else { DATA + 0x60 };
+                a.rip(&[0x48, 0x8B, 0x05], total, &[]).rip(&[0x48, 0x2B, 0x05], DATA + 0x70, &[]).ret();
+            }
+            "il2cpp_custom_attrs_get_attr" | "il2cpp_custom_attrs_has_attr" | "il2cpp_custom_attrs_construct" if faults.inlined => {
+                // test rcx,rcx; je L; jmp L; L: call init_attrs; ret (one unwind range)
+                a.raw(&[0x48, 0x85, 0xC9, 0x74, 0x02, 0xEB, 0x00]).call(init_attrs).ret();
             }
             "il2cpp_gc_get_heap_size" => {
                 a.raw(&[0x48, 0x8B, 0xC1, 0x48, 0x2B, 0xC2]).ret();
@@ -361,12 +381,25 @@ fn game(faults: &Faults) -> TestView {
     put32(&mut b, dir as usize + 28, functions);
     put32(&mut b, dir as usize + 32, name_ptrs);
     put32(&mut b, dir as usize + 36, ordinals);
-    // One .pdata entry for the helper `any`, with unwind info in .rdata.
+    // .pdata: the helper `any` (and, inlined, the three custom-attribute
+    // bodies so their local jump stays inside one function), sorted by RVA.
     let pdata = RDATA + 0x9000;
     let unwind = RDATA + 0x9100;
-    put32(&mut b, pdata as usize, any);
-    put32(&mut b, pdata as usize + 4, any + 1);
-    put32(&mut b, pdata as usize + 8, unwind);
+    let mut functions_with_unwind = Vec::new();
+    if faults.inlined {
+        for api in ["il2cpp_custom_attrs_get_attr", "il2cpp_custom_attrs_has_attr", "il2cpp_custom_attrs_construct"] {
+            let at = body_at(index_of(api));
+            functions_with_unwind.push((at, at + 13));
+        }
+        functions_with_unwind.sort();
+    }
+    functions_with_unwind.push((any, any + 1));
+    for (i, (begin, end)) in functions_with_unwind.iter().enumerate() {
+        put32(&mut b, pdata as usize + 12 * i, *begin);
+        put32(&mut b, pdata as usize + 12 * i + 4, *end);
+        put32(&mut b, pdata as usize + 12 * i + 8, unwind);
+    }
+    let pdata_size = 12 * functions_with_unwind.len() as u32;
     b[unwind as usize] = 1;
     let opt = 0x80 + 24;
     let set_dir = |b: &mut Vec<u8>, i: usize, rva: u32, size: u32| {
@@ -378,7 +411,7 @@ fn game(faults: &Faults) -> TestView {
     }
     set_dir(&mut b, 1, RDATA + 0x8000, import_size);
     if !faults.no_pdata_game {
-        set_dir(&mut b, 3, pdata, 12);
+        set_dir(&mut b, 3, pdata, pdata_size);
     }
     TestView { image: b, base: BASE, exports }
 }
@@ -461,6 +494,14 @@ fn discovers_and_verifies_the_synthetic_pair() {
          il2cpp_init=e000,1000\r\nil2cpp_init_utf16=e001,1040\r\nil2cpp_shutdown=e002,1080\r\n"
     ));
     assert!(text.ends_with("il2cpp_unity_set_android_network_up_state_func=e233,4a40\r\n"));
+}
+
+#[test]
+fn discovers_the_inlined_forms_of_the_2026_12_05_build() {
+    let inlined = run(&Faults { inlined: true, ..Faults::default() }).expect("discovery succeeds");
+    assert_eq!(inlined, run(&Faults::default()).unwrap());
+    let bad = Faults { inlined: true, inlined_bad_heap: true, ..Faults::default() };
+    assert_eq!(run(&bad), Err(Some("il2cpp_gc_get_used_size".to_string())));
 }
 
 #[test]

@@ -201,6 +201,15 @@ fn method_flags_agree(checks: &mut SemanticChecks, token_offset: i64) -> bool {
     let (mut method_flags, mut impl_flags) = (false, false);
     if api_body(checks, "il2cpp_method_get_flags", &mut body, false) {
         for i in 0..body.count() {
+            // Inlined getters (CarX build of 2026-12-05): the export body
+            // itself reads both 16-bit fields from the MethodInfo in rcx.
+            let ins = &body.instructions[i];
+            if ins.id == InsnId::Movzx && ins.operand_count == 2 && memory(&ins.operands[1], "rcx", 2) && reg(&ins.operands[0]) == "eax" {
+                let offset = ins.operands[1].disp;
+                method_flags |= offset == token_offset + 4;
+                impl_flags |= offset == token_offset + 6;
+                continue;
+            }
             let target = image::direct_target(&body.instructions[i]);
             if target == 0 || !body_follow(checks, target, &mut getter, false) || getter.instructions[0].id != InsnId::Movzx {
                 continue;
@@ -256,6 +265,47 @@ fn suppression_counter(checks: &mut SemanticChecks, name: &'static str, operatio
     if writable { cell } else { 0 }
 }
 
+/// The original check: every API's first direct call/jmp reaches the same
+/// initializer. With `external`, jumps that stay inside the API's own function
+/// are skipped first (CarX build of 2026-12-05 inlines an image lookup loop
+/// that branches with a local `jmp` before the shared call). The original form
+/// is tried first, so builds it accepted are unaffected.
+fn shared_first_call(checks: &mut SemanticChecks, apis: &[&'static str], external: bool) -> bool {
+    let mut body = NativeBody::default();
+    let mut initializer = 0;
+    for api in apis {
+        if !api_body(checks, api, &mut body, false) {
+            return false;
+        }
+        let target = if external {
+            let own = function_begin(checks.image, body.rva);
+            body.instructions
+                .iter()
+                .map(image::direct_target)
+                .find(|&t| t != 0 && function_begin(checks.image, t) != own)
+                .unwrap_or(0)
+        } else {
+            first_call(&body).0
+        };
+        if target == 0 || (initializer != 0 && target != initializer) {
+            return false;
+        }
+        initializer = target;
+    }
+    true
+}
+
+/// Start of the unwind root function that contains `rva`, or `rva` itself
+/// when it has no unwind entry.
+fn function_begin(image: &image::NativeImage, rva: u32) -> u32 {
+    let index = image.function_index(rva);
+    if index == 0 {
+        return rva;
+    }
+    let root = image.roots[index as usize - 1];
+    if root == 0 { rva } else { image.unwind[root as usize - 1].begin }
+}
+
 fn has_operation(body: &NativeBody, operation: InsnId) -> bool {
     body.instructions.iter().any(|i| i.id == operation)
 }
@@ -265,12 +315,40 @@ fn check_heap_size(checks: &mut SemanticChecks) -> bool {
     let mut heap = NativeBody::default();
     let mut used = NativeBody::default();
     let mut getter = NativeBody::default();
-    api_body(checks, "il2cpp_gc_get_heap_size", &mut heap, false)
-        && api_body(checks, "il2cpp_gc_get_used_size", &mut used, false)
-        && body_follow(checks, first_call(&used).0, &mut getter, false)
+    if !api_body(checks, "il2cpp_gc_get_heap_size", &mut heap, false) || !api_body(checks, "il2cpp_gc_get_used_size", &mut used, false) {
+        return false;
+    }
+    if first_call(&used).1 == 0 {
+        return inlined_heap_size(checks, &heap, &used);
+    }
+    body_follow(checks, first_call(&used).0, &mut getter, false)
         && getter.rva == heap.rva
         && has_operation(&heap, InsnId::Sub)
         && has_operation(&used, InsnId::Sub)
+}
+
+/// Inlined form (CarX build of 2026-12-05): `used_size` no longer calls
+/// `heap_size`; both are `mov rax, [cell]; sub rax, [other]; ret` from the
+/// same first cell (the GC heap total) and different second cells.
+fn inlined_heap_size(checks: &SemanticChecks, heap: &NativeBody, used: &NativeBody) -> bool {
+    let cells = |body: &NativeBody| -> Option<(u32, u32)> {
+        if !ends_ret(body, 3) {
+            return None;
+        }
+        let (load, sub) = (&body.instructions[0], &body.instructions[1]);
+        if load.id != InsnId::Mov || sub.id != InsnId::Sub || load.operand_count != 2 || sub.operand_count != 2 {
+            return None;
+        }
+        if reg(&load.operands[0]) != "rax" || reg(&sub.operands[0]) != "rax" {
+            return None;
+        }
+        let (a, b) = (image::rip_target(load, 1), image::rip_target(sub, 1));
+        (checks.image.writable_slot(a) && checks.image.writable_slot(b)).then_some((a, b))
+    };
+    match (cells(heap), cells(used)) {
+        (Some((heap_total, heap_other)), Some((used_total, used_other))) => heap_total == used_total && heap_other != used_other,
+        _ => false,
+    }
 }
 
 /// `check_import`.
@@ -398,16 +476,8 @@ fn validate_getters(checks: &mut SemanticChecks) -> bool {
     }
 
     let attrs_apis = ["il2cpp_custom_attrs_get_attr", "il2cpp_custom_attrs_has_attr", "il2cpp_custom_attrs_construct"];
-    let mut initializer = 0;
-    for api in attrs_apis {
-        if !api_body(checks, api, &mut body, false) {
-            return false;
-        }
-        let target = first_call(&body).0;
-        if target == 0 || (initializer != 0 && target != initializer) {
-            return false;
-        }
-        initializer = target;
+    if !shared_first_call(checks, &attrs_apis, false) && !shared_first_call(checks, &attrs_apis, true) {
+        return false;
     }
 
     if !api_body(checks, "il2cpp_class_get_userdata_offset", &mut body, false)

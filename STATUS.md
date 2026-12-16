@@ -79,7 +79,7 @@ corrupt `Iced.dll` files give the original's failure entry byte for byte.
   shim's FileVersionInfo and assembly attributes, upgrade/downgrade, and an
   original install with only `winhttp.dll` swapped. Startup time: cache hit
   about 0.35 s on both.
-- `cargo test --workspace`: 680 tests, all passing (the `carx-hook`
+- `cargo test --workspace`: 681 tests, all passing (the `carx-hook`
   binary may need an antivirus exclusion for `target\`, see `tools/README.md`).
 - Differential evidence against the originals:
   - config/argv/paths against Win32 (450 + 3,000 + 65 cases);
@@ -111,9 +111,33 @@ On the CarX build installed on 2026-12-05 the **original** toolchain fails:
 - API-map discovery stops at `il2cpp_method_get_flags`;
 - metadata inference stops at "Unknown section XOR expression at RVA 0xc76989.".
 
-The port fails at the same points with the same messages, so neither starts
-BepInEx on this build. Making it work needs new discovery/decoder logic, which
-is a change to the original algorithms, not part of the port.
+The original never handles this build. The port now does. The changes below
+add new accepted forms and leave every original check in place, so builds the
+original accepted give the same results:
+- **API map.** The build inlines three getters that the checks expected as
+  calls:
+  - `il2cpp_method_get_flags` reads `[rcx+token+4]` and `[rcx+token+6]` itself;
+  - `il2cpp_gc_get_used_size` repeats `heap_size`'s `mov rax, [total]; sub rax,
+    [other]` instead of calling it;
+  - the three `il2cpp_custom_attrs_*` APIs run an image lookup loop with a
+    local `jmp` before their shared initializer call.
+
+  `discovery/semantics.rs` accepts these forms. For the custom-attribute
+  APIs it tries them only after the original check fails.
+- **Metadata.** One section XOR loop counts in `rbx` instead of `rcx` (`lea
+  eax, [rbx-0x79]; add al, [size]; xor [rbx+rsi], al`). The recognizer in
+  `native_decoder.rs` and the offline `native.rs` now also accept the XOR's
+  base register as the counter.
+
+Result on copies of the 2026-12-05 binaries:
+- `doorstop_api.ini` is published with 234 verified bindings, identical to the
+  positional assignment;
+- the real encrypted `global-metadata.dat` decodes, validates as schema 39 for
+  Unity 6000.3.28f1 and is published (header key 0x4b, length 0x2c4, 7
+  sections; `xtask infer-native-decoder` agrees).
+
+Not yet confirmed in a real game session (BepInEx, Il2CppInterop and plugins
+on this build).
 
 ## Known differences (intended or unavoidable)
 
