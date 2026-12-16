@@ -27,6 +27,9 @@ mod pinned;
 mod pyclis;
 mod release_test;
 mod sha256;
+mod shim;
+#[allow(unsafe_code)]
+mod shim_host;
 mod util;
 mod zip;
 
@@ -64,6 +67,10 @@ Python CLI ports (same arguments as the scripts):
 Checks:
   verify-zip            --zip <zip>   (manifest and sidecar part of test-release)
   verify-loader-dll     --dll <dll>   (export table of the built loader)
+  emit-bootstrap        --out <dll>   (the generated BepInEx.MetadataBootstrap.dll shim)
+  shim-host             --dotnet <dir> --target-dir <dir> --assembly <name>
+                        (runtime test host: CoreCLR + Doorstop.Entrypoint.Start
+                        with a fake loader bootstrap API; see shim_host.rs)
 "
 }
 

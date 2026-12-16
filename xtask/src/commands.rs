@@ -206,6 +206,17 @@ pub fn dispatch(args: &[String]) -> Res<u8> {
             let hash = package::verify_zip(&zip)?;
             println!("verify-zip: OK {hash}  {}", zip.display());
         }
+        "emit-bootstrap" => {
+            opts.check_known(&["out"])?;
+            let out = PathBuf::from(opts.req("out")?);
+            let bytes = crate::shim::bootstrap_dll();
+            std::fs::write(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
+            println!("emit-bootstrap: {} bytes  {}", bytes.len(), out.display());
+        }
+        "shim-host" => {
+            opts.check_known(&["dotnet", "target-dir", "assembly"])?;
+            crate::shim_host::run(Path::new(opts.req("dotnet")?), Path::new(opts.req("target-dir")?), opts.req("assembly")?)?;
+        }
         "verify-loader-dll" => {
             opts.check_known(&["dll"])?;
             loader_dll::cmd_verify_loader_dll(Path::new(opts.req("dll")?))?;

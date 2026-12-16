@@ -6,8 +6,11 @@
 //! `.work/build/doorstop-x64`, `release/`). The runtime layout changes only
 //! where the Rust loader replaces C/C# parts:
 //! * `winhttp.dll` is the Rust `carx-loader` build (staged by `build-doorstop`);
-//! * `BepInEx.MetadataBootstrap.dll` and `CarX.Capstone.dll` are not shipped;
-//! * `doorstop_config.ini` targets `BepInEx.Unity.IL2CPP.dll`;
+//! * `BepInEx.MetadataBootstrap.dll` is the shim `shim.rs` generates (written
+//!   where package.ps1 took the C# build from,
+//!   `.work/build/MetadataBootstrap/Release/net6.0/`); `CarX.Capstone.dll` is
+//!   not shipped;
+//! * `doorstop_config.ini` is package.ps1's, byte for byte;
 //! * the Capstone native notices leave LICENSES, and the Rust loader source
 //!   (the carx-rs repository) is listed as a corresponding source.
 //!
@@ -444,6 +447,12 @@ pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
     add_package_file(&inp.dobby_dll, &stage, "BepInEx/core/dobby.dll")?;
     add_package_file(&build.join("winhttp.dll"), &stage, "winhttp.dll")?;
     add_package_file(&build.join(".doorstop_version"), &stage, ".doorstop_version")?;
+    let bootstrap = project_root.wjoin(".work/build/MetadataBootstrap/Release/net6.0/BepInEx.MetadataBootstrap.dll");
+    if let Some(parent) = bootstrap.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    fs::write(&bootstrap, crate::shim::bootstrap_dll()).map_err(|e| format!("{}: {e}", bootstrap.display()))?;
+    add_package_file(&bootstrap, &stage, "BepInEx/core/BepInEx.MetadataBootstrap.dll")?;
 
     fs::write(stage.join("doorstop_config.ini"), pinned::DOORSTOP_CONFIG).map_err(|e| e.to_string())?;
 
@@ -741,8 +750,10 @@ mod tests {
     #[test]
     fn doorstop_config_bytes() {
         let c = pinned::DOORSTOP_CONFIG;
-        assert!(c.starts_with("[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n"));
-        assert!(c.ends_with("auto_refresh=true\nmetadata_bootstrap=true\r\n"));
+        assert_eq!(
+            c,
+            "[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.MetadataBootstrap.dll\nredirect_output_log=false\nignore_disable_switch=true\n\n[Il2Cpp]\ncoreclr_path=dotnet\\coreclr.dll\ncorlib_dir=dotnet\n\n[Compatibility]\nauto_refresh=true\r\n"
+        );
         assert_eq!(c.matches('\r').count(), 1);
     }
     fn run_git(dir: &Path, args: &[&str]) {
@@ -849,6 +860,7 @@ mod tests {
                 "BepInEx/patchers/",
                 ".doorstop_version",
                 "BepInEx/core/_y.dll",
+                "BepInEx/core/BepInEx.MetadataBootstrap.dll",
                 "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
                 "BepInEx/core/dobby.dll",
                 "BepInEx/core/Iced.dll",
@@ -887,7 +899,7 @@ mod tests {
         assert!(manifest.starts_with("{\r\n  \"format\": 1,\r\n  \"version\": \"2.0.0\",\r\n  \"profile\": \"python-free-runtime\",\r\n"));
         assert!(manifest.ends_with("\r\n  ]\r\n}\r\n"));
         assert!(!manifest.contains("\"loader\""));
-        assert!(z.find("BepInEx/core/BepInEx.MetadataBootstrap.dll").is_none());
+        assert_eq!(read("BepInEx/core/BepInEx.MetadataBootstrap.dll"), crate::shim::bootstrap_dll());
         assert!(z.find("BepInEx/core/CarX.Capstone.dll").is_none());
         // A second run refuses the existing destination.
         assert!(package(&inp).is_err());

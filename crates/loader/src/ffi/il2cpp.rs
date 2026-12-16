@@ -11,11 +11,11 @@
 //!   discovery and publication themselves are `api_map::ensure_once`.
 //! * `begin_runtime_binding`/`end_runtime_binding` (`entrypoint.c`).
 //! * The `il2cpp_init` branch of `get_proc_address_detour` (`bind_init`).
-//! * `init_il2cpp` and `il2cpp_doorstop_bootstrap` (`bootstrap.c`). When the
-//!   target assembly is `BepInEx.Unity.IL2CPP.dll`, the managed bootstrap that
-//!   the C# `Doorstop.Entrypoint.Start` ran is done natively here
-//!   (`managed_boot::prepare`) between `coreclr_initialize` and
-//!   `coreclr_create_delegate`.
+//! * `init_il2cpp` and `il2cpp_doorstop_bootstrap` (`bootstrap.c`), for any
+//!   target, as in C. One addition: `coreclr_initialize` also gets the
+//!   `CARX_BOOTSTRAP_API` property, the address of [`bootstrap_api`], which
+//!   the CarX package's target (the generated `BepInEx.MetadataBootstrap.dll`)
+//!   calls for the natively ported half of its `Start`.
 
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering};
@@ -30,21 +30,40 @@ use crate::config::Config;
 use crate::ini::Ini;
 use crate::managed_boot;
 
-/// The target file name that, with `metadata_bootstrap`, selects the native
-/// managed bootstrap.
-const BEPINEX_IL2CPP_ASSEMBLY: &str = "BepInEx.Unity.IL2CPP.dll";
+/// The CoreCLR property that carries [`bootstrap_api`]'s address (upper-case
+/// hex) to the generated `BepInEx.MetadataBootstrap.dll` (`xtask/src/shim.rs`).
+pub const BOOTSTRAP_API_PROPERTY: &str = "CARX_BOOTSTRAP_API";
 
-/// Whether this configuration is the CarX package's: `[Compatibility]
-/// metadata_bootstrap=true` and a target named `BepInEx.Unity.IL2CPP.dll`
-/// (compared with `lstrcmpiW`). Only then does the loader do what the
-/// original package's `BepInEx.MetadataBootstrap.dll` target did; any other
-/// configuration runs the UnityDoorstop flow unchanged.
-pub fn metadata_bootstrap_target(config: &Config) -> bool {
-    config.metadata_bootstrap
-        && config
-            .target_assembly
-            .as_deref()
-            .is_some_and(|t| win::strcmpi_eq(&c_file_name(t, true), BEPINEX_IL2CPP_ASSEMBLY))
+/// The loader's half of the bootstrap's `Doorstop.Entrypoint.Start`, called
+/// by the generated shim through `CARX_BOOTSTRAP_API` (stdcall/x64 ABI):
+///
+/// `int bootstrap_api(void* loadFrom, char16_t** logPath, char16_t** assemblyPath)`
+///
+/// Runs `managed_boot::prepare` (`BootstrapContext.FromEnvironment` through
+/// `Bootstrap.Prepare`) for the target's folder, `BepInEx\core`. `loadFrom`
+/// is the shim's `[UnmanagedCallersOnly]` `Assembly.LoadFrom` wrapper, used
+/// for `Bootstrap.RunDecoder`'s Iced load. Returns 1 with both paths (NUL-
+/// terminated UTF-16 owned by the loader, valid for the process lifetime), or
+/// 0 after the failure has been logged and written to standard error as the
+/// C# `catch` does; the shim then returns.
+unsafe extern "system" fn bootstrap_api(load_from: *const c_void, log_path: *mut *const u16, assembly_path: *mut *const u16) -> i32 {
+    let Some(state) = state() else { return 0 };
+    let target = state.config.target_assembly.clone().unwrap_or_default();
+    let core_dir_text = c_folder_name(&target);
+    let core_dir = Path::new(&core_dir_text);
+    let mut platform = NativePlatform::new(core_dir).with_load_from(load_from as usize);
+    let Some((log, assembly)) = managed_boot::prepare(&mut platform, core_dir, Path::new(&state.doorstop_path)) else {
+        return 0;
+    };
+    let leak = |p: &Path| Box::leak(win::wide(&p.to_string_lossy()).into_boxed_slice()).as_ptr();
+    if !log_path.is_null() && !assembly_path.is_null() {
+        // SAFETY: the shim passes two valid out-pointers.
+        unsafe {
+            *log_path = leak(&log);
+            *assembly_path = leak(&assembly);
+        }
+    }
+    1
 }
 
 /// Everything the runtime paths read: the C globals `config` and the
@@ -409,8 +428,11 @@ fn il2cpp_doorstop_bootstrap() {
     let friendly = cstr("Doorstop Domain");
     let props = cstr("APP_PATHS");
     let app_paths_env_n = cstr(&app_paths_env);
-    let keys = [props.as_ptr()];
-    let values = [app_paths_env_n.as_ptr()];
+    // Not in UnityDoorstop: where the generated bootstrap finds the loader.
+    let api_key = cstr(BOOTSTRAP_API_PROPERTY);
+    let api_value = cstr(&format!("{:X}", bootstrap_api as *const () as usize));
+    let keys = [props.as_ptr(), api_key.as_ptr()];
+    let values = [app_paths_env_n.as_ptr(), api_value.as_ptr()];
     let mut host: *mut c_void = core::ptr::null_mut();
     let mut domain_id: u32 = 0;
     if initialize == 0 {
@@ -420,9 +442,9 @@ fn il2cpp_doorstop_bootstrap() {
     // the `coreclr.h` signature; fn pointer and usize have the same size.
     let init_fn = unsafe { core::mem::transmute::<usize, CoreclrInitFn>(initialize) };
     // SAFETY: every string is NUL-terminated and outlives the call; `keys` and
-    // `values` hold one entry each; `host` and `domain_id` are out-pointers.
+    // `values` hold two entries each; `host` and `domain_id` are out-pointers.
     let result = unsafe {
-        init_fn(app_path_n.as_ptr(), friendly.as_ptr(), 1, keys.as_ptr(), values.as_ptr(), &mut host, &mut domain_id)
+        init_fn(app_path_n.as_ptr(), friendly.as_ptr(), 2, keys.as_ptr(), values.as_ptr(), &mut host, &mut domain_id)
     };
     if result != 0 {
         clog!("Failed to initialize CoreCLR: 0x%08x", Arg::U(result as u32 as usize));
@@ -458,42 +480,11 @@ fn il2cpp_doorstop_bootstrap() {
         unsafe { start() };
     };
 
-    if !metadata_bootstrap_target(config) {
-        // Any other target: the C flow unchanged.
-        let (result, startup) = create(&target_name);
-        if result != 0 {
-            clog!("Failed to get entrypoint delegate: 0x%08x", Arg::U(result as u32 as usize));
-            return;
-        }
-        clog!("Invoking Doorstop.Entrypoint.Start()");
-        invoke(startup);
+    let (result, startup) = create(&target_name);
+    if result != 0 {
+        clog!("Failed to get entrypoint delegate: 0x%08x", Arg::U(result as u32 as usize));
         return;
     }
-
-    // BepInEx target: the original ran the C# MetadataBootstrap's Start here.
     clog!("Invoking Doorstop.Entrypoint.Start()");
-    let core_dir = Path::new(&target_dir);
-    let mut platform = NativePlatform::new(core_dir);
-    let Some(assembly_path) = managed_boot::prepare(&mut platform, core_dir, Path::new(&state.doorstop_path)) else {
-        return;
-    };
-    let assembly_path = assembly_path.to_string_lossy().into_owned();
-    win::env_set("DOORSTOP_INVOKE_DLL_PATH", Some(&assembly_path));
-    let (result, startup) = create(&c_file_name(&assembly_path, false));
-    // `GetMethod`'s choice, not the runtime's, decides whether `Start` runs.
-    match managed_boot::entry_outcome(result, startup.is_null(), Path::new(&assembly_path)) {
-        managed_boot::EntryOutcome::Fail(error) => {
-            managed_boot::report_failure(&platform, Some(managed_boot::log_path(core_dir)), &error);
-        }
-        managed_boot::EntryOutcome::FailAfterReady(error) => {
-            if managed_boot::announce_start(&mut platform, core_dir) {
-                managed_boot::report_failure(&platform, Some(managed_boot::log_path(core_dir)), &error);
-            }
-        }
-        managed_boot::EntryOutcome::Call => {
-            if managed_boot::announce_start(&mut platform, core_dir) {
-                invoke(startup);
-            }
-        }
-    }
+    invoke(startup);
 }

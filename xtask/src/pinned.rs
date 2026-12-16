@@ -52,12 +52,14 @@ pub const LEGACY_NOTICES: [&str; 3] = ["Capstone-Python-BSD.txt", "Python-LICENS
 pub const CAPSTONE_NATIVE_NOTICES: [&str; 2] = ["Capstone-BSD-3-Clause.txt", "Capstone-LLVM.txt"];
 
 /// Required entries of the installable runtime (package.ps1 `$required`,
-/// without `CarX.Capstone.dll` and `BepInEx.MetadataBootstrap.dll`, which the
-/// Rust loader replaces).
-pub const REQUIRED_RUNTIME_FILES: [&str; 6] = [
+/// without `CarX.Capstone.dll`, which the Rust loader's `carx-disasm`
+/// replaces). `BepInEx.MetadataBootstrap.dll` is the generated shim
+/// (`shim.rs`).
+pub const REQUIRED_RUNTIME_FILES: [&str; 7] = [
     "LICENSES",
     "doorstop_config.ini",
     "winhttp.dll",
+    "BepInEx/core/BepInEx.MetadataBootstrap.dll",
     "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
     "BepInEx/core/Iced.dll",
     "dotnet/coreclr.dll",
@@ -65,15 +67,13 @@ pub const REQUIRED_RUNTIME_FILES: [&str; 6] = [
 
 pub const MANIFEST_PATH: &str = "BepInEx/core/package-manifest.json";
 
-/// doorstop_config.ini exactly as package.ps1 writes it: the here-string keeps
-/// the script's LF line breaks and `Set-Content` appends CRLF. Two changes:
-/// `target_assembly` names the stock BepInEx IL2CPP loader, and
-/// `[Compatibility] metadata_bootstrap=true` tells the Rust loader to do the
-/// old `BepInEx.MetadataBootstrap.dll` target's work natively first (without
-/// that key the loader behaves as plain Doorstop).
+/// doorstop_config.ini exactly as package.ps1 writes it, byte for byte: the
+/// here-string keeps the script's LF line breaks and `Set-Content` appends
+/// CRLF. The target is the (generated) `BepInEx.MetadataBootstrap.dll`, as in
+/// the original package.
 pub const DOORSTOP_CONFIG: &str = "[General]\n\
 enabled=true\n\
-target_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n\
+target_assembly=BepInEx\\core\\BepInEx.MetadataBootstrap.dll\n\
 redirect_output_log=false\n\
 ignore_disable_switch=true\n\
 \n\
@@ -82,8 +82,7 @@ coreclr_path=dotnet\\coreclr.dll\n\
 corlib_dir=dotnet\n\
 \n\
 [Compatibility]\n\
-auto_refresh=true\n\
-metadata_bootstrap=true\r\n";
+auto_refresh=true\r\n";
 
 /// build-msvc.ps1: `Set-Content .doorstop_version -Value '4.6.0-binary-api-compatibility' -Encoding ascii`.
 pub const DOORSTOP_VERSION: &str = "4.6.0-binary-api-compatibility";
