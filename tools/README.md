@@ -221,21 +221,32 @@ Everything the original package shipped, except:
   `owner/repo` comes from `--loader-repository` or the `origin` remote. The
   UnityDoorstop notices stay: the Rust loader is a port of that LGPL code.
 
-### Byte-level differences from the PowerShell output
+### Byte-level fidelity with the PowerShell output
 
-The ZIP header layout (.NET `ZipArchive`), member order (`Sort-Object
-FullName`, ICU culture order), timestamps (staged file times, `CreateEntry`
-uses the current time), CRLF line endings from `Set-Content`, and Newtonsoft
-JSON layout are reproduced. These remain different:
+The original scripts run under PowerShell 7 on .NET 10, whose
+`System.IO.Compression` bundles zlib-ng 2.2.5. `xtask/src/deflate.rs` is a
+translation of that compressor (level 6, `deflate_medium`, windowBits -15,
+memLevel 8) together with the exact `deflate()` call sequence of .NET's
+`DeflateStream` (8 KiB output buffer; input as `Stream.CopyTo` or
+`StreamWriter` delivers it). The ZIP header layout (.NET `ZipArchive`), member
+order (`Sort-Object FullName`, ICU culture order), timestamps, CRLF line endings
+from `Set-Content`, and Newtonsoft JSON layout are reproduced as well. Checked
+against .NET 10.0.14: 719 deflate streams (empty to 3 MB, random, repetitive,
+text, System32 DLLs, fuzzed) and two whole archives (a 229-file runtime staged
+from the real BepInEx archive, and an export-source archive with
+SOURCE-REVISION.json) are byte-identical, so the ZIPs and their `.sha256`
+sidecars match for the same inputs and timestamps. (.NET 8 used zlib 1.2.13
+and compresses differently; PowerShell 7.4 on .NET 8 is not the target.)
 
-- DEFLATE data: .NET uses zlib/zlib-ng at level 6. `xtask` has its own
-  encoder with the same strategy; the compressed bytes, and so the ZIP SHA-256,
-  differ. Members decompress to identical bytes. .NET also ends streams written
-  through `StreamWriter` (SOURCE-REVISION.json) with a sync-flush block.
+What still cannot be identical:
+
 - Key order of objects built from unordered PowerShell hashtables
   (`sourceRevision`, `doorstopRevision`, `correspondingSources` entries,
   SOURCE-REVISION.json): .NET randomizes it per process, so the original has
   no fixed order. `xtask` writes the order of the script source.
+- Timestamps that are "now" (`CreateEntry` directory entries,
+  SOURCE-REVISION.json, generated files) naturally differ between runs, as they
+  did between two runs of the scripts.
 ## Troubleshooting
 
 - `cargo not on PATH`: open a new terminal after rustup installs, or add

@@ -12,10 +12,11 @@
 //!   needed 20, same fields, no comment, internal and external attributes 0;
 //! * end of central directory with no comment.
 //!
-//! The deflate bytes come from `deflate.rs` and differ from zlib's.
+//! The deflate bytes come from `deflate.rs`, a port of the zlib-ng 2.2.5
+//! compressor .NET 10 uses, driven the way `DeflateStream` drives it.
 
 use crate::crc32::crc32;
-use crate::deflate::deflate;
+use crate::deflate::{deflate_dotnet, Feed};
 use carx_inflate::inflate;
 use std::collections::HashSet;
 use std::fmt;
@@ -313,20 +314,30 @@ impl Writer {
 
     /// `ZipArchive.CreateEntry(name)` that is never opened: an empty stored entry.
     pub fn add_dir(&mut self, name: &str, modified: DosTime) -> Result<()> {
-        self.add_raw(name, &[], modified)
+        self.add_raw(name, &[], modified, Feed::CopyTo)
     }
 
     /// `CreateEntryFromFile(..., Optimal)` or a written `CreateEntry` stream:
     /// deflate, except that empty data is stored (.NET writes no deflate
     /// stream for an entry that received no bytes).
     pub fn add_file(&mut self, name: &str, data: &[u8], modified: DosTime) -> Result<()> {
+        self.add_fed(name, data, modified, Feed::CopyTo)
+    }
+
+    /// Like [`Writer::add_file`], for data written through a `StreamWriter`
+    /// on `entry.Open()` (export-source.ps1's SOURCE-REVISION.json).
+    pub fn add_text(&mut self, name: &str, text: &str, modified: DosTime) -> Result<()> {
+        self.add_fed(name, text.as_bytes(), modified, Feed::StreamWriter)
+    }
+
+    fn add_fed(&mut self, name: &str, data: &[u8], modified: DosTime, feed: Feed) -> Result<()> {
         if data.len() > MAX_MEMBER {
             return zerr(format!("member too large: {name}"));
         }
-        self.add_raw(name, data, modified)
+        self.add_raw(name, data, modified, feed)
     }
 
-    fn add_raw(&mut self, name: &str, data: &[u8], modified: DosTime) -> Result<()> {
+    fn add_raw(&mut self, name: &str, data: &[u8], modified: DosTime, feed: Feed) -> Result<()> {
         if self.count >= 0xffff {
             return zerr("too many entries");
         }
@@ -334,7 +345,7 @@ impl Writer {
         if offset > u32::MAX as usize {
             return zerr("archive too large");
         }
-        let (method, payload) = if data.is_empty() { (0u16, Vec::new()) } else { (8u16, deflate(data)) };
+        let (method, payload) = if data.is_empty() { (0u16, Vec::new()) } else { (8u16, deflate_dotnet(data, feed)) };
         if payload.len() > u32::MAX as usize {
             return zerr("member too large");
         }
