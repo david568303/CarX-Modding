@@ -30,8 +30,9 @@
 //!             // BepInEx startup."), Bootstrap.Prepare. Here: the loader, which
 //!             // logs its own failures as the catch below does and returns 0.
 //!             if (((delegate* unmanaged[Stdcall]<nint, nint, nint, nint, nint, nint, char**, char**, int>)api)(
-//!                     &Bootstrap.LoadAssemblyForLoader, &Bootstrap.LoadAssemblyByName, &Bootstrap.HttpClientForLoader,
-//!                     &Bootstrap.DownloadForLoader, &Bootstrap.CopyForLoader, &Bootstrap.DescribeForLoader,
+//!                     &Bootstrap.LoadAssemblyForLoader, &Bootstrap.LoadAssemblyByName,
+//!                     &UnityBaseLibraries.HttpClientForLoader, &UnityBaseLibraries.DownloadForLoader,
+//!                     &UnityBaseLibraries.CopyForLoader, &UnityBaseLibraries.DescribeForLoader,
 //!                     &nativeLog, &nativeAssembly, &nativeError) == 0)
 //!             {
 //!                 if (nativeError != null) Bootstrap.WriteError(nativeError); // the loader's failure line
@@ -66,16 +67,19 @@
 //!     // Message, ToString(), StackTrace) that the loader owns afterwards.
 //!     static int LoadAssemblyForLoader(char* path, char** typeName, char** message, char** text, char** stackTrace); // Assembly.LoadFrom
 //!     static void LoadAssemblyByName(char* name);                // Assembly.Load, errors ignored
+//!     private static void Report(Exception error, char** typeName, char** message, char** text, char** stackTrace);
+//! }
+//!
+//! internal static class UnityBaseLibraries
+//! {
+//!     private static HttpClient s_client; private static byte[] s_bytes; private static Exception s_error;
+//!     // Services for the loader ([UnmanagedCallersOnly]), here so that
+//!     // Download and the fields stay private as in the original.
 //!     static void HttpClientForLoader(int open);                 // new HttpClient { Timeout = 15 s } / Dispose
 //!     static int DownloadForLoader(char* url, int* length, char** typeName, char** message,
 //!         int* caught);                                          // 0 bytes, 2 null (404), 1 exception (kept)
 //!     static void CopyForLoader(byte* destination);             // the downloaded bytes
 //!     static void DescribeForLoader(char** text, char** stackTrace); // the kept exception's ToString(), StackTrace
-//! }
-//!
-//! internal static class UnityBaseLibraries
-//! {
-//!     static HttpClient s_client; static byte[] s_bytes; static Exception s_error;
 //!     private static byte[]? Download(HttpClient client, Uri uri); // the original's IL
 //! }
 //! ```
@@ -579,12 +583,14 @@ const MD_FAIL: u32 = 0x0600_0003;
 const MD_REPORT: u32 = 0x0600_0004;
 const MD_LOAD_FROM: u32 = 0x0600_0005;
 const MD_LOAD_BY_NAME: u32 = 0x0600_0006;
-const MD_HTTP_CLIENT: u32 = 0x0600_0007;
-const MD_DOWNLOAD_FOR_LOADER: u32 = 0x0600_0008;
-const MD_COPY: u32 = 0x0600_0009;
-const MD_DESCRIBE: u32 = 0x0600_000A;
-const MD_WRITE_ERROR: u32 = 0x0600_000B;
-const MD_DOWNLOAD: u32 = 0x0600_000C;
+const MD_WRITE_ERROR: u32 = 0x0600_0007;
+// UnityBaseLibraries: the original's private Download, then the services
+// that use it and its private fields.
+const MD_DOWNLOAD: u32 = 0x0600_0008;
+const MD_HTTP_CLIENT: u32 = 0x0600_0009;
+const MD_DOWNLOAD_FOR_LOADER: u32 = 0x0600_000A;
+const MD_COPY: u32 = 0x0600_000B;
+const MD_DESCRIBE: u32 = 0x0600_000C;
 // Field rows of UnityBaseLibraries.
 const FD_CLIENT: u32 = 0x0400_0001;
 const FD_BYTES: u32 = 0x0400_0002;
@@ -845,7 +851,7 @@ fn report_method(m: &mut Meta) -> Method {
     il.ldarg(4).op(LDARG_0).tok(CALLVIRT, get_stack_trace).tok(CALL, to_hglobal).op(STIND_I);
     il.op(RET);
     Method {
-        flags: 0x0093,
+        flags: 0x0091,
         name: "Report",
         sig: sig(&[&[0x00, 0x05, 0x01], &t_exception, CHAR_PTR_PTR, CHAR_PTR_PTR, CHAR_PTR_PTR, CHAR_PTR_PTR]),
         params: vec!["error", "typeName", "message", "text", "stackTrace"],
@@ -962,7 +968,7 @@ fn http_client_method(m: &mut Meta) -> Method {
     }
 }
 
-/// `Bootstrap.DownloadForLoader`: the fetch lambda `uri => Download(client,
+/// `UnityBaseLibraries.DownloadForLoader`: the fetch lambda `uri => Download(client,
 /// uri)`: 0 with the length (bytes kept for `CopyForLoader`), 2 for `null`,
 /// or 1 with the exception's type and `Message` and whether Prepare's
 /// `catch` filter takes it. The exception is kept for `DescribeForLoader`:
@@ -1288,7 +1294,7 @@ fn download_method(m: &mut Meta) -> Method {
         })
         .collect();
     Method {
-        flags: 0x0093,
+        flags: 0x0091,
         name: "Download",
         sig: sig(&[&[0x00, 0x02], BYTE_ARRAY, &t_client, &t_uri]),
         params: vec!["client", "uri"],
@@ -1306,13 +1312,15 @@ fn build_types(m: &mut Meta) -> Vec<TypeDef> {
         report_method(m),
         load_from_method(m),
         load_by_name_method(m),
+        write_error_method(m),
+    ];
+    let unity_base_libraries = vec![
+        download_method(m),
         http_client_method(m),
         download_for_loader_method(m),
         copy_method(m),
         describe_method(m),
-        write_error_method(m),
     ];
-    let download = download_method(m);
     let mut error_sig = vec![0x06];
     error_sig.extend(m.class("System", "Exception"));
     let mut client_sig = vec![0x06];
@@ -1324,11 +1332,11 @@ fn build_types(m: &mut Meta) -> Vec<TypeDef> {
             flags: 0x0010_0180,
             namespace: "BepInEx.MetadataBootstrap",
             name: "UnityBaseLibraries",
-            methods: vec![download],
+            methods: unity_base_libraries,
             fields: vec![
-                Field { flags: 0x0013, name: "s_client", sig: client_sig },
-                Field { flags: 0x0013, name: "s_bytes", sig: vec![0x06, 0x1D, 0x05] },
-                Field { flags: 0x0013, name: "s_error", sig: error_sig },
+                Field { flags: 0x0011, name: "s_client", sig: client_sig },
+                Field { flags: 0x0011, name: "s_bytes", sig: vec![0x06, 0x1D, 0x05] },
+                Field { flags: 0x0011, name: "s_error", sig: error_sig },
             ],
         },
     ]

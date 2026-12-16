@@ -161,7 +161,7 @@ fn partial(path: &Path) -> PathBuf {
 fn hash_file(path: &Path) -> Result<String, BootError> {
     frames::load(frames::loads::HASH);
     let _frame = frames::enter(frames::HASH_FILE);
-    Ok(cache::hash_hex(&netfs::open_read_all(path)?))
+    netfs::open_read_sha256_hex(path)
 }
 
 /// `Bootstrap.AtomicWrite`: UTF-8 without a BOM to `<path>.<guid>.partial`,

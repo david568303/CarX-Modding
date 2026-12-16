@@ -566,7 +566,7 @@ fn prepare_body(
     let sha = {
         carx_il2cpp::frames::load(carx_il2cpp::frames::loads::HASH);
         let _frame = carx_il2cpp::frames::enter(carx_il2cpp::frames::HASH_FILE);
-        carx_il2cpp::cache::hash_hex(&crate::netfs::open_read_all(&selected_path)?)
+        crate::netfs::open_read_sha256_hex(&selected_path)?
     };
     let selection = Selection {
         format: 1,

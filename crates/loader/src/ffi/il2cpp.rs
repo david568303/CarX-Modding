@@ -78,16 +78,18 @@ unsafe extern "system" fn bootstrap_api(
         describe: describe as usize,
     };
     crate::netfs::set_native(boot_platform::native_move, boot_platform::native_message);
+    carx_il2cpp::sha256::set_accelerator(Some(super::cng::hasher));
     boot_platform::attach_assembly_loader(managed.load_by_name);
     let mut platform = NativePlatform::new(core_dir).with_managed(managed);
     // The panic is reported in the log as the original reported exceptions;
-    // the default hook would also print it to the game's standard error.
-    let hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(|_| {}));
+    // the hook would also print it to the game's standard error. It is
+    // silenced for this thread only, and restored by the guard however the
+    // window ends.
+    let silenced = SilentPanicHook::install();
     let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         managed_boot::prepare(&mut platform, core_dir, Path::new(&state.doorstop_path))
     }));
-    std::panic::set_hook(hook);
+    drop(silenced);
     boot_platform::attach_assembly_loader(0);
     let prepared = match prepared {
         Ok(p) => p,
@@ -115,6 +117,43 @@ unsafe extern "system" fn bootstrap_api(
         }
     }
     1
+}
+
+type PanicHook = Box<dyn Fn(&std::panic::PanicHookInfo<'_>) + Sync + Send + 'static>;
+
+/// Replaces the process-wide panic hook with one that ignores panics on the
+/// installing thread and passes the others to the previous hook; dropping
+/// it restores the previous hook (its behaviour: the same closure behind a
+/// shared pointer). `set_hook` must not run on a panicking thread, so a
+/// guard dropped during an unwind (which then aborts at the `extern`
+/// boundary anyway) leaves the forwarding hook in place.
+struct SilentPanicHook {
+    previous: std::sync::Arc<PanicHook>,
+}
+
+impl SilentPanicHook {
+    fn install() -> Self {
+        let previous: std::sync::Arc<PanicHook> = std::sync::Arc::new(std::panic::take_hook());
+        let forward = previous.clone();
+        let thread = std::thread::current().id();
+        std::panic::set_hook(Box::new(move |info| {
+            if std::thread::current().id() != thread {
+                forward(info);
+            }
+        }));
+        SilentPanicHook { previous }
+    }
+}
+
+impl Drop for SilentPanicHook {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        let previous = self.previous.clone();
+        let _ = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| previous(info)));
+    }
 }
 
 /// Everything the runtime paths read: the C globals `config` and the
