@@ -401,7 +401,18 @@ mod tests {
         };
         std::fs::remove_file(d.join("doorstop_api.ini")).unwrap();
         assert!(!publish_map(&wpath(&d), &long));
-        assert_eq!(std::fs::read_dir(&d).unwrap().count(), 0);
+        // A scanner (antivirus, indexer) that still holds the just-closed
+        // temporary file can delay its removal by a moment; the C code makes
+        // the same single DeleteFileW call.
+        let mut left = usize::MAX;
+        for _ in 0..50 {
+            left = std::fs::read_dir(&d).unwrap().count();
+            if left == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert_eq!(left, 0);
         let _ = std::fs::remove_dir_all(&d);
     }
 
