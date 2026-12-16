@@ -41,6 +41,7 @@ pub mod publish;
 pub mod schema;
 pub mod sha256;
 pub mod x86;
+mod x86_evex;
 mod x86_vex;
 
 #[cfg(test)]

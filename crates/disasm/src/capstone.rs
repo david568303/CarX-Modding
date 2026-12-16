@@ -262,8 +262,14 @@ pub fn disasm_iter(code: &[u8], address: u64) -> Option<CsInsn> {
 /// legacy-map instruction.
 fn capstone_accepts(code: &[u8], facts: &Raw) -> bool {
     let op = facts.opcode();
+    let locked = facts.bytes[..facts.prefix_len].contains(&0xF0);
     let (map, opcode, at) = match op {
-        [0x0F, 0x0F, ..] => return true,
+        [0x0F, 0x0F, ..] if locked => return false,
+        // 3DNow!: the suffix list is the decoder's; Capstone also rejects it
+        // under prefix classes 16 and 17 (66 F2 / 66 F3 with 67, no REX.W).
+        [0x0F, 0x0F, ..] => return !matches!(facts.class(), 16 | 17),
+        // XOP: validated by the decoder's table.
+        [0x8F, m, ..] if (m >> 3) & 7 != 0 => return true,
         [0x0F, 0x38, o, ..] => (2u8, *o, 3usize),
         [0x0F, 0x3A, o, ..] => (3, *o, 3),
         [0x0F, o, ..] => (1, *o, 2),
@@ -272,7 +278,28 @@ fn capstone_accepts(code: &[u8], facts: &Raw) -> bool {
         [] => return true,
     };
     let modrm = code.get(facts.prefix_len + at).copied().unwrap_or(0);
+    if locked {
+        // An F2/F3 before the F0 does not select a mandatory-prefix class
+        // (Capstone treats it as xacquire/xrelease); one after it does.
+        let prefixes = &facts.bytes[..facts.prefix_len];
+        let lock_at = prefixes.iter().position(|&b| b == 0xF0).unwrap_or(0);
+        let rep_after = prefixes[lock_at..].iter().any(|&b| matches!(b, 0xF2 | 0xF3));
+        let mut class = facts.class();
+        if !rep_after && class % 6 >= 2 {
+            class = class - class % 6 + if facts.opsize { 1 } else { 0 };
+        }
+        return crate::capstone_valid::accepts_locked(map, opcode, class, modrm);
+    }
     crate::capstone_valid::accepts(map, opcode, facts.class(), modrm)
+}
+
+/// Offset of the ModRM byte within the opcode bytes of a legacy instruction.
+fn modrm_offset(op: &[u8]) -> usize {
+    match op {
+        [0x0F, 0x38 | 0x3A, ..] => 3,
+        [0x0F, ..] => 2,
+        _ => 1,
+    }
 }
 
 /// Prefix facts recovered from the raw bytes.
@@ -391,7 +418,15 @@ fn convert(insn: &Insn, bytes: &[u8]) -> CsInsn {
                 // `83 /r ib` keeps the sign-extended value for the arithmetic
                 // forms; every other form is reported at the destination width.
                 let signed = first == 0x83 && matches!(insn.mnemonic, "add" | "adc" | "sbb" | "sub" | "cmp");
-                o.kind = CsOpKind::Imm(if signed { v } else { mask(v, dest_width) });
+                // `F6 /1 ib` (the undocumented test alias): the byte sign-extended.
+                let value = if first == 0xF6 && id == InsnId::Test && reg3 == Some(1) {
+                    i64::from(v as u8 as i8)
+                } else if signed {
+                    v
+                } else {
+                    mask(v, dest_width)
+                };
+                o.kind = CsOpKind::Imm(value);
                 o.size = dest_width;
             } else if id == InsnId::Ret {
                 o.kind = CsOpKind::Imm(v & 0xFFFF);
@@ -404,6 +439,28 @@ fn convert(insn: &Insn, bytes: &[u8]) -> CsInsn {
     if id == InsnId::Lea {
         if let Some(m) = operands.get_mut(1) {
             m.size = dest_width;
+        }
+    }
+    // SIB index 100 without REX.X under 64-bit addressing: Capstone reports
+    // the pseudo-register `riz` unless the SIB is the plain no-index form
+    // (scale 1 with base rsp/r12, or with no base).
+    let legacy_modrm = !matches!(first, 0xC4 | 0xC5 | 0x62) && !(first == 0x8F && reg3.is_some_and(|r| r != 0));
+    // Opcodes without a ModRM byte (moffs, string, xlat, ins/outs) carry no SIB.
+    let no_modrm = op.len() == 1 || matches!(first, 0xA0..=0xAF | 0xD7 | 0x6C..=0x6F);
+    if let (true, Some(m)) = (legacy_modrm && !no_modrm && insn.mnemonic != "(xop)", modrm) {
+        let at = modrm_offset(op) + 1;
+        let addr32 = raw.bytes[..raw.prefix_len].contains(&0x67);
+        if m >> 6 != 3 && m & 7 == 4 && !addr32 && raw.rex & 2 == 0 {
+            if let Some(&sib) = op.get(at) {
+                let plain = sib >> 6 == 0 && (sib & 7 == 4 || (sib & 7 == 5 && m >> 6 == 0));
+                if (sib >> 3) & 7 == 4 && !plain {
+                    for o in operands.iter_mut() {
+                        if let CsOpKind::Mem(mem) = &mut o.kind {
+                            mem.index = Some("riz");
+                        }
+                    }
+                }
+            }
         }
     }
     // Memory width Capstone reports: nop 8 for `REX.W 0F 1F`, else 2 with
@@ -487,8 +544,11 @@ fn convert(insn: &Insn, bytes: &[u8]) -> CsInsn {
     if insn.mnemonic == "(unmodelled)" {
         unmodelled_detail(&raw, &mut operands, &mut regs_write);
     }
-    if insn.mnemonic == "(vex)" {
+    if matches!(insn.mnemonic, "(vex)" | "(xop)") {
         vex_detail(&raw, &mut operands);
+    }
+    if insn.mnemonic == "(evex)" {
+        evex_detail(&raw, &mut operands);
     }
 
     let groups = Groups {
@@ -579,7 +639,13 @@ fn unmodelled_detail(raw: &Raw, operands: &mut Vec<CsOperand>, regs_write: &mut 
         [0x0F, 0x50 | 0xC5 | 0xD7, ..] if md == 3 => {
             operands.insert(0, dest(gpr(reg, raw.rex_w())));
         }
-        [0x0F, 0x79, ..] => operands.insert(0, dest(R64[reg])),
+        // vmwrite r64, r/m64 (0F 79): not the SSE4a reg forms (66/F2 0F 79,
+        // and their REX.W variants), which have no GPR.
+        [0x0F, 0x79, ..] if !(raw.opsize || f2) || (md != 3 && raw.rex_w()) => operands.insert(0, dest(R64[reg])),
+        // vmread r/m64, r64 (0F 78, register form, not 66/F2 extrq/insertq).
+        [0x0F, 0x78, ..] if md == 3 && !(raw.opsize || f2) => operands.insert(0, dest(R64[rm])),
+        // F2 REX.W 0F 7E: Capstone decodes `movd r32, mm`.
+        [0x0F, 0x7E, ..] if md == 3 && f2 => operands.insert(0, dest(R32[rm])),
         // rdfsbase/rdgsbase r (F3 0F AE /0, /1, register form).
         [0x0F, 0xAE, ..] if md == 3 && prefixes.contains(&0xF3) && (modrm >> 3) & 7 <= 1 => {
             operands.insert(0, dest(gpr(rm, raw.rex_w())));
@@ -622,11 +688,11 @@ fn vex_detail(raw: &Raw, operands: &mut Vec<CsOperand>) {
     let o = raw.opcode();
     let (map, r, b, w, vvvv, pp, rest) = match o {
         [0xC5, b1, rest @ ..] => (1u8, (!b1 >> 7) & 1, 0u8, 0u8, (!b1 >> 3) & 15, b1 & 3, rest),
-        [0xC4, b1, b2, rest @ ..] => (b1 & 0x1F, (!b1 >> 7) & 1, (!b1 >> 5) & 1, b2 >> 7, (!b2 >> 3) & 15, b2 & 3, rest),
+        [0xC4 | 0x8F, b1, b2, rest @ ..] => (b1 & 0x1F, (!b1 >> 7) & 1, (!b1 >> 5) & 1, b2 >> 7, (!b2 >> 3) & 15, b2 & 3, rest),
         _ => return,
     };
     let (Some(&opcode), Some(&modrm)) = (rest.first(), rest.get(1)) else { return };
-    let Some((_, writes, _)) = crate::x86_vex::lookup(map, pp, opcode) else { return };
+    let Some((_, writes, _, _)) = crate::x86_vex::lookup(map, pp, opcode) else { return };
     let name = |n: u8| if w != 0 { R64[usize::from(n)] } else { R32[usize::from(n)] };
     let size = if w != 0 { 8 } else { 4 };
     let mut push = |n: u8| operands.insert(0, CsOperand { kind: CsOpKind::Reg(name(n)), size, access: CS_AC_WRITE });
@@ -638,6 +704,24 @@ fn vex_detail(raw: &Raw, operands: &mut Vec<CsOperand>) {
     }
     if writes & 4 != 0 {
         push(vvvv);
+    }
+}
+
+/// General-purpose register destinations of EVEX forms (`vmovd`/`vmovq`,
+/// `vpextr*`, `vextractps`, `vcvt*2si`/`vcvt*2usi`), from the `writes` column
+/// of the EVEX table.
+fn evex_detail(raw: &Raw, operands: &mut Vec<CsOperand>) {
+    let [0x62, p0, p1, _p2, opcode, modrm, ..] = *raw.opcode() else { return };
+    let Some((_, writes, _, _)) = crate::x86_evex::lookup(p0 & 3, p1 & 3, opcode) else { return };
+    let w = p1 >> 7 != 0;
+    let (r, b) = ((!p0 >> 7) & 1, (!p0 >> 5) & 1);
+    let name = |n: u8| if w { R64[usize::from(n)] } else { R32[usize::from(n)] };
+    let size = if w { 8 } else { 4 };
+    if writes & 1 != 0 {
+        operands.insert(0, CsOperand { kind: CsOpKind::Reg(name(((modrm >> 3) & 7) | (r << 3))), size, access: CS_AC_WRITE });
+    }
+    if writes & 2 != 0 && modrm >> 6 == 3 {
+        operands.insert(0, CsOperand { kind: CsOpKind::Reg(name((modrm & 7) | (b << 3))), size, access: CS_AC_WRITE });
     }
 }
 
@@ -832,6 +916,80 @@ mod tests {
         assert!(disasm_iter(&hex("66e80000"), 0).is_none());
         assert!(disasm_iter(&hex("0f1efa"), 0).is_none());
         assert!(disasm_iter(&hex("0f1ec0"), 0).is_none());
+    }
+
+    #[test]
+    fn evex_xop_and_vex_follow_capstone() {
+        // EVEX: vmovups zmm0, zmm1 (6), [rax] (6), [rip+0] (10).
+        assert_eq!(d("62f17c4810c1").size, 6);
+        assert_eq!(d("62f17c48100000000000").size, 6);
+        assert_eq!(d("62f17c4810050000000000").size, 10);
+        // EVEX GPR destinations: vmovd edx, xmm0; vpextrd edx, xmm0, 1.
+        assert!(d("62f17d087ec2").writes_rdx());
+        let p = d("62f37d0816c201");
+        assert_eq!(p.size, 7);
+        assert!(p.writes_rdx());
+        // Capstone rejects: W1 vmovq-form D6 here, reserved P0/P1 bits, REX/F0 before EVEX.
+        for bad in ["62f1fd48d6c2", "62f97c4810c1", "62f1784810c1", "4062f17c4810c1", "f062f17c4810c1"] {
+            assert!(disasm_iter(&hex(bad), 0).is_none(), "{bad}");
+        }
+        // 66/F3/67 before EVEX are accepted; F0 followed by F3 too.
+        assert_eq!(d("6662f17c4810c1").size, 7);
+        assert_eq!(d("f0f362f17c4810c1").size, 8);
+        // XOP: vprotd (map 8, imm8), vprotb (map 9), bextr (map 10, imm32).
+        assert_eq!(d("8fe878c2c001").size, 6);
+        assert_eq!(d("8fe9789000").size, 5);
+        let b = d("8fea7810c00102030405");
+        assert_eq!(b.size, 9);
+        assert!(!b.writes_rdx());
+        assert!(d("8fea7810d00102030405").writes_rdx()); // bextr edx, eax, imm32
+        assert!(disasm_iter(&hex("408fe878c2c001"), 0).is_none());
+        assert!(disasm_iter(&hex("8f08"), 0).is_none());
+        assert_eq!(d("8f00").size, 2); // pop qword ptr [rax]
+        // VEX opmask forms reject extended registers (kandb with VEX.R).
+        assert!(disasm_iter(&hex("c50d41e137"), 0).is_none());
+        assert_eq!(d("c5f877").size, 3);
+        assert!(disasm_iter(&hex("f3f0c5f877"), 0).is_none());
+        assert_eq!(d("f0f3c5f877").size, 5);
+    }
+
+    #[test]
+    fn three_dnow_lock_and_sib_follow_capstone() {
+        // 3DNow!: pi2fw is valid; an undefined suffix is not; 66 F2 + 67 is not.
+        assert_eq!(d("0f0fc00c").size, 4);
+        assert!(disasm_iter(&hex("0f0fc001"), 0).is_none());
+        assert!(disasm_iter(&hex("66f2670f0fc00c"), 0).is_none());
+        // lock: only lockable memory forms; F2/F3 after F0 select the
+        // mandatory-prefix class, before it they do not.
+        assert_eq!(d("f00100").size, 3);
+        assert!(disasm_iter(&hex("f001c0"), 0).is_none());
+        assert!(disasm_iter(&hex("f098"), 0).is_none()); // lock cwde
+        assert_eq!(d("f2f00100").size, 4);
+        assert!(disasm_iter(&hex("f2f004"), 0).is_none());
+        // SIB index 100: riz unless plain [rsp]/[r12]/[disp32].
+        let m = |s: &str| d(s).operands[1].mem().unwrap().index;
+        assert_eq!(m("8b0424"), None);
+        assert_eq!(m("418b0424"), None);
+        assert_eq!(m("8b042500000000"), None);
+        assert_eq!(m("8b0464"), Some("riz"));
+        assert_eq!(m("8b0422"), Some("riz"));
+        assert_eq!(m("678b0422"), None);
+        // test r/m8, imm8: F6 /0 unsigned, F6 /1 sign-extended.
+        assert_eq!(d("f600a1").operands[1].imm(), Some(0xA1));
+        assert_eq!(d("f608a1").operands[1].imm(), Some(-95));
+    }
+
+    #[test]
+    fn legacy_gpr_writes_follow_capstone() {
+        assert!(d("f2480f7ec2").writes_rdx()); // movd edx, mm0 (F2 REX.W)
+        assert!(disasm_iter(&hex("f20f7ec2"), 0).is_none());
+        assert!(!d("660f79d0").writes_rdx()); // extrq xmm2, xmm0
+        assert!(!d("f20f79d0").writes_rdx()); // insertq xmm2, xmm0
+        assert!(d("0f79d0").writes_rdx()); // vmwrite rdx, rax
+        assert!(d("66480f7910").writes_rdx()); // vmwrite rdx, [rax]
+        assert!(d("0f78c2").writes_rdx()); // vmread rdx, rax
+        assert!(d("f2480fd7d0").writes_rdx()); // pmovmskb edx, mm0
+        assert!(disasm_iter(&hex("f30fd7d0"), 0).is_none());
     }
 
     #[test]

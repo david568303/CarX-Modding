@@ -54,18 +54,26 @@
 //!     /6; `DD` /4-/7; and the whole `DE` memory group (/0-/7, word-integer
 //!     arithmetic).
 //!
+//! # VEX, EVEX and XOP
+//!
+//! `C4`/`C5` (VEX), `62` (EVEX) and `8F` with ModRM.reg != 0 (XOP) decode to
+//! class [`Class::Other`] with mnemonic `"(vex)"`, `"(evex)"` or `"(xop)"`
+//! and the ModRM memory operand. Which encodings are valid, and their
+//! immediate length, come from tables generated against Capstone 5.0.x
+//! (`x86_vex`, `x86_evex`), the decoder the shipped C loader uses.
+//!
 //! # Unsupported (returns `Err`)
 //!
-//! * VEX (`C4`, `C5`), EVEX (`62`), XOP (`8F` with ModRM.reg != 0).
 //! * APX REX2 (`D5`): `Unsupported("REX2 (APX)")`, not decoded.
-//! * PadLock (`0F A6`, `0F A7`, with or without `F3`): `Unsupported("PadLock")`,
-//!   not decoded.
-//! * `66`-prefixed relative branches (`Jcc`/`JMP`/`CALL` rel32), as in the
-//!   hook length decoder.
+//! * PadLock (`0F A6`, `0F A7`) with a memory ModRM: `Unsupported("PadLock")`.
+//!   The register forms decode (3 bytes plus prefixes), as in Capstone.
 //! * Undefined or invalid-in-64-bit-mode opcodes return
 //!   [`DecodeError::InvalidOpcode`], including `LEA` with a register ModRM,
 //!   `DC D0..=DF` (ModRM mod=3, reg 2 or 3; undefined in the x87 register
-//!   forms), and `0F 0F` (3DNow!) whose suffix byte is not in [`TDNOW_SUFFIXES`].
+//!   forms), `0F 0F` (3DNow!) whose suffix byte is not in [`TDNOW_SUFFIXES`],
+//!   and VEX/EVEX/XOP encodings Capstone rejects.
+//! * `crate::capstone::disasm_iter` applies Capstone's own acceptance tables
+//!   on top of this decoder (lock prefixes, prefix classes, ModRM forms).
 //!
 //! Standard library only. No `unsafe`.
 
@@ -333,6 +341,7 @@ pub fn decode(bytes: &[u8], address: u64) -> Result<Insn, DecodeError> {
                 p.rex = 0;
             }
             0xF2 | 0xF3 => {
+                p.rep_after_lock |= p.lock;
                 p.rep = b;
                 p.rex = 0;
             }
@@ -355,7 +364,11 @@ pub fn decode(bytes: &[u8], address: u64) -> Result<Insn, DecodeError> {
     let op = cur.take()?;
     let (map, opcode) = match op {
         0xC4 | 0xC5 => return decode_vex(bytes, address, cur, p, prefix_len, op),
-        0x62 => return Err(DecodeError::Unsupported("EVEX (62)")),
+        0x62 => return decode_evex(bytes, address, cur, p, prefix_len),
+        // 8F with ModRM.reg != 0 is XOP.
+        0x8F if cur.peek().is_ok_and(|m| (m >> 3) & 7 != 0) => {
+            return decode_vex(bytes, address, cur, p, prefix_len, op);
+        }
         0x0F => {
             let o2 = cur.take()?;
             match o2 {
@@ -493,7 +506,7 @@ fn decode_vex(
     first: u8,
 ) -> Result<Insn, DecodeError> {
     let bad = || inv(OpcodeMap::OneByte, first);
-    if p.rex != 0 || p.lock {
+    if p.rex != 0 || (p.lock && !p.rep_after_lock) {
         return Err(bad());
     }
     let (map, w, r, x, b, vvvv, l, pp);
@@ -518,8 +531,12 @@ fn decode_vex(
         l = (b2 >> 2) & 1;
         pp = b2 & 3;
     }
+    let maps = if first == 0x8F { 8..=10 } else { 1..=3 };
+    if !maps.contains(&map) {
+        return Err(bad());
+    }
     let opcode = cur.take()?;
-    let (imm, _writes, valid) = crate::x86_vex::lookup(map, pp, opcode).ok_or_else(bad)?;
+    let (imm, _writes, kills, valid) = crate::x86_vex::lookup(map, pp, opcode).ok_or_else(bad)?;
     let v = usize::from(vvvv != 0);
     let combo = (usize::from(l) * 2 + usize::from(w)) * 2 + v;
     p.rex = 0x40 | (w << 3) | (r << 2) | (x << 1) | b;
@@ -554,6 +571,11 @@ fn decode_vex(
         }
         let form = if md == 3 { 0 } else if sib.is_some() { 2 } else { 1 };
         if !crate::x86_vex::valid(&valid, (combo * 3 + form) * 8 + usize::from((raw >> 3) & 7)) {
+            return Err(bad());
+        }
+        let kills = if form == 0 { kills & 15 } else { kills >> 4 };
+        let conditions = [r != 0, x != 0, b != 0, vvvv >= 8];
+        if conditions.iter().enumerate().any(|(i, &c)| c && kills >> i & 1 != 0) {
             return Err(bad());
         }
         let disp_pos = cur.pos;
@@ -592,7 +614,102 @@ fn decode_vex(
         address,
         len,
         class: Class::Other,
-        mnemonic: "(vex)",
+        mnemonic: if first == 0x8F { "(xop)" } else { "(vex)" },
+        operands: ops,
+        implicit_writes: Vec::new(),
+        lock: false,
+        prefix_len,
+    })
+}
+
+/// EVEX (`62`) instructions, validated and sized by the `x86_evex` table
+/// (see there for the model). Class [`Class::Other`], mnemonic `"(evex)"`,
+/// and the memory operand for a memory ModRM. A REX or `F0` prefix before
+/// EVEX is invalid, as are the reserved bits of P0 (3:2) and P1 (bit 2 = 0).
+fn decode_evex(bytes: &[u8], address: u64, mut cur: Cursor, mut p: Prefixes, prefix_len: usize) -> Result<Insn, DecodeError> {
+    let bad = || inv(OpcodeMap::OneByte, 0x62);
+    if p.rex != 0 || (p.lock && !p.rep_after_lock) {
+        return Err(bad());
+    }
+    let p0 = cur.take()?;
+    let p1 = cur.take()?;
+    let p2 = cur.take()?;
+    if p0 & 0x0C != 0 || p1 & 0x04 == 0 {
+        return Err(bad());
+    }
+    let opcode = cur.take()?;
+    let (imm, _writes, kills, valid) = crate::x86_evex::lookup(p0 & 3, p1 & 3, opcode).ok_or_else(bad)?;
+    let raw = cur.take()?;
+    let md = raw >> 6;
+    let rm3 = raw & 7;
+    let mut sib = None;
+    let mut disp_len = 0usize;
+    let mut rip = false;
+    if md != 3 {
+        disp_len = match md {
+            1 => 1,
+            2 => 4,
+            _ => 0,
+        };
+        if rm3 == 4 {
+            let s = cur.take()?;
+            sib = Some(s);
+            if md == 0 && s & 7 == 5 {
+                disp_len = 4;
+            }
+        } else if md == 0 && rm3 == 5 {
+            rip = true;
+            disp_len = 4;
+        }
+    }
+    let form = if md == 3 { 0 } else if sib.is_some() { 2 } else { 1 };
+    let w = usize::from(p1 >> 7);
+    let ll = usize::from((p2 >> 5) & 3);
+    let b = usize::from((p2 >> 4) & 1);
+    let bit = (((w * 4 + ll) * 2 + b) * 3 + form) * 8 + usize::from((raw >> 3) & 7);
+    if valid[bit / 64] >> (bit % 64) & 1 == 0 {
+        return Err(bad());
+    }
+    let aaa = p2 & 7;
+    let conditions = [
+        aaa == 0,
+        p2 & 0x80 != 0,
+        (!p1 >> 3) & 15 != 0,
+        p2 & 0x08 == 0,
+        p0 & 0x80 == 0,
+        p0 & 0x10 == 0,
+        p0 & 0x20 == 0,
+        p0 & 0x40 == 0,
+        aaa != 0,
+    ];
+    let kills = kills[usize::from((raw >> 3) & 7)];
+    let kills = if form == 0 { kills & 0x1FF } else { kills >> 9 };
+    if conditions.iter().enumerate().any(|(i, &c)| c && kills >> i & 1 != 0) {
+        return Err(bad());
+    }
+    let disp_pos = cur.pos;
+    cur.skip(disp_len)?;
+    let disp = match disp_len {
+        1 => i64::from(bytes[disp_pos] as i8),
+        4 => i64::from(i32::from_le_bytes([bytes[disp_pos], bytes[disp_pos + 1], bytes[disp_pos + 2], bytes[disp_pos + 3]])),
+        _ => 0,
+    };
+    let (r, x, bb) = ((!p0 >> 7) & 1, (!p0 >> 6) & 1, (!p0 >> 5) & 1);
+    p.rex = 0x40 | ((p1 >> 7) << 3) | (r << 2) | (x << 1) | bb;
+    let modrm = Modrm { raw, md, reg: ((raw >> 3) & 7) | (r << 3), rm: rm3 | (bb << 3), sib, disp, rip };
+    let imm_start = cur.pos;
+    cur.skip(usize::from(imm))?;
+    let len = cur.pos;
+    let ctx = Ctx { address, len, p, modrm: Some(modrm), imm_kind: Imm::Empty, imm: &bytes[imm_start..len] };
+    let mut ops = Vec::new();
+    if md != 3 {
+        ops.push(ctx.mem_op(modrm, 0, Access::READ_WRITE));
+    }
+    Ok(Insn {
+        address,
+        len,
+        class: Class::Other,
+        mnemonic: "(evex)",
         operands: ops,
         implicit_writes: Vec::new(),
         lock: false,
@@ -614,6 +731,9 @@ struct Prefixes {
     opsize: bool,
     addr32: bool,
     lock: bool,
+    /// An F2/F3 prefix came after F0. Capstone then accepts VEX, EVEX and
+    /// XOP despite the lock prefix.
+    rep_after_lock: bool,
     /// 0, 0xF2 or 0xF3.
     rep: u8,
     fs_gs: Option<&'static str>,
@@ -2813,10 +2933,7 @@ mod tests {
 
     #[test]
     fn unsupported_encodings_return_err() {
-        for bytes in [
-            &[0x62u8, 0xF1, 0x7C, 0x48, 0x10, 0xC1][..],
-            &[0x8F, 0xE8, 0x00, 0x00][..],
-        ] {
+        for bytes in [&[0xD5u8, 0x00, 0xC0][..], &[0x0F, 0xA7, 0x00][..]] {
             assert!(
                 matches!(decode(bytes, 0), Err(DecodeError::Unsupported(_))),
                 "{bytes:02X?}"
