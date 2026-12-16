@@ -40,9 +40,3 @@ pub(crate) mod sysapi;
 mod win;
 pub(crate) mod winconfig;
 
-use crate::log::Level;
-
-/// Internal diagnostic sink kept for the modules that report through it
-/// (`api_map`). The C loader has no such messages, so nothing is written in
-/// any build; the `VERBOSE` log holds exactly the C `LOG` lines (`clog`).
-pub(crate) fn trace(_level: Level, _msg: &str) {}

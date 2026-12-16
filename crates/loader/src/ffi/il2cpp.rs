@@ -25,7 +25,6 @@ use std::sync::OnceLock;
 use super::boot_platform::NativePlatform;
 use super::clog::{clog, Arg};
 use super::{api_map, coreclr_iat, win};
-use crate::alias::alias_for;
 use crate::bootstrap::{c_file_name, c_folder_name, ENTRYPOINT_METHOD, ENTRYPOINT_TYPE};
 use crate::config::Config;
 use crate::ini::Ini;
@@ -149,10 +148,9 @@ pub fn find_native_api(module: win::Module, canonical: &[u8]) -> Option<Binding>
     if module.is_null() || module as usize != PREPARED_MODULE.load(Ordering::SeqCst) {
         return None;
     }
-    let name = core::str::from_utf8(canonical).ok()?;
-    let ini = state()?.alias_ini.get()?;
-    let alias = alias_for(ini, name)?;
-    Some(Binding { actual: alias.actual, address: module as usize + alias.export_rva as usize })
+    // `strcmp` over the published map, in map order.
+    let b = super::api_map::find_native_api(canonical)?;
+    Some(Binding { actual: String::from_utf8_lossy(&b.actual).into_owned(), address: b.address })
 }
 
 /// `doorstop_export_alias(module, canonical, alias, capacity)`.
