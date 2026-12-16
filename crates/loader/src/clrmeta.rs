@@ -85,8 +85,9 @@ pub fn validate_managed_assembly(bytes: &[u8]) -> Result<String, ClrError> {
     }
     let block = &bytes[start..start + size];
     let tables = MetadataTables::read(block)?;
-    // `MetadataReader.IsAssembly`: exactly one Assembly row.
-    if tables.rows[ASSEMBLY] != 1 {
+    // `MetadataReader.IsAssembly`: the Assembly table has rows; the
+    // definition is row 1.
+    if tables.rows[ASSEMBLY] == 0 {
         return Err(ClrError::NoAssembly);
     }
     let name = tables.assembly_name(block)?;
@@ -130,9 +131,28 @@ fn metadata_block(bytes: &[u8]) -> R<(usize, usize)> {
     let _size_of_optional_header = r.u16()?;
     let _characteristics = r.u16()?;
     if coff_only {
-        // A COFF object has no CLI header in an optional header; the
-        // `.cormeta` section form is not a Unity library. Treat as no metadata.
-        return Ok((0, 0));
+        // COFF object: section headers follow the COFF header; metadata, if
+        // any, is the `.cormeta` section (`CalculateMetadataLocation`).
+        if number_of_sections < 0 {
+            return bad("Invalid number of sections in declared in PE header.");
+        }
+        let mut cormeta = None;
+        for _ in 0..number_of_sections {
+            let name = r.take(8)?;
+            r.take(8)?; // VirtualSize, VirtualAddress
+            let size_of_raw = r.u32()? as i32;
+            let pointer = r.u32()? as i32;
+            r.take(16)?;
+            if cormeta.is_none() && name == b".cormeta" {
+                cormeta = Some((pointer, size_of_raw));
+            }
+        }
+        let Some((start, size)) = cormeta else { return Ok((0, 0)) };
+        let image = bytes.len() as i64;
+        if start < 0 || i64::from(start) >= image || size <= 0 || i64::from(start) > image - i64::from(size) {
+            return bad("Invalid metadata section span.");
+        }
+        return Ok((start as usize, size as usize));
     }
     // PEHeader: read field by field, as its constructor does (fixed layout,
     // all 16 directories, independent of SizeOfOptionalHeader).
@@ -413,8 +433,22 @@ impl MetadataTables {
             if r.pos > block.len() {
                 return bad("Not enough space for stream header name.");
             }
+            // `InitializeStreamReaders` checks the span of the streams it
+            // uses; other stream headers are skipped.
+            let (what, used): (&'static str, bool) = match name {
+                b"#Strings" => ("Not enough space for String stream.", true),
+                b"#US" => ("Not enough space for UserString stream.", true),
+                b"#Blob" => ("Not enough space for Blob stream.", true),
+                b"#GUID" => ("Not enough space for GUID stream.", true),
+                b"#~" | b"#-" => ("Not enough space for Metadata stream.", true),
+                b"#JTD" | b"#Pdb" => ("Stream header too small.", true),
+                _ => ("", false),
+            };
+            if !used {
+                continue;
+            }
             if offset as usize > block.len() || size as usize > block.len() - offset as usize {
-                return bad("Stream header too small.");
+                return bad(what);
             }
             let span = (offset as usize, size as usize);
             match name {
@@ -507,7 +541,7 @@ impl MetadataTables {
             if index == 0 {
                 return Ok(String::new());
             }
-            return bad("Invalid string handle.");
+            return bad("Read out of bounds.");
         }
         let heap = &block[s_start..s_start + s_size];
         let bytes = &heap[index..];
@@ -614,7 +648,7 @@ pub(crate) mod tests {
     #[test]
     fn module_without_assembly_row_is_rejected() {
         assert_eq!(validate_managed_assembly(&managed_dll("X", 0)), Err(ClrError::NoAssembly));
-        assert_eq!(validate_managed_assembly(&managed_dll("X", 2)), Err(ClrError::NoAssembly));
+        assert_eq!(validate_managed_assembly(&managed_dll("X", 2)).unwrap(), "X");
     }
 
     #[test]

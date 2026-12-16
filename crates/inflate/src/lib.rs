@@ -132,6 +132,17 @@ impl Huffman {
 
 /// Decompress a raw DEFLATE stream. `max_output` bounds the decoded size.
 pub fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    inflate_mode(data, max_output, false)
+}
+
+/// Decompress a Deflate64 ("enhanced deflate", ZIP method 9) stream: a 64 KiB
+/// window, length symbol 285 = 3 + 16 extra bits, and distance symbols 30/31
+/// (bases 32769/49153, 14 extra bits), as .NET's managed Deflate64 inflater.
+pub fn inflate64(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    inflate_mode(data, max_output, true)
+}
+
+fn inflate_mode(data: &[u8], max_output: usize, deflate64: bool) -> Result<Vec<u8>> {
     let mut br = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -139,12 +150,12 @@ pub fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
         match br.bits(2)? {
             0 => stored(&mut br, &mut out, max_output)?,
             1 => {
-                let (lit, dist) = fixed_tables()?;
-                codes(&mut br, &mut out, &lit, &dist, max_output)?;
+                let (lit, dist) = fixed_tables(deflate64)?;
+                codes(&mut br, &mut out, &lit, &dist, max_output, deflate64)?;
             }
             2 => {
-                let (lit, dist) = dynamic_tables(&mut br)?;
-                codes(&mut br, &mut out, &lit, &dist, max_output)?;
+                let (lit, dist) = dynamic_tables(&mut br, deflate64)?;
+                codes(&mut br, &mut out, &lit, &dist, max_output, deflate64)?;
             }
             _ => return err("invalid block type"),
         }
@@ -171,22 +182,22 @@ fn stored(br: &mut BitReader<'_>, out: &mut Vec<u8>, max_output: usize) -> Resul
     Ok(())
 }
 
-fn fixed_tables() -> Result<(Huffman, Huffman)> {
+fn fixed_tables(deflate64: bool) -> Result<(Huffman, Huffman)> {
     let mut lengths = [0u8; 288];
     lengths[..144].fill(8);
     lengths[144..256].fill(9);
     lengths[256..280].fill(7);
     lengths[280..].fill(8);
     let lit = Huffman::new(&lengths)?;
-    let dist = Huffman::new(&[5u8; 30])?;
+    let dist = if deflate64 { Huffman::new(&[5u8; 32])? } else { Huffman::new(&[5u8; 30])? };
     Ok((lit, dist))
 }
 
-fn dynamic_tables(br: &mut BitReader<'_>) -> Result<(Huffman, Huffman)> {
+fn dynamic_tables(br: &mut BitReader<'_>, deflate64: bool) -> Result<(Huffman, Huffman)> {
     let nlen = br.bits(5)? as usize + 257;
     let ndist = br.bits(5)? as usize + 1;
     let ncode = br.bits(4)? as usize + 4;
-    if nlen > 286 || ndist > 30 {
+    if nlen > 286 || ndist > if deflate64 { 32 } else { 30 } {
         return err("too many length or distance codes");
     }
     let mut cl_lengths = [0u8; 19];
@@ -247,6 +258,7 @@ fn codes(
     lit: &Huffman,
     dist: &Huffman,
     max_output: usize,
+    deflate64: bool,
 ) -> Result<()> {
     loop {
         let sym = lit.decode(br)? as usize;
@@ -262,12 +274,17 @@ fn codes(
             if idx >= 29 {
                 return err("invalid length symbol");
             }
-            let len = LENGTH_BASE[idx] as usize + br.bits(LENGTH_EXTRA[idx] as u32)? as usize;
+            let len = if deflate64 && idx == 28 {
+                3 + br.bits(16)? as usize
+            } else {
+                LENGTH_BASE[idx] as usize + br.bits(LENGTH_EXTRA[idx] as u32)? as usize
+            };
             let dsym = dist.decode(br)? as usize;
-            if dsym >= 30 {
-                return err("invalid distance symbol");
-            }
-            let d = DIST_BASE[dsym] as usize + br.bits(DIST_EXTRA[dsym] as u32)? as usize;
+            let d = match dsym {
+                0..=29 => DIST_BASE[dsym] as usize + br.bits(DIST_EXTRA[dsym] as u32)? as usize,
+                30 | 31 if deflate64 => [32_769usize, 49_153][dsym - 30] + br.bits(14)? as usize,
+                _ => return err("invalid distance symbol"),
+            };
             if d > out.len() {
                 return err("distance too far back");
             }
@@ -292,6 +309,56 @@ mod tests {
     }
 
     const MAX: usize = 1 << 20;
+
+    #[test]
+    fn deflate64_extended_codes() {
+        // Fixed block: literal 'a' (8-bit code 0x91), length symbol 285
+        // (8-bit code 0xC5) with 16 extra bits = 297 (len 300), distance
+        // symbol 0 (distance 1), end of block (7-bit code 0).
+        let mut w = BitW::default();
+        w.put(1, 1);
+        w.put(1, 2);
+        w.code(0x91, 8);
+        w.code(0xC5, 8);
+        w.put(297, 16);
+        w.code(0, 5);
+        w.code(0, 7);
+        let out = inflate64(&w.finish(), MAX).unwrap();
+        assert_eq!(out, vec![b'a'; 301]);
+        assert!(inflate(&w.finish(), MAX).map_or(true, |o| o != out));
+    }
+
+    #[derive(Default)]
+    struct BitW {
+        bytes: Vec<u8>,
+        acc: u64,
+        n: u32,
+    }
+
+    impl BitW {
+        fn put(&mut self, v: u32, bits: u32) {
+            self.acc |= (v as u64) << self.n;
+            self.n += bits;
+            while self.n >= 8 {
+                self.bytes.push(self.acc as u8);
+                self.acc >>= 8;
+                self.n -= 8;
+            }
+        }
+        /// Huffman codes are sent most-significant bit first.
+        fn code(&mut self, v: u32, bits: u32) {
+            for i in (0..bits).rev() {
+                self.put((v >> i) & 1, 1);
+            }
+        }
+        fn finish(&self) -> Vec<u8> {
+            let mut b = self.bytes.clone();
+            if self.n > 0 {
+                b.push(self.acc as u8);
+            }
+            b
+        }
+    }
 
     #[test]
     fn stored_block() {
