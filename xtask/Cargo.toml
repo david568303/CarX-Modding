@@ -8,6 +8,7 @@ publish = false
 # Standard library only. No external crates are permitted in this crate.
 [dependencies]
 carx-il2cpp = { path = "../crates/il2cpp" }
+carx-inflate = { path = "../crates/inflate" }
 
 [[bin]]
 name = "xtask"

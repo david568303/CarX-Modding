@@ -4,7 +4,7 @@
 //! no duplicates, no symlinks, and bounded decompressed size.
 
 use crate::crc32::crc32;
-use crate::inflate::inflate;
+use carx_inflate::inflate;
 use std::collections::HashSet;
 use std::fmt;
 

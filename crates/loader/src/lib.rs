@@ -22,14 +22,18 @@ pub mod alias;
 pub mod apimap;
 pub mod bootstrap;
 pub mod boot_config;
+pub mod clrmeta;
 pub mod cmdline;
 pub mod config;
 pub mod discovery;
+pub mod dotnet;
 pub mod ini;
 pub mod log;
 pub mod metadata;
 pub mod metadata_config;
+pub mod unity_libs;
 pub mod winpath;
+pub mod zipread;
 
 mod proxy_names;
 

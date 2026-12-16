@@ -22,11 +22,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "carx-inflate"
+version = "0.1.0"
+
+[[package]]
 name = "carx-loader"
 version = "0.1.0"
 dependencies = [
  "carx-disasm",
  "carx-il2cpp",
+ "carx-inflate",
  "carx-pe",
 ]
 
@@ -39,4 +44,5 @@ name = "xtask"
 version = "0.1.0"
 dependencies = [
  "carx-il2cpp",
+ "carx-inflate",
 ]

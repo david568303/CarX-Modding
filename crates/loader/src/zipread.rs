@@ -1,0 +1,276 @@
+//! ZIP reading as `System.IO.Compression.ZipArchive` (read mode) does it, for
+//! `UnityBaseLibraries.Validate`: end-of-central-directory search, optional
+//! Zip64 record, central directory entries (`FullName`, `Length`), and
+//! `Entry.Open()` for stored and deflated members. Pure, no `unsafe`.
+//!
+//! Every failure is an `InvalidDataException` in .NET; it is reported here
+//! as `Err(message)` with the .NET message text.
+
+use carx_inflate::inflate;
+
+pub struct ZipEntry {
+    /// `ZipArchiveEntry.FullName`: the name decoded as UTF-8.
+    pub full_name: String,
+    /// `ZipArchiveEntry.Length`: the declared uncompressed size.
+    pub length: u64,
+    compressed_size: u64,
+    method: u16,
+    flags: u16,
+    local_header_offset: u64,
+}
+
+pub struct ZipArchive<'a> {
+    data: &'a [u8],
+    pub entries: Vec<ZipEntry>,
+}
+
+fn u16_at(d: &[u8], o: usize) -> Option<u16> {
+    d.get(o..o.checked_add(2)?).map(|b| u16::from_le_bytes([b[0], b[1]]))
+}
+fn u32_at(d: &[u8], o: usize) -> Option<u32> {
+    d.get(o..o.checked_add(4)?).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+}
+fn u64_at(d: &[u8], o: usize) -> Option<u64> {
+    let b = d.get(o..o.checked_add(8)?)?;
+    let mut a = [0u8; 8];
+    a.copy_from_slice(b);
+    Some(u64::from_le_bytes(a))
+}
+
+const EOCD_SIG: u32 = 0x0605_4B50;
+const ZIP64_LOCATOR_SIG: u32 = 0x0706_4B50;
+const ZIP64_EOCD_SIG: u32 = 0x0606_4B50;
+const CENTRAL_SIG: u32 = 0x0201_4B50;
+const LOCAL_SIG: u32 = 0x0403_4B50;
+
+const EOCD_NOT_FOUND: &str = "End of Central Directory record could not be found.";
+const SPANNED: &str = "Split or spanned archives are not supported.";
+const CD_CORRUPT: &str = "Central Directory corrupt.";
+const NUM_ENTRIES_WRONG: &str = "Number of entries expected in End Of Central Directory does not correspond to number of entries in Central Directory.";
+const LOCAL_CORRUPT: &str = "A local file header is corrupt.";
+
+impl<'a> ZipArchive<'a> {
+    /// `new ZipArchive(stream, ZipArchiveMode.Read)`.
+    pub fn read(data: &'a [u8]) -> Result<ZipArchive<'a>, String> {
+        // Search backwards for the EOCD signature (comment up to 64 KiB).
+        if data.len() < 22 {
+            return Err(EOCD_NOT_FOUND.into());
+        }
+        let lowest = data.len().saturating_sub(22 + 0xFFFF);
+        let mut eocd = None;
+        let mut i = data.len() - 22;
+        loop {
+            if u32_at(data, i) == Some(EOCD_SIG) {
+                eocd = Some(i);
+                break;
+            }
+            if i == lowest {
+                break;
+            }
+            i -= 1;
+        }
+        let eocd = eocd.ok_or_else(|| EOCD_NOT_FOUND.to_string())?;
+        let disk = u16_at(data, eocd + 4).unwrap();
+        let cd_disk = u16_at(data, eocd + 6).unwrap();
+        let entries_disk = u16_at(data, eocd + 8).unwrap();
+        let entries_total = u16_at(data, eocd + 10).unwrap();
+        let cd_size = u32_at(data, eocd + 12).unwrap();
+        let cd_offset = u32_at(data, eocd + 16).unwrap();
+        if disk != cd_disk {
+            return Err(SPANNED.into());
+        }
+        let mut expected = u64::from(entries_total);
+        let mut cd_start = u64::from(cd_offset);
+        let mut disk_entries = u64::from(entries_disk);
+        let _ = cd_size;
+
+        // Zip64: the locator sits immediately before the EOCD record.
+        if (entries_total == 0xFFFF || cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF)
+            && eocd >= 20
+            && u32_at(data, eocd - 20) == Some(ZIP64_LOCATOR_SIG)
+        {
+            let rec = u64_at(data, eocd - 20 + 8).unwrap() as usize;
+            if u32_at(data, rec) != Some(ZIP64_EOCD_SIG) {
+                return Err("Zip 64 End of Central Directory Record not where indicated.".into());
+            }
+            let e_disk = u64_at(data, rec + 24).ok_or(CD_CORRUPT)?;
+            let e_total = u64_at(data, rec + 32).ok_or(CD_CORRUPT)?;
+            let e_off = u64_at(data, rec + 48).ok_or(CD_CORRUPT)?;
+            disk_entries = e_disk;
+            expected = e_total;
+            cd_start = e_off;
+        }
+        if disk_entries != expected {
+            return Err(SPANNED.into());
+        }
+        if cd_start > data.len() as u64 {
+            return Err("Central Directory corrupt or offset out of range.".into());
+        }
+
+        // Central directory: read records until the signature stops matching.
+        let mut entries = Vec::new();
+        let mut p = cd_start as usize;
+        while u32_at(data, p) == Some(CENTRAL_SIG) {
+            let flags = u16_at(data, p + 8).ok_or(CD_CORRUPT)?;
+            let method = u16_at(data, p + 10).ok_or(CD_CORRUPT)?;
+            let mut compressed = u64::from(u32_at(data, p + 20).ok_or(CD_CORRUPT)?);
+            let mut uncompressed = u64::from(u32_at(data, p + 24).ok_or(CD_CORRUPT)?);
+            let name_len = u16_at(data, p + 28).ok_or(CD_CORRUPT)? as usize;
+            let extra_len = u16_at(data, p + 30).ok_or(CD_CORRUPT)? as usize;
+            let comment_len = u16_at(data, p + 32).ok_or(CD_CORRUPT)? as usize;
+            let mut local = u64::from(u32_at(data, p + 42).ok_or(CD_CORRUPT)?);
+            let name_start = p + 46;
+            let name = data.get(name_start..name_start + name_len).ok_or(CD_CORRUPT)?;
+            let extra = data
+                .get(name_start + name_len..name_start + name_len + extra_len)
+                .ok_or(CD_CORRUPT)?;
+            data.get(name_start + name_len + extra_len..name_start + name_len + extra_len + comment_len)
+                .ok_or(CD_CORRUPT)?;
+            // Zip64 extended information (header id 1): only the fields whose
+            // 32-bit value is saturated are present, in this order.
+            let mut x = 0;
+            while x + 4 <= extra.len() {
+                let id = u16_at(extra, x).unwrap();
+                let size = u16_at(extra, x + 2).unwrap() as usize;
+                let body = extra.get(x + 4..x + 4 + size);
+                if id == 1 {
+                    if let Some(body) = body {
+                        let mut q = 0;
+                        if uncompressed == 0xFFFF_FFFF {
+                            if let Some(v) = u64_at(body, q) {
+                                uncompressed = v;
+                                q += 8;
+                            }
+                        }
+                        if compressed == 0xFFFF_FFFF {
+                            if let Some(v) = u64_at(body, q) {
+                                compressed = v;
+                                q += 8;
+                            }
+                        }
+                        if local == 0xFFFF_FFFF {
+                            if let Some(v) = u64_at(body, q) {
+                                local = v;
+                            }
+                        }
+                    }
+                }
+                x += 4 + size;
+            }
+            entries.push(ZipEntry {
+                full_name: String::from_utf8_lossy(name).into_owned(),
+                length: uncompressed,
+                compressed_size: compressed,
+                method,
+                flags,
+                local_header_offset: local,
+            });
+            p = name_start + name_len + extra_len + comment_len;
+        }
+        if entries.len() as u64 != expected {
+            return Err(NUM_ENTRIES_WRONG.into());
+        }
+        Ok(ZipArchive { data, entries })
+    }
+
+    /// `entry.Open()` then `CopyTo`: the member's bytes. Deflate output is
+    /// bounded by the declared `Length`, as .NET's decompressor is given it.
+    pub fn open(&self, entry: &ZipEntry) -> Result<Vec<u8>, String> {
+        match entry.method {
+            0 | 8 => {}
+            9 => return Err("The archive entry was compressed using Deflate64, which is not supported here.".into()),
+            _ => return Err("The archive entry was compressed using an unsupported compression method.".into()),
+        }
+        if entry.flags & 1 != 0 {
+            return Err("The archive entry is encrypted.".into());
+        }
+        let off = usize::try_from(entry.local_header_offset).map_err(|_| LOCAL_CORRUPT.to_string())?;
+        if u32_at(self.data, off) != Some(LOCAL_SIG) {
+            return Err(LOCAL_CORRUPT.into());
+        }
+        let name_len = u16_at(self.data, off + 26).ok_or(LOCAL_CORRUPT)? as usize;
+        let extra_len = u16_at(self.data, off + 28).ok_or(LOCAL_CORRUPT)? as usize;
+        let start = off + 30 + name_len + extra_len;
+        let size = usize::try_from(entry.compressed_size).map_err(|_| LOCAL_CORRUPT.to_string())?;
+        let body = start
+            .checked_add(size)
+            .and_then(|end| self.data.get(start..end))
+            .ok_or_else(|| "A local file header is corrupt.".to_string())?;
+        if entry.method == 0 {
+            return Ok(body.to_vec());
+        }
+        let limit = usize::try_from(entry.length).unwrap_or(usize::MAX);
+        inflate(body, limit).map_err(|e| format!("The archive entry was compressed using an unsupported compression method or is corrupt ({e})."))
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// Stored-only ZIP writer for tests.
+    pub(crate) fn zip_stored(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut central = Vec::new();
+        for (name, data) in files {
+            let off = out.len() as u32;
+            let crc = 0u32;
+            out.extend_from_slice(&LOCAL_SIG.to_le_bytes());
+            out.extend_from_slice(&[20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            out.extend_from_slice(&crc.to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(name.as_bytes());
+            out.extend_from_slice(data);
+            central.extend_from_slice(&CENTRAL_SIG.to_le_bytes());
+            central.extend_from_slice(&[20, 0, 20, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            central.extend_from_slice(&crc.to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            central.extend_from_slice(&(name.len() as u16).to_le_bytes());
+            central.extend_from_slice(&[0u8; 12]);
+            central.extend_from_slice(&off.to_le_bytes());
+            central.extend_from_slice(name.as_bytes());
+        }
+        let cd_off = out.len() as u32;
+        out.extend_from_slice(&central);
+        out.extend_from_slice(&EOCD_SIG.to_le_bytes());
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(files.len() as u16).to_le_bytes());
+        out.extend_from_slice(&(central.len() as u32).to_le_bytes());
+        out.extend_from_slice(&cd_off.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out
+    }
+
+    #[test]
+    fn reads_stored_members() {
+        let z = zip_stored(&[("a.dll", b"hello"), ("b.dll", b"")]);
+        let a = ZipArchive::read(&z).unwrap();
+        assert_eq!(a.entries.len(), 2);
+        assert_eq!(a.entries[0].full_name, "a.dll");
+        assert_eq!(a.entries[0].length, 5);
+        assert_eq!(a.open(&a.entries[0]).unwrap(), b"hello");
+        assert_eq!(a.open(&a.entries[1]).unwrap(), b"");
+    }
+
+    #[test]
+    fn rejects_non_zip_and_wrong_counts() {
+        assert!(ZipArchive::read(b"not a zip").is_err());
+        let mut z = zip_stored(&[("a.dll", b"x")]);
+        let n = z.len();
+        z[n - 12] = 2; // total entries = 2, disk entries = 1
+        assert_eq!(ZipArchive::read(&z).err().unwrap(), SPANNED);
+        z[n - 14] = 2; // both = 2, but only one record
+        assert_eq!(ZipArchive::read(&z).err().unwrap(), NUM_ENTRIES_WRONG);
+    }
+
+    #[test]
+    fn empty_archive_has_no_entries() {
+        let z = zip_stored(&[]);
+        assert_eq!(ZipArchive::read(&z).unwrap().entries.len(), 0);
+    }
+}

@@ -14,7 +14,6 @@
 
 mod commands;
 mod crc32;
-mod inflate;
 mod json;
 mod normalize;
 mod loader_dll;

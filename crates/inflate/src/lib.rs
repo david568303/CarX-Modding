@@ -1,5 +1,6 @@
 //! RFC 1951 DEFLATE decoder (stored, fixed and dynamic Huffman blocks).
-//! Standard library only. Used to read ZIP members of the pinned archives.
+//! Standard library only. Used by xtask (pinned archives) and by the loader
+//! (Unity base library archives).
 
 use std::fmt;
 
