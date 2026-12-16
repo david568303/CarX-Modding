@@ -1,3 +1,9 @@
+# CarX Drift Racing Online 2
+
+**BepInEx 6.0.0-be.791** Fork\
+&\
+**UnityDoorstop 4.6.0** Fork
+
 > This branch contains the Windows IL2CPP compatibility changes documented in
 > [COMPATIBILITY.md](COMPATIBILITY.md). Use `build-msvc.ps1 -Release` to build with
 > existing Visual Studio tools without installing a compiler or xmake.
