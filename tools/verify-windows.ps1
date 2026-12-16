@@ -17,8 +17,18 @@
          Uses dumpbin /exports when available, otherwise reads the PE export
          directory directly.
 
+      5. Optional (-PackageZip): the release ZIP built by `cargo xtask package`
+         has the Rust-loader layout: `xtask verify-zip` passes (manifest,
+         hashes, sidecar), winhttp.dll is present, BepInEx.MetadataBootstrap.dll
+         and CarX.Capstone.dll are absent, and doorstop_config.ini targets
+         BepInEx\core\BepInEx.Unity.IL2CPP.dll.
+
+    The packaged winhttp.dll is this crate's carx_loader.dll, copied by
+    `cargo xtask build-doorstop` to .work\build\doorstop-x64\winhttp.dll.
+
     It does NOT test runtime behaviour: it does not load the DLL into a
-    process, does not run the game, and does not run any mod.
+    process, does not run the game, and does not run any mod
+    (`cargo xtask test-release` does that against a local game copy).
 
     It downloads nothing (no rustup target add, cargo runs --locked --offline)
     and writes only under target\ (logs in target\verify-windows\).
@@ -29,6 +39,9 @@
 .PARAMETER SkipTests
     Skip step 2 (cargo test --workspace). Build and export checks still run.
 
+.PARAMETER PackageZip
+    Optional release ZIP to check (step 5).
+
 .OUTPUTS
     Exit code 0: all checks PASS.
     Exit code 1: at least one check FAILED.
@@ -37,7 +50,8 @@
 [CmdletBinding()]
 param(
     [string]$Target = 'x86_64-pc-windows-msvc',
-    [switch]$SkipTests
+    [switch]$SkipTests,
+    [string]$PackageZip
 )
 
 Set-StrictMode -Version Latest
@@ -374,6 +388,49 @@ if ($PrereqFailed -or ($Results | Where-Object { $_.Check -like 'cargo build*' -
         catch {
             Add-Result 'DLL exports' 'FAIL' $_.Exception.Message
         }
+    }
+}
+
+# ---------------------------------------------------------------------------
+# 5. Package layout (optional)
+# ---------------------------------------------------------------------------
+if ($PackageZip) {
+    Write-Host ""
+    Write-Host "-- Package" -ForegroundColor Cyan
+    if ($PrereqFailed) {
+        Add-Result 'package layout' 'SKIP' 'prerequisites missing'
+    } elseif (-not (Test-Path -LiteralPath $PackageZip -PathType Leaf)) {
+        Add-Result 'package layout' 'FAIL' "no such file: $PackageZip"
+    } else {
+        $zipFull = (Resolve-Path -LiteralPath $PackageZip).Path
+        $log = Join-Path $LogDir 'verify-zip.log'
+        Push-Location $RepoRoot
+        try {
+            $code = Invoke-Logged -Exe 'cargo' -Arguments @('run', '-q', '-p', 'xtask', '--locked', '--offline', '--', 'verify-zip', '--zip', $zipFull) -LogFile $log
+        } finally { Pop-Location }
+        if ($code -eq 0) { Add-Result 'xtask verify-zip' 'PASS' "exit 0 (log: $log)" } else { Add-Result 'xtask verify-zip' 'FAIL' "exit $code (log: $log)" }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($zipFull)
+        try {
+            $names = @($archive.Entries | ForEach-Object FullName)
+            $problems = @()
+            if ('winhttp.dll' -cnotin $names) { $problems += 'winhttp.dll missing' }
+            foreach ($dropped in @('BepInEx/core/BepInEx.MetadataBootstrap.dll', 'BepInEx/core/CarX.Capstone.dll')) {
+                if ($dropped -in $names) { $problems += "$dropped must not ship with the Rust loader" }
+            }
+            $config = $archive.GetEntry('doorstop_config.ini')
+            if (-not $config) {
+                $problems += 'doorstop_config.ini missing'
+            } else {
+                $reader = [IO.StreamReader]::new($config.Open())
+                try { $text = $reader.ReadToEnd() } finally { $reader.Dispose() }
+                if ($text -notmatch '(?m)^target_assembly=BepInEx\\core\\BepInEx\.Unity\.IL2CPP\.dll\r?$') {
+                    $problems += 'doorstop_config.ini does not target BepInEx\core\BepInEx.Unity.IL2CPP.dll'
+                }
+            }
+            if ($problems.Count) { Add-Result 'package layout' 'FAIL' ($problems -join '; ') }
+            else { Add-Result 'package layout' 'PASS' 'Rust loader layout (winhttp.dll, no MetadataBootstrap/Capstone, IL2CPP target)' }
+        } finally { $archive.Dispose() }
     }
 }
 

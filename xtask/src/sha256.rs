@@ -135,6 +135,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 /// SHA-256 of a file as lowercase hex, streamed in 64 KiB chunks.
+#[allow(dead_code)]
 pub fn file_sha256_hex(path: &Path) -> io::Result<String> {
     let mut file = File::open(path)?;
     let mut h = Sha256::new();

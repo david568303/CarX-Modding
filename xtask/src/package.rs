@@ -1,68 +1,81 @@
-//! Port of package.ps1, package-licenses.ps1 and export-source.ps1.
+//! Ports of prepare-bepinex.ps1, package-licenses.ps1, package.ps1 and
+//! export-source.ps1.
 //!
-//! The staged runtime is kept in memory (a BTreeMap of ZIP paths to bytes)
-//! rather than in a scratch directory. Every path is checked with the same
-//! rules as `Assert-RuntimePath`, and the written ZIP is re-read and verified
-//! member by member before it is moved into place.
+//! Paths follow the scripts exactly, relative to the CarX-Modding project root
+//! (`.work/downloads`, `.work/vendor/BepInEx`, `.work/package/stage-<guid>`,
+//! `.work/build/doorstop-x64`, `release/`). The runtime layout changes only
+//! where the Rust loader replaces C/C# parts:
+//! * `winhttp.dll` is the Rust `carx-loader` build (staged by `build-doorstop`);
+//! * `BepInEx.MetadataBootstrap.dll` and `CarX.Capstone.dll` are not shipped;
+//! * `doorstop_config.ini` targets `BepInEx.Unity.IL2CPP.dll`;
+//! * the Capstone native notices leave LICENSES, and the Rust loader source
+//!   (the carx-rs repository) is listed as a corresponding source.
+//!
+//! Byte-level fidelity: member order (`Sort-Object FullName`, see
+//! `culture.rs`), DOS timestamps (staged file times; `CreateEntry` uses now),
+//! .NET ZIP header layout (`zip.rs`), CRLF from `Set-Content`, and
+//! Newtonsoft JSON layout are reproduced. Deflate bytes differ (`deflate.rs`)
+//! and so do key orders the original took from unordered hashtables, which
+//! .NET randomizes per process.
 
+use crate::culture::{ntfs_cmp, sort_like_full_names};
 use crate::json::{self, Value};
-use crate::loader_dll;
+use crate::localtime;
 use crate::pinned;
-use crate::sha256::{file_sha256_hex, sha256_hex};
+use crate::sha256::sha256_hex;
+use crate::util::{WinJoin, self, file_sha256, full_path, get_revision, git_opt, guid_n, read_text, set_content};
 use crate::zip::{Archive, Writer};
-use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write as _;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub type Res<T> = Result<T, String>;
+pub use crate::util::Res;
 
 // ---------------------------------------------------------------- helpers
 
+/// `[ValidatePattern('^[0-9]+(\.[0-9]+){2,3}$')]`.
 pub fn validate_version(v: &str) -> Res<()> {
     let parts: Vec<&str> = v.split('.').collect();
-    let ok = (3..=4).contains(&parts.len())
-        && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
-    if ok { Ok(()) } else { Err(format!("version must look like 2.0.0 or 2.0.0.1, got '{v}'")) }
+    let ok = (3..=4).contains(&parts.len()) && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()));
+    if ok {
+        Ok(())
+    } else {
+        Err(format!("Cannot validate argument on parameter 'Version'. The argument \"{v}\" does not match the \"^[0-9]+(\\.[0-9]+){{2,3}}$\" pattern."))
+    }
 }
 
-/// Plain release-name check used by export-source (`^[A-Za-z0-9][A-Za-z0-9._-]*$`).
+/// export-source.ps1: `^[A-Za-z0-9][A-Za-z0-9._-]*$`.
 pub fn validate_plain_name(v: &str) -> Res<()> {
     let mut chars = v.chars();
     let first_ok = matches!(chars.next(), Some(c) if c.is_ascii_alphanumeric());
     let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if first_ok && rest_ok { Ok(()) } else { Err("use a plain release version without paths".into()) }
+    if first_ok && rest_ok { Ok(()) } else { Err("Use a plain release version without paths.".into()) }
 }
 
-/// Port of Assert-RuntimePath. Rejects unsafe names and any file that must
-/// never ship in the installable runtime.
+/// Port of `Assert-RuntimePath`. `-match` is case-insensitive.
 pub fn assert_runtime_path(name: &str) -> Res<()> {
-    let bad = |why: &str| Err(format!("unsafe or unexpected package path '{name}': {why}"));
-    if name.starts_with('/') || name.contains(':') || name.contains('\\') {
-        return bad("absolute or Windows-style path");
-    }
-    if name.split('/').any(|s| s == "." || s == ".." || s.is_empty()) {
-        return bad("empty or traversal segment");
+    let bad = || Err(format!("Unexpected file in the installable runtime: {name}"));
+    let segs: Vec<&str> = name.split('/').collect();
+    if segs.iter().any(|s| *s == "." || *s == "..") || name.starts_with('/') || name.contains(':') || name.contains('\\') {
+        return Err(format!("Unsafe package path: {name}"));
     }
     let lower = name.to_ascii_lowercase();
-    let base = lower.rsplit('/').next().unwrap_or(&lower);
-    const BAD_EXT: [&str; 10] = ["exe", "bat", "cmd", "msi", "py", "pyc", "pyd", "whl", "zip", "rar"];
-    const BAD_EXT2: [&str; 3] = ["7z", "pdb", "log"];
-    if let Some((_, ext)) = base.rsplit_once('.') {
-        if BAD_EXT.contains(&ext) || BAD_EXT2.contains(&ext) {
-            return bad("forbidden file extension");
+    const BAD_EXT: [&str; 13] = ["exe", "bat", "cmd", "msi", "py", "pyc", "pyd", "whl", "zip", "rar", "7z", "pdb", "log"];
+    if let Some((_, ext)) = lower.rsplit_once('.') {
+        if BAD_EXT.contains(&ext) {
+            return bad();
         }
     }
-    const BAD_DIR: [&str; 7] =
-        ["compatibility", "python", "__pycache__", "cache", "interop", "unity-libs", "downloads"];
+    const BAD_DIR: [&str; 7] = ["compatibility", "python", "__pycache__", "cache", "interop", "unity-libs", "downloads"];
+    // `(^|/)(dir)(/|$)`: any segment, including the last one.
     if lower.split('/').any(|s| BAD_DIR.contains(&s)) {
-        return bad("forbidden directory");
+        return bad();
     }
+    let base = lower.rsplit('/').next().unwrap_or(&lower);
     const BAD_BASE: [&str; 5] =
         ["gameassembly.dll", "unityplayer.dll", "global-metadata.dat", "doorstop_api.ini", "carx.bepinex.verification.dll"];
     if BAD_BASE.contains(&base) || is_python_runtime_file(base) {
-        return bad("forbidden runtime file");
+        return bad();
     }
     Ok(())
 }
@@ -83,127 +96,143 @@ pub(crate) fn read_regular_file(path: &Path) -> Res<Vec<u8>> {
     fs::read(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
 }
 
-fn git(dir: &Path, args: &[&str]) -> Res<String> {
-    let out = Command::new("git")
-        .arg("-C")
-        .arg(dir)
-        .args(args)
-        .output()
-        .map_err(|e| format!("cannot run git: {e}"))?;
-    if !out.status.success() {
-        return Err(format!("git {} failed in {}: {}", args.join(" "), dir.display(), String::from_utf8_lossy(&out.stderr).trim()));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
+    let mut s = p.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
 }
 
-/// Port of Get-Revision: HEAD must be a full SHA-1 and the tree must be clean.
-fn clean_revision(dir: &Path) -> Res<String> {
-    let rev = git(dir, &["rev-parse", "HEAD"])?.trim().to_string();
-    if rev.len() != 40 || !rev.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
-        return Err(format!("cannot identify source in {}", dir.display()));
-    }
-    let changes = git(dir, &["status", "--porcelain", "--untracked-files=normal"])?;
-    if !changes.trim().is_empty() {
-        return Err(format!("commit source changes before packaging: {}", dir.display()));
-    }
-    Ok(rev)
+fn file_name(p: &Path) -> String {
+    p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-/// Verify that the Doorstop submodule checkout is exactly the committed pin.
-fn check_doorstop_pin(root: &Path, doorstop: &Path, doorstop_rev: &str) -> Res<()> {
-    let pinned = git(root, &["rev-parse", "HEAD:src/Doorstop"])?.trim().to_string();
-    if pinned != doorstop_rev {
-        return Err("commit the matching Doorstop submodule revision first".into());
-    }
-    let _ = doorstop;
-    Ok(())
+/// `"$hash  $name" | Set-Content -Encoding ascii`.
+fn write_sidecar(zip: &Path, hash: &str) -> Res<()> {
+    set_content(&with_suffix(zip, ".sha256"), &[format!("{hash}  {}", file_name(zip))], true)
 }
 
-/// Recursively list regular files under `dir`, sorted, refusing symlinks.
-fn walk_files(dir: &Path, root: &Path, out: &mut Vec<(String, PathBuf)>) -> Res<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let path = e.path();
-        let meta = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("release licenses must be ordinary files, not links: {}", path.display()));
+/// `Get-ChildItem -LiteralPath <dir> -Recurse -Force`: each directory's
+/// entries in NTFS order, then its subdirectories recursively.
+fn child_items(dir: &Path, out: &mut Vec<(PathBuf, fs::Metadata)>) -> Res<()> {
+    let mut entries: Vec<(String, PathBuf, fs::Metadata)> = Vec::new();
+    for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+        let e = e.map_err(|e| e.to_string())?;
+        let meta = fs::symlink_metadata(e.path()).map_err(|e| e.to_string())?;
+        entries.push((e.file_name().to_string_lossy().into_owned(), e.path(), meta));
+    }
+    entries.sort_by(|a, b| ntfs_cmp(&a.0, &b.0));
+    let mut subdirs = Vec::new();
+    for (_, path, meta) in entries {
+        if meta.is_dir() && !util::is_reparse_point(&meta) {
+            subdirs.push(path.clone());
         }
-        if meta.is_dir() {
-            walk_files(&path, root, out)?;
-        } else {
-            let rel = path.strip_prefix(root).map_err(|e| e.to_string())?;
-            out.push((rel_string(rel)?, path));
-        }
+        out.push((path, meta));
+    }
+    for d in subdirs {
+        child_items(&d, out)?;
     }
     Ok(())
 }
 
-fn rel_string(p: &Path) -> Res<String> {
-    let mut parts = Vec::new();
-    for c in p.components() {
-        match c {
-            Component::Normal(s) => parts.push(s.to_str().ok_or("non-UTF-8 path")?.to_string()),
-            _ => return Err(format!("unexpected path component in {}", p.display())),
-        }
+fn relative_slash(base: &Path, p: &Path) -> Res<String> {
+    let rel = p.strip_prefix(base).map_err(|e| e.to_string())?;
+    Ok(rel.to_string_lossy().replace('\\', "/"))
+}
+
+// ---------------------------------------------------------- prepare-bepinex
+
+/// Port of prepare-bepinex.ps1. Downloads the pinned archive when it is
+/// absent, checks its SHA-256, and either returns the archive path
+/// (`-ArchiveOnly`) or expands it into `.work/vendor/BepInEx` with
+/// `Expand-Archive -Force` and returns that directory.
+pub fn prepare_bepinex(project_root: &Path, archive_only: bool) -> Res<PathBuf> {
+    prepare_bepinex_with(project_root, archive_only, pinned::BEPINEX_URL, pinned::BEPINEX_ARCHIVE_SHA256)
+}
+
+pub fn prepare_bepinex_with(project_root: &Path, archive_only: bool, url: &str, expected: &str) -> Res<PathBuf> {
+    let download_root = project_root.wjoin(".work/downloads");
+    let runtime_root = project_root.wjoin(".work/vendor/BepInEx");
+    let archive = download_root.join(pinned::BEPINEX_ARCHIVE_NAME);
+    fs::create_dir_all(&download_root).map_err(|e| format!("{}: {e}", download_root.display()))?;
+    if !archive.exists() {
+        util::download(url, &archive)?;
     }
-    Ok(parts.join("/"))
+    if file_sha256(&archive)? != expected {
+        return Err("The pinned official BepInEx archive checksum does not match.".into());
+    }
+    if archive_only {
+        return Ok(archive);
+    }
+    fs::create_dir_all(&runtime_root).map_err(|e| format!("{}: {e}", runtime_root.display()))?;
+    util::expand_archive(&archive, &runtime_root, true)?;
+    if !runtime_root.wjoin("BepInEx/core/BepInEx.Unity.IL2CPP.dll").exists() || !runtime_root.wjoin("dotnet/coreclr.dll").exists() {
+        return Err("The pinned BepInEx archive is missing its IL2CPP loader or portable runtime.".into());
+    }
+    Ok(runtime_root)
 }
 
 // ---------------------------------------------------------- package-licenses
 
-/// Port of Get-PackageLicenseFiles. Returns (entry name, source path) pairs.
+/// Port of `Get-PackageLicenseFiles`. Returns (entry name, source path) pairs.
 pub fn package_license_files(root: &Path) -> Res<Vec<(String, PathBuf)>> {
     let mut items = Vec::new();
     for name in ["LICENSE", "THIRD-PARTY-NOTICES.md"] {
-        let p = root.join(name);
-        if !p.is_file() {
-            return Err(format!("required release licensing file is missing: {name}"));
+        if !root.join(name).is_file() {
+            return Err(format!("Required release licensing file is missing: {name}"));
         }
-        items.push((name.to_string(), p));
+        items.push((name.to_string(), root.join(name)));
     }
     let license_root = root.join("licenses");
     if !license_root.is_dir() {
-        return Err("the third-party licenses directory is missing".into());
+        return Err("The third-party licenses directory is missing.".into());
     }
-    let mut found = Vec::new();
-    walk_files(&license_root, root, &mut found)?;
-    if found.is_empty() {
-        return Err("the third-party licenses directory is empty".into());
+    let mut all = Vec::new();
+    child_items(&license_root, &mut all)?;
+    let mut count = 0;
+    for (path, meta) in all {
+        if util::is_reparse_point(&meta) {
+            return Err("Release licenses must be ordinary files, not links.".into());
+        }
+        if meta.is_dir() {
+            continue;
+        }
+        items.push((relative_slash(root, &path)?, path));
+        count += 1;
     }
-    items.extend(found);
+    if count == 0 {
+        return Err("The third-party licenses directory is empty.".into());
+    }
     Ok(items)
 }
 
-/// Run `package-licenses`: verify the manifest checksums and list the files.
+/// `package-licenses`: list the license files (and check the manifest hashes
+/// package.ps1 checks).
 pub fn cmd_package_licenses(root: &Path) -> Res<()> {
     let items = package_license_files(root)?;
-    let manifest = load_license_manifest(root)?;
+    let manifest = filtered_manifest(load_license_manifest(root)?);
     verify_notice_hashes(root, &manifest)?;
     for (entry, _) in &items {
-        println!("license: {entry}");
+        println!("{entry}");
     }
-    println!("package-licenses: {} file(s) OK", items.len());
     Ok(())
 }
 
 fn load_license_manifest(root: &Path) -> Res<Value> {
-    let text = fs::read_to_string(root.join("licenses/manifest.json")).map_err(|e| format!("manifest.json: {e}"))?;
-    json::parse(&text)
+    json::parse(&read_text(&root.wjoin("licenses/manifest.json"))?)
 }
 
-/// Keep only notices not in the legacy list, as package.ps1 does.
+fn excluded_notice(file: &str) -> bool {
+    pinned::LEGACY_NOTICES.iter().chain(pinned::CAPSTONE_NATIVE_NOTICES.iter()).any(|n| n.eq_ignore_ascii_case(file))
+}
+
+/// `$licenses.notices = @($licenses.notices | Where-Object file -NotIn $legacyNotices)`,
+/// with the Capstone native notices excluded as well.
 fn filtered_manifest(mut manifest: Value) -> Value {
     if let Value::Object(items) = &mut manifest {
         for (k, v) in items.iter_mut() {
             if k == "notices" {
                 if let Value::Array(list) = v {
-                    list.retain(|n| {
-                        n.get("file").and_then(Value::as_str).map(|f| !pinned::LEGACY_NOTICES.contains(&f)).unwrap_or(true)
-                    });
+                    list.retain(|n| n.get("file").and_then(Value::as_str).map(|f| !excluded_notice(f)).unwrap_or(true));
                 }
             }
         }
@@ -212,13 +241,11 @@ fn filtered_manifest(mut manifest: Value) -> Value {
 }
 
 fn verify_notice_hashes(root: &Path, manifest: &Value) -> Res<()> {
-    let notices = manifest.get("notices").and_then(Value::as_array).ok_or("manifest has no notices array")?;
-    for n in notices {
-        let file = n.get("file").and_then(Value::as_str).ok_or("notice without file")?;
-        let want = n.get("sha256").and_then(Value::as_str).ok_or("notice without sha256")?;
-        let got = file_sha256_hex(&root.join("licenses").join(file)).map_err(|e| format!("{file}: {e}"))?;
-        if got != want {
-            return Err(format!("license checksum mismatch: {file}"));
+    for n in manifest.get("notices").and_then(Value::as_array).unwrap_or(&[]) {
+        let file = n.get("file").and_then(Value::as_str).unwrap_or("");
+        let want = n.get("sha256").and_then(Value::as_str).unwrap_or("");
+        if file_sha256(&root.join("licenses").join(file)).ok().as_deref() != Some(want) {
+            return Err(format!("License checksum mismatch: {file}"));
         }
     }
     Ok(())
@@ -226,326 +253,322 @@ fn verify_notice_hashes(root: &Path, manifest: &Value) -> Res<()> {
 
 // --------------------------------------------------------------- package
 
-/// Manifest label for a winhttp.dll built from crates/loader. Not a pinned hash.
-pub const LOADER_LABEL_RUST: &str = "rust-loader-dll (crates/loader, unpinned)";
-
 pub struct PackageInputs {
+    /// CarX-Modding checkout (licenses, notices, Doorstop submodule, `.work`).
     pub project_root: PathBuf,
+    /// carx-rs checkout: the Rust loader source.
+    pub loader_root: PathBuf,
+    /// GitHub `owner/repo` of the Rust loader source.
+    pub loader_repository: String,
     pub version: String,
-    pub destination: PathBuf,
-    pub bepinex_archive: PathBuf,
-    /// Expected SHA-256 of the BepInEx archive. CLI passes the pinned value;
-    /// tests pass the hash of a synthetic archive.
-    pub bepinex_sha256: String,
-    /// Directory containing `winhttp.dll` and `.doorstop_version` (build output).
-    /// `winhttp.dll` comes from here unless `loader_dll` is set.
-    pub doorstop_build_dir: PathBuf,
-    /// Optional Rust-built loader DLL (crates/loader). When set it is checked
-    /// by `loader_dll::verify_loader_file_for_package` and packaged as
-    /// `winhttp.dll` in place of the C build's file. `.doorstop_version` is still
-    /// read from `doorstop_build_dir`.
-    pub loader_dll: Option<PathBuf>,
-    /// `src/Doorstop` submodule checkout.
-    pub doorstop_source_dir: PathBuf,
-    pub metadata_bootstrap_dll: PathBuf,
-    pub il2cpp_common_dll: PathBuf,
+    pub destination: Option<PathBuf>,
     pub dobby_dll: PathBuf,
-    pub capstone_dll: PathBuf,
+    pub il2cpp_common_dll: PathBuf,
+    /// Pinned BepInEx archive download (tests substitute a local fixture).
+    pub bepinex_url: String,
+    pub bepinex_sha256: String,
 }
 
+#[derive(Debug)]
 pub struct PackageReport {
     pub zip_path: PathBuf,
+    pub stage_path: PathBuf,
     pub sha256: String,
     pub file_count: usize,
 }
 
-/// Build the release ZIP. Returns the path, hash and member count.
-pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
-    validate_version(&inp.version)?;
-    if inp.destination.extension().and_then(|e| e.to_str()).map(|e| e.eq_ignore_ascii_case("zip")) != Some(true)
-        || fs::symlink_metadata(&inp.destination).is_ok()
-    {
-        return Err("destination must be a new ZIP file".into());
-    }
-    if let Some(parent) = inp.destination.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-
-    let root_rev = clean_revision(&inp.project_root)?;
-    let native_rev = clean_revision(&inp.doorstop_source_dir)?;
-    check_doorstop_pin(&inp.project_root, &inp.doorstop_source_dir, &native_rev)?;
-
-    // 0. Loader DLL. A Rust-built DLL must pass the export check before the
-    // BepInEx archive or any runtime file is read. The checked bytes are the ones packaged.
-    let rust_loader: Option<Vec<u8>> = match &inp.loader_dll {
-        Some(path) => Some(loader_dll::verify_loader_file_for_package(path)?),
-        None => None,
-    };
-
-    // 1. Official BepInEx archive: verify hash, then take only core/ and dotnet/.
-    let archive_bytes = read_regular_file(&inp.bepinex_archive)?;
-    let got = sha256_hex(&archive_bytes);
-    if got != inp.bepinex_sha256 {
-        return Err("the pinned official BepInEx archive checksum does not match".into());
-    }
-    let official = Archive::parse(archive_bytes).map_err(|e| e.to_string())?;
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    for entry in &official.entries {
-        let name = &entry.name;
-        let included = (name.starts_with("BepInEx/core/") || name.starts_with("dotnet/"))
-            && !name.ends_with('/')
-            && !name.ends_with(".pdb");
-        if !included {
-            continue;
-        }
-        assert_runtime_path(name)?;
-        let data = official.read(entry).map_err(|e| e.to_string())?;
-        files.insert(name.clone(), data);
-    }
-
-    // 2. Our own runtime files. Later inserts replace earlier ones, matching Copy-Item -Force.
-    let adds: [(&str, PathBuf); 5] = [
-        ("BepInEx/core/Il2CppInterop.Common.dll", inp.il2cpp_common_dll.clone()),
-        ("BepInEx/core/dobby.dll", inp.dobby_dll.clone()),
-        ("BepInEx/core/CarX.Capstone.dll", inp.capstone_dll.clone()),
-        (".doorstop_version", inp.doorstop_build_dir.join(".doorstop_version")),
-        ("BepInEx/core/BepInEx.MetadataBootstrap.dll", inp.metadata_bootstrap_dll.clone()),
-    ];
-    for (name, path) in adds {
-        files.insert(name.to_string(), read_regular_file(&path)?);
-    }
-    match rust_loader {
-        Some(bytes) => {
-            files.insert("winhttp.dll".into(), bytes);
-        }
-        None => {
-            files.insert("winhttp.dll".into(), read_regular_file(&inp.doorstop_build_dir.join("winhttp.dll"))?);
-        }
-    }
-
-    // 3. Config.
-    files.insert("doorstop_config.ini".into(), pinned::DOORSTOP_CONFIG.as_bytes().to_vec());
-
-    // 4. Licenses and LICENSES text.
-    let manifest = filtered_manifest(load_license_manifest(&inp.project_root)?);
-    verify_notice_hashes(&inp.project_root, &manifest)?;
-    let licenses_text = build_licenses_text(inp, &manifest, &root_rev, &native_rev)?;
-    files.insert("LICENSES".into(), licenses_text.into_bytes());
-
-    // 5. Required entries.
-    for name in pinned::REQUIRED_RUNTIME_FILES {
-        if !files.contains_key(name) {
-            return Err(format!("missing required runtime file: {name}"));
-        }
-    }
-    for name in files.keys() {
-        assert_runtime_path(name)?;
-    }
-
-    // 6. Package manifest.
-    let manifest_json = package_manifest_json(inp, &files, &root_rev, &native_rev, inp.loader_dll.is_some());
-    let manifest_bytes = manifest_json.to_pretty().into_bytes();
-
-    // 7. ZIP: two directories, every file, then the manifest. Stored members.
-    let mut w = Writer::new();
-    w.add_dir("BepInEx/plugins/").map_err(|e| e.to_string())?;
-    w.add_dir("BepInEx/patchers/").map_err(|e| e.to_string())?;
-    for (name, data) in &files {
-        w.add_file(name, data).map_err(|e| e.to_string())?;
-    }
-    w.add_file(pinned::MANIFEST_PATH, &manifest_bytes).map_err(|e| e.to_string())?;
-    let bytes = w.finish().map_err(|e| e.to_string())?;
-
-    // 8. Re-read the bytes we produced and check every member before publishing.
-    let check = Archive::parse(bytes.clone()).map_err(|e| e.to_string())?;
-    if check.entries.len() != files.len() + 3 {
-        return Err("unexpected number of ZIP entries".into());
-    }
-    for (name, data) in &files {
-        let e = check.find(name).ok_or_else(|| format!("missing ZIP member: {name}"))?;
-        if e.size != data.len() as u64 || sha256_hex(&check.read(e).map_err(|e| e.to_string())?) != sha256_hex(data) {
-            return Err(format!("ZIP checksum mismatch: {name}"));
-        }
-    }
-
-    // 9. Atomic publish: write .partial, then rename into place.
-    let partial = with_suffix(&inp.destination, &format!(".{}.partial", std::process::id()));
-    {
-        let mut f = fs::File::create(&partial).map_err(|e| e.to_string())?;
-        f.write_all(&bytes).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())?;
-    }
-    if fs::symlink_metadata(&inp.destination).is_ok() {
-        let _ = fs::remove_file(&partial);
-        return Err("destination appeared during packaging; not overwriting".into());
-    }
-    fs::rename(&partial, &inp.destination).map_err(|e| e.to_string())?;
-    let hash = sha256_hex(&bytes);
-    let name = inp.destination.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-    write_sidecar(&inp.destination, &hash, &name)?;
-    Ok(PackageReport { zip_path: inp.destination.clone(), sha256: hash, file_count: files.len() + 1 })
+/// GitHub `owner/repo` from a remote URL.
+pub fn github_repository(url: &str) -> Option<String> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("https://github.com/")
+        .or_else(|| url.strip_prefix("http://github.com/"))
+        .or_else(|| url.strip_prefix("git@github.com:"))
+        .or_else(|| url.strip_prefix("ssh://git@github.com/"))?;
+    let rest = rest.trim_end_matches('/').trim_end_matches(".git");
+    let mut parts = rest.split('/');
+    let (owner, repo) = (parts.next()?, parts.next()?);
+    (parts.next().is_none() && !owner.is_empty() && !repo.is_empty()).then(|| format!("{owner}/{repo}"))
 }
 
-fn with_suffix(p: &Path, suffix: &str) -> PathBuf {
-    let mut s = p.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
+/// The loader repository from `--loader-repository`, else the carx-rs `origin` remote.
+pub fn loader_repository(loader_root: &Path, explicit: Option<&str>) -> Res<String> {
+    if let Some(r) = explicit {
+        return github_repository(&format!("https://github.com/{r}")).ok_or_else(|| format!("invalid --loader-repository '{r}'"));
+    }
+    git_opt(loader_root, &["remote", "get-url", "origin"])
+        .and_then(|u| github_repository(&u))
+        .ok_or_else(|| "The Rust loader source has no GitHub origin remote; pass --loader-repository owner/repo so LICENSES can link its exact source.".into())
 }
 
-fn write_sidecar(zip: &Path, hash: &str, name: &str) -> Res<()> {
-    let sidecar = with_suffix(zip, ".sha256");
-    fs::write(&sidecar, format!("{hash}  {name}\n")).map_err(|e| e.to_string())
+struct Source {
+    component: &'static str,
+    repository: String,
+    commit: String,
 }
 
-fn sources_list(root_rev: &str, native_rev: &str) -> Vec<(&'static str, &'static str, String)> {
+impl Source {
+    fn url(&self) -> String {
+        format!("https://codeload.github.com/{}/zip/{}", self.repository, self.commit)
+    }
+}
+
+fn sources(root_rev: &str, native_rev: &str, loader_repo: &str, loader_rev: &str) -> Vec<Source> {
+    let s = |component, repository: &str, commit: &str| Source { component, repository: repository.into(), commit: commit.into() };
     vec![
-        ("CarX compatibility and build scripts", "david568303/CarX-Modding", root_rev.to_string()),
-        ("Modified UnityDoorstop", "david568303/UnityDoorstop", native_rev.to_string()),
-        ("BepInEx", "BepInEx/BepInEx", pinned::BEPINEX_COMMIT.to_string()),
-        ("Il2CppInterop", "BepInEx/Il2CppInterop", pinned::IL2CPP_COMMIT.to_string()),
-        ("Capstone", "capstone-engine/capstone", pinned::CAPSTONE_COMMIT.to_string()),
-        ("Dobby", "BepInEx/Dobby", pinned::DOBBY_COMMIT.to_string()),
+        s("CarX compatibility and build scripts", "david568303/CarX-Modding", root_rev),
+        s("Modified UnityDoorstop", "david568303/UnityDoorstop", native_rev),
+        s("CarX Rust loader (port of the modified UnityDoorstop and metadata bootstrap)", loader_repo, loader_rev),
+        s("BepInEx", "BepInEx/BepInEx", pinned::BEPINEX_COMMIT),
+        s("Il2CppInterop", "BepInEx/Il2CppInterop", pinned::IL2CPP_COMMIT),
+        s("Dobby", "BepInEx/Dobby", pinned::DOBBY_COMMIT),
     ]
 }
 
-fn build_licenses_text(inp: &PackageInputs, manifest: &Value, root_rev: &str, native_rev: &str) -> Res<String> {
-    let mut out = String::new();
-    let mut push = |s: &str| {
-        out.push_str(s);
-        out.push('\n');
-    };
-    push("CarX Drift Racing Online 2 runtime licenses and notices");
-    push("Section labels identify the original notice paths. All notices are included in this file.");
-    let legacy_names = pinned::LEGACY_NOTICES;
-    for (entry, path) in package_license_files(&inp.project_root)? {
+/// `Add-PackageFile`: `Copy-Item -Force` keeps the source's last-write time.
+fn add_package_file(source: &Path, stage: &Path, relative: &str) -> Res<()> {
+    if !source.is_file() {
+        return Err(format!("Missing package input: {}", source.display()));
+    }
+    let target = stage.join(relative);
+    if let Some(parent) = target.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let bytes = fs::read(source).map_err(|e| format!("{}: {e}", source.display()))?;
+    let mtime = fs::metadata(source).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+    util::write_with_time(&target, &bytes, mtime)
+}
+
+fn licenses_lines(inp: &PackageInputs, manifest: &Value, srcs: &[Source], loader_rev: &str) -> Res<Vec<String>> {
+    let root = &inp.project_root;
+    let doorstop_root = root.wjoin("src/Doorstop");
+    let source_compliance = "licenses/SOURCE-COMPLIANCE.txt";
+    let mut lines = vec![
+        "CarX Drift Racing Online 2 runtime licenses and notices".to_string(),
+        "Section labels identify the original notice paths. All notices are included in this file.".to_string(),
+    ];
+    for (entry, source) in package_license_files(root)? {
         let base = entry.rsplit('/').next().unwrap_or(&entry);
-        if legacy_names.contains(&base) || entry == "licenses/manifest.json" || entry == "licenses/SOURCE-COMPLIANCE.txt" {
+        if excluded_notice(base) || entry.eq_ignore_ascii_case("licenses/manifest.json") || entry.eq_ignore_ascii_case(source_compliance) {
             continue;
         }
-        let mut text = fs::read_to_string(&path).map_err(|e| format!("{entry}: {e}"))?;
+        lines.push(String::new());
+        lines.push(format!("===== {entry} ====="));
+        let mut text = read_text(&source)?;
         if entry == "THIRD-PARTY-NOTICES.md" {
             text = text.replace("each runtime's SOURCE-DOWNLOADS.txt", "the exact corresponding source section below");
         }
-        push("");
-        push(&format!("===== {entry} ====="));
-        push(text.trim_end_matches('\n'));
+        lines.push(text);
     }
-    let doorstop_license = fs::read_to_string(inp.doorstop_source_dir.join("LICENSE")).map_err(|e| e.to_string())?;
-    push("");
-    push("===== licenses/UnityDoorstop-fork-LGPL.txt =====");
-    push(doorstop_license.trim_end_matches('\n'));
-    push("");
-    push("===== licenses/manifest.json =====");
-    push(manifest.to_pretty().trim_end_matches('\n'));
-    push("");
-    push("===== licenses/SOURCE-COMPLIANCE.txt =====");
-    let compliance = fs::read_to_string(inp.project_root.join("licenses/SOURCE-COMPLIANCE.txt")).map_err(|e| e.to_string())?;
-    let compliance = compliance
-        .replace("SOURCE-DOWNLOADS.txt at the root of the runtime ZIP", "The exact corresponding source section below")
-        .replace("SOURCE-DOWNLOADS.txt", "the exact corresponding source section below");
-    push(compliance.trim_end_matches('\n'));
-
-    push("");
-    push("");
-    push("EXACT CORRESPONDING SOURCE FOR THE WINDOWS X64 RUNTIME");
-    push("");
-    for (component, repo, commit) in sources_list(root_rev, native_rev) {
-        push(component);
-        push(&format!("https://codeload.github.com/{repo}/zip/{commit}"));
-        push("");
+    lines.push(String::new());
+    lines.push("===== licenses/UnityDoorstop-fork-LGPL.txt =====".into());
+    lines.push(read_text(&doorstop_root.join("LICENSE"))?);
+    lines.push(String::new());
+    lines.push("===== licenses/manifest.json =====".into());
+    lines.push(manifest.to_dotnet());
+    lines.push(String::new());
+    lines.push(format!("===== {source_compliance} ====="));
+    let compliance = read_text(&root.join(source_compliance))?;
+    lines.push(
+        compliance
+            .replace("SOURCE-DOWNLOADS.txt at the root of the runtime ZIP", "The exact corresponding source section below")
+            .replace("SOURCE-DOWNLOADS.txt", "the exact corresponding source section below"),
+    );
+    lines.extend([String::new(), "EXACT CORRESPONDING SOURCE FOR THE WINDOWS X64 RUNTIME".into(), String::new()]);
+    for s in srcs {
+        lines.extend([s.component.to_string(), s.url(), String::new()]);
     }
-    push("The CarX source and UnityDoorstop submodule are separate downloads.");
-    push("The CarX repository contains the Capstone and Dobby patches, build scripts and notices.");
-    push(&format!("Build instructions: https://github.com/david568303/CarX-Modding/blob/{root_rev}/docs/SOURCE-BUILDS.md"));
-    Ok(out)
+    lines.push("The CarX source, UnityDoorstop submodule and Rust loader source are separate downloads.".into());
+    lines.push("The CarX repository contains the Dobby patches and notices; the Rust loader repository contains the loader and its build tool (xtask).".into());
+    lines.push(format!("Build instructions: https://github.com/{}/blob/{loader_rev}/tools/README.md", inp.loader_repository));
+    Ok(lines)
 }
 
-fn package_manifest_json(
-    inp: &PackageInputs,
-    files: &BTreeMap<String, Vec<u8>>,
-    root_rev: &str,
-    native_rev: &str,
-    rust_loader: bool,
-) -> Value {
-    let file_values: Vec<Value> = files
+/// Port of package.ps1.
+pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
+    validate_version(&inp.version)?;
+    let project_root = &inp.project_root;
+    let doorstop_root = project_root.wjoin("src/Doorstop");
+    let root_rev = get_revision(project_root)?;
+    let native_rev = get_revision(&doorstop_root)?;
+    let pinned_native = git_opt(project_root, &["rev-parse", "HEAD:src/Doorstop"]).map(|s| s.trim().to_string());
+    if pinned_native.as_deref() != Some(native_rev.as_str()) {
+        return Err("Commit the matching Doorstop submodule revision first.".into());
+    }
+    let loader_rev = get_revision(&inp.loader_root)?;
+
+    let destination = inp.destination.clone().unwrap_or_else(|| {
+        project_root.wjoin(format!("release/CarX-Drift-Racing-Online-2-BepInEx-Runtime-{}.zip", inp.version))
+    });
+    let zip_path = full_path(&destination);
+    let ext_ok = zip_path.extension().map(|e| e.to_string_lossy().eq_ignore_ascii_case("zip")).unwrap_or(false);
+    if !ext_ok || zip_path.exists() {
+        return Err("Destination must be a new ZIP file.".into());
+    }
+    if let Some(parent) = zip_path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let stage = project_root.wjoin(".work/package").join(format!("stage-{}", guid_n()));
+    fs::create_dir_all(&stage).map_err(|e| format!("{}: {e}", stage.display()))?;
+
+    let official_path = prepare_bepinex_with(project_root, true, &inp.bepinex_url, &inp.bepinex_sha256)?;
+    let official = Archive::parse_unchecked(fs::read(&official_path).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    for entry in &official.entries {
+        let name = &entry.name;
+        let lower = name.to_ascii_lowercase();
+        if !(lower.starts_with("bepinex/core/") || lower.starts_with("dotnet/")) || name.ends_with('/') || name.ends_with(".pdb") {
+            continue;
+        }
+        assert_runtime_path(name)?;
+        let target = stage.join(name);
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        if target.exists() {
+            return Err(format!("The file '{}' already exists.", target.display()));
+        }
+        let bytes = official.read(entry).map_err(|e| e.to_string())?;
+        util::write_with_time(&target, &bytes, localtime::system_time_of_dos(entry.modified))?;
+    }
+    let build = project_root.wjoin(".work/build/doorstop-x64");
+    add_package_file(&inp.il2cpp_common_dll, &stage, "BepInEx/core/Il2CppInterop.Common.dll")?;
+    add_package_file(&inp.dobby_dll, &stage, "BepInEx/core/dobby.dll")?;
+    add_package_file(&build.join("winhttp.dll"), &stage, "winhttp.dll")?;
+    add_package_file(&build.join(".doorstop_version"), &stage, ".doorstop_version")?;
+
+    fs::write(stage.join("doorstop_config.ini"), pinned::DOORSTOP_CONFIG).map_err(|e| e.to_string())?;
+
+    let licenses = filtered_manifest(load_license_manifest(project_root)?);
+    verify_notice_hashes(project_root, &licenses)?;
+    let srcs = sources(&root_rev, &native_rev, &inp.loader_repository, &loader_rev);
+    let license_lines = licenses_lines(inp, &licenses, &srcs, &loader_rev)?;
+    set_content(&stage.join("LICENSES"), &license_lines, false)?;
+
+    // Get-ChildItem -File -Recurse | Sort-Object FullName
+    let mut all = Vec::new();
+    child_items(&stage, &mut all)?;
+    let mut names: Vec<String> = Vec::new();
+    for (path, meta) in &all {
+        if meta.is_file() {
+            names.push(relative_slash(&stage, path)?);
+        }
+    }
+    sort_like_full_names(&mut names);
+    let mut records = Vec::new();
+    for name in &names {
+        assert_runtime_path(name)?;
+        let bytes = fs::read(stage.join(name)).map_err(|e| e.to_string())?;
+        records.push((name.clone(), bytes.len() as u64, sha256_hex(&bytes)));
+    }
+    for required in pinned::REQUIRED_RUNTIME_FILES {
+        if !records.iter().any(|(n, _, _)| n == required) {
+            return Err(format!("Missing required runtime file: {required}"));
+        }
+    }
+    let manifest = package_manifest(&inp.version, &root_rev, &native_rev, &srcs, &records);
+    let manifest_path = stage.join(pinned::MANIFEST_PATH);
+    set_content(&manifest_path, &[manifest.to_dotnet()], false)?;
+
+    let temporary = with_suffix(&zip_path, &format!(".{}.partial", guid_n()));
+    let mut w = Writer::new();
+    for dir in ["BepInEx/plugins/", "BepInEx/patchers/"] {
+        w.add_dir(dir, localtime::dos_now()).map_err(|e| e.to_string())?;
+    }
+    for name in names.iter().map(String::as_str).chain([pinned::MANIFEST_PATH]) {
+        let path = stage.join(name);
+        let bytes = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mtime = fs::metadata(&path).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+        w.add_file(name, &bytes, localtime::dos_time(mtime)).map_err(|e| e.to_string())?;
+    }
+    let bytes = w.finish().map_err(|e| e.to_string())?;
+    fs::write(&temporary, &bytes).map_err(|e| format!("{}: {e}", temporary.display()))?;
+
+    let check = Archive::parse_unchecked(fs::read(&temporary).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
+    if check.entries.len() != records.len() + 3 {
+        return Err("Unexpected number of ZIP entries.".into());
+    }
+    for (name, length, hash) in &records {
+        let ok = check.find(name).filter(|e| e.size == *length);
+        let Some(entry) = ok else { return Err(format!("Invalid ZIP member: {name}")) };
+        if sha256_hex(&check.read(entry).map_err(|e| e.to_string())?) != *hash {
+            return Err(format!("ZIP checksum mismatch: {name}"));
+        }
+    }
+    if zip_path.exists() {
+        return Err(format!("Cannot create a file when that file already exists: {}", zip_path.display()));
+    }
+    fs::rename(&temporary, &zip_path).map_err(|e| e.to_string())?;
+    let hash = file_sha256(&zip_path)?;
+    write_sidecar(&zip_path, &hash)?;
+    Ok(PackageReport { zip_path, stage_path: stage, sha256: hash, file_count: records.len() + 1 })
+}
+
+fn package_manifest(version: &str, root_rev: &str, native_rev: &str, srcs: &[Source], records: &[(String, u64, String)]) -> Value {
+    let files = records
         .iter()
-        .map(|(path, data)| {
+        .map(|(path, length, sha)| Value::obj(vec![("path", Value::s(path.clone())), ("length", Value::n(*length)), ("sha256", Value::s(sha.clone()))]))
+        .collect();
+    let sources = srcs
+        .iter()
+        .map(|s| {
             Value::obj(vec![
-                ("path", Value::s(path.clone())),
-                ("length", Value::n(data.len() as u64)),
-                ("sha256", Value::s(sha256_hex(data))),
+                ("component", Value::s(s.component)),
+                ("repository", Value::s(s.repository.clone())),
+                ("commit", Value::s(s.commit.clone())),
+                ("url", Value::s(s.url())),
             ])
         })
         .collect();
-    let sources: Vec<Value> = sources_list(root_rev, native_rev)
-        .into_iter()
-        .map(|(component, repo, commit)| {
-            Value::obj(vec![
-                ("component", Value::s(component)),
-                ("repository", Value::s(repo)),
-                ("commit", Value::s(commit.clone())),
-                ("url", Value::s(format!("https://codeload.github.com/{repo}/zip/{commit}"))),
-            ])
-        })
-        .collect();
-    let mut items = vec![
+    Value::obj(vec![
         ("format", Value::n(1)),
-        ("version", Value::s(inp.version.clone())),
+        ("version", Value::s(version)),
         ("profile", Value::s("python-free-runtime")),
         ("sourceRevision", Value::obj(vec![("commit", Value::s(root_rev)), ("dirty", Value::Bool(false))])),
         ("doorstopRevision", Value::obj(vec![("commit", Value::s(native_rev)), ("dirty", Value::Bool(false))])),
         ("correspondingSources", Value::Array(sources)),
         ("initialApiMapIncluded", Value::Bool(false)),
         ("testPluginsIncluded", Value::Bool(false)),
-        ("files", Value::Array(file_values)),
-    ];
-    if rust_loader {
-        // Own label, not a pinned value. Only present when the Rust loader was packaged.
-        let data = files.get("winhttp.dll").map(Vec::as_slice).unwrap_or_default();
-        items.push((
-            "loader",
-            Value::obj(vec![
-                ("label", Value::s(LOADER_LABEL_RUST)),
-                ("path", Value::s("winhttp.dll")),
-                ("length", Value::n(data.len() as u64)),
-                ("sha256", Value::s(sha256_hex(data))),
-                ("exportCheck", Value::s("verify-loader-dll: PROXY_NAMES + DllMain")),
-            ]),
-        ));
-    }
-    Value::obj(items)
+        ("files", Value::Array(files)),
+    ])
 }
 
 // ----------------------------------------------------------- export-source
 
 pub struct ExportInputs {
     pub project_root: PathBuf,
-    pub submodule_root: PathBuf,
+    /// carx-rs checkout (Rust loader and xtask source).
+    pub loader_root: PathBuf,
     pub version: String,
-    /// Output ZIP. Must not exist.
-    pub output: PathBuf,
 }
 
-/// Port of export-source.ps1: tracked files of the root repo and the Doorstop
-/// submodule, plus SOURCE-REVISION.json, written as stored ZIP members.
-pub fn export_source(inp: &ExportInputs) -> Res<(PathBuf, String)> {
+/// Port of export-source.ps1. The CarX repository and its Doorstop
+/// submodule are exported exactly as before; the Rust loader source, which
+/// the runtime is now built from, is added under `carx-rs/`, and
+/// SOURCE-REVISION.json records its revision as `loaderRevision`.
+pub fn export_source(inp: &ExportInputs) -> Res<PathBuf> {
     validate_plain_name(&inp.version)?;
-    let revision = git(&inp.project_root, &["rev-parse", "HEAD"])?.trim().to_string();
-    let doorstop_rev = git(&inp.submodule_root, &["rev-parse", "HEAD"])?.trim().to_string();
-    check_doorstop_pin(&inp.project_root, &inp.submodule_root, &doorstop_rev)?;
-    for dir in [&inp.project_root, &inp.submodule_root] {
-        let changes = git(dir, &["status", "--porcelain", "--untracked-files=normal"])?;
-        if !changes.trim().is_empty() {
-            return Err(format!("commit all source changes before exporting: {}", dir.display()));
+    let project_root = full_path(&inp.project_root);
+    let submodule_root = project_root.wjoin("src/Doorstop");
+    let loader_root = full_path(&inp.loader_root);
+    let release_root = project_root.join("release");
+    fs::create_dir_all(&release_root).map_err(|e| e.to_string())?;
+    let revision = git_opt(&project_root, &["rev-parse", "HEAD"]).ok_or("Commit the source before exporting.")?.trim().to_string();
+    let doorstop_revision =
+        git_opt(&submodule_root, &["rev-parse", "HEAD"]).ok_or("Initialize the Doorstop submodule first.")?.trim().to_string();
+    let pinned_revision = git_opt(&project_root, &["rev-parse", "HEAD:src/Doorstop"]).map(|s| s.trim().to_string());
+    if pinned_revision.as_deref() != Some(doorstop_revision.as_str()) {
+        return Err("Doorstop must match the committed submodule revision.".into());
+    }
+    let loader_revision = git_opt(&loader_root, &["rev-parse", "HEAD"]).ok_or("Commit the Rust loader source before exporting.")?.trim().to_string();
+    for directory in [&project_root, &submodule_root, &loader_root] {
+        match git_opt(directory, &["status", "--porcelain", "--untracked-files=normal"]) {
+            Some(c) if c.lines().all(|l| l.is_empty()) => {}
+            _ => return Err(format!("Commit all source changes before exporting: {}", directory.display())),
         }
     }
-    if fs::symlink_metadata(&inp.output).is_ok() {
-        return Err(format!("output already exists, not overwriting: {}", inp.output.display()));
-    }
-
-    let mut w = Writer::new();
-    let sources = [(&inp.project_root, ""), (&inp.submodule_root, "src/Doorstop/")];
-    for (root, prefix) in sources {
+    let output = release_root.join(format!("CarX-Modding-Source-{}.zip", inp.version));
+    let mut zip = Writer::new();
+    for (root, prefix) in [(&project_root, ""), (&submodule_root, "src/Doorstop/"), (&loader_root, "carx-rs/")] {
         let listing = Command::new("git")
             .arg("-C")
             .arg(root)
@@ -553,40 +576,34 @@ pub fn export_source(inp: &ExportInputs) -> Res<(PathBuf, String)> {
             .output()
             .map_err(|e| e.to_string())?;
         if !listing.status.success() {
-            return Err("cannot enumerate tracked source".into());
+            return Err("Cannot enumerate tracked source.".into());
         }
         for rel in listing.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
-            let rel = std::str::from_utf8(rel).map_err(|_| "non-UTF-8 tracked path")?;
+            let rel = String::from_utf8_lossy(rel).into_owned();
             if prefix.is_empty() && rel == "src/Doorstop" {
-                continue; // the submodule gitlink; its files come from the second root
+                continue;
             }
-            let file = root.join(rel);
-            let meta = fs::symlink_metadata(&file).map_err(|_| format!("missing source: {rel}"))?;
-            if meta.file_type().is_symlink() || !meta.is_file() {
-                return Err(format!("tracked source is not an ordinary file: {rel}"));
+            let file = root.join(&rel);
+            if !file.is_file() {
+                return Err(format!("Missing source: {rel}"));
             }
-            let data = fs::read(&file).map_err(|e| format!("{rel}: {e}"))?;
-            w.add_file(&format!("{prefix}{rel}"), &data).map_err(|e| e.to_string())?;
+            let bytes = fs::read(&file).map_err(|e| format!("{rel}: {e}"))?;
+            let mtime = fs::metadata(&file).and_then(|m| m.modified()).map_err(|e| e.to_string())?;
+            zip.add_file(&format!("{prefix}{rel}"), &bytes, localtime::dos_time(mtime)).map_err(|e| e.to_string())?;
         }
     }
-    let meta = Value::obj(vec![
+    let revision_json = Value::obj(vec![
         ("repository", Value::s("https://github.com/david568303/CarX-Modding")),
         ("revision", Value::s(revision)),
-        ("doorstopRevision", Value::s(doorstop_rev)),
+        ("doorstopRevision", Value::s(doorstop_revision)),
+        ("loaderRevision", Value::s(loader_revision)),
         ("version", Value::s(inp.version.clone())),
     ]);
-    w.add_file("SOURCE-REVISION.json", meta.to_pretty().as_bytes()).map_err(|e| e.to_string())?;
-    let bytes = w.finish().map_err(|e| e.to_string())?;
-    if let Some(parent) = inp.output.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let partial = with_suffix(&inp.output, &format!(".{}.partial", std::process::id()));
-    fs::write(&partial, &bytes).map_err(|e| e.to_string())?;
-    fs::rename(&partial, &inp.output).map_err(|e| e.to_string())?;
-    let hash = sha256_hex(&bytes);
-    let name = inp.output.file_name().and_then(|n| n.to_str()).unwrap_or("").to_string();
-    write_sidecar(&inp.output, &hash, &name)?;
-    Ok((inp.output.clone(), hash))
+    zip.add_file("SOURCE-REVISION.json", revision_json.to_dotnet().as_bytes(), localtime::dos_now()).map_err(|e| e.to_string())?;
+    let bytes = zip.finish().map_err(|e| e.to_string())?;
+    fs::write(&output, &bytes).map_err(|e| format!("{}: {e}", output.display()))?;
+    write_sidecar(&output, &sha256_hex(&bytes))?;
+    Ok(output)
 }
 
 // ------------------------------------------------------------- verify-zip
@@ -600,55 +617,54 @@ pub fn verify_zip(zip_path: &Path) -> Res<String> {
     if let Ok(text) = fs::read_to_string(&sidecar) {
         let first = text.split_whitespace().next().unwrap_or("");
         if first.to_ascii_lowercase() != hash {
-            return Err("the release ZIP does not match its SHA-256 sidecar".into());
+            return Err("The release ZIP does not match its SHA-256 sidecar.".into());
         }
     }
     let archive = Archive::parse(bytes).map_err(|e| e.to_string())?;
     for e in &archive.entries {
         let lower = e.name.to_ascii_lowercase();
         if lower.starts_with("bepinex/compatibility/") || lower == "bepinex/compatibility" {
-            return Err(format!("the release ZIP contains the legacy compatibility directory: {}", e.name));
+            return Err(format!("The release ZIP contains the legacy compatibility directory: {}", e.name));
         }
         if !e.is_dir() {
             assert_runtime_path(&e.name)?;
         }
     }
     let manifest_entry = archive.find(pinned::MANIFEST_PATH).ok_or("package manifest is missing")?;
-    let text = String::from_utf8(archive.read(manifest_entry).map_err(|e| e.to_string())?)
-        .map_err(|_| "manifest is not UTF-8")?;
+    let text = util::decode_text(&archive.read(manifest_entry).map_err(|e| e.to_string())?);
     let manifest = json::parse(&text)?;
     if manifest.get("format") != Some(&Value::Number(1.0))
         || manifest.get("initialApiMapIncluded").and_then(Value::as_bool) != Some(false)
         || manifest.get("testPluginsIncluded").and_then(Value::as_bool) != Some(false)
         || manifest.get("profile").and_then(Value::as_str) != Some("python-free-runtime")
     {
-        return Err("the package manifest does not describe a clean Python-free first-launch release".into());
+        return Err("The package manifest does not describe a clean Python-free first-launch release.".into());
     }
     let files = manifest.get("files").and_then(Value::as_array).ok_or("manifest has no files")?;
     let mut listed = std::collections::HashSet::new();
     for f in files {
         let path = f.get("path").and_then(Value::as_str).ok_or("manifest entry without path")?;
         if !listed.insert(path.to_string()) {
-            return Err(format!("manifest entry is duplicated: {path}"));
+            return Err(format!("Manifest entry is absent or duplicated: {path}"));
         }
-        let entry = archive.find(path).ok_or_else(|| format!("manifest entry is absent from ZIP: {path}"))?;
+        let entry = archive.find(path).ok_or_else(|| format!("Manifest entry is absent or duplicated: {path}"))?;
         let data = archive.read(entry).map_err(|e| e.to_string())?;
         let want_len = match f.get("length") {
             Some(Value::Number(n)) => *n as u64,
-            _ => return Err(format!("manifest entry without length: {path}")),
+            _ => return Err(format!("Package manifest verification failed: {path}")),
         };
-        let want_hash = f.get("sha256").and_then(Value::as_str).ok_or("manifest entry without sha256")?;
+        let want_hash = f.get("sha256").and_then(Value::as_str).unwrap_or("").to_ascii_lowercase();
         if data.len() as u64 != want_len || sha256_hex(&data) != want_hash {
-            return Err(format!("package manifest verification failed: {path}"));
+            return Err(format!("Package manifest verification failed: {path}"));
         }
     }
     let file_count = archive.entries.iter().filter(|e| !e.is_dir()).count();
-    if file_count != listed.len() + 1 || !archive.entries.iter().any(|e| e.name == pinned::MANIFEST_PATH) {
-        return Err("the ZIP contains files not accounted for by its package manifest".into());
+    if file_count != listed.len() + 1 {
+        return Err("The ZIP contains files not accounted for by its package manifest.".into());
     }
     for name in pinned::REQUIRED_RUNTIME_FILES {
         if !listed.contains(name) {
-            return Err(format!("missing required runtime file: {name}"));
+            return Err(format!("Missing required runtime file: {name}"));
         }
     }
     Ok(hash)
@@ -678,122 +694,191 @@ mod tests {
 
     #[test]
     fn runtime_path_rules() {
-        for ok in ["BepInEx/core/Iced.dll", "dotnet/coreclr.dll", "winhttp.dll", "LICENSES", "doorstop_config.ini"] {
+        for ok in ["BepInEx/core/Iced.dll", "dotnet/coreclr.dll", "winhttp.dll", "LICENSES", "doorstop_config.ini", ".doorstop_version"] {
             assert!(assert_runtime_path(ok).is_ok(), "{ok}");
         }
         for bad in [
             "../x", "/x", "C:/x", "a\\b", "BepInEx/core/tool.exe", "BepInEx/core/a.PDB", "x/python/y.txt",
             "BepInEx/cache/x.txt", "BepInEx/interop/a.dll", "dotnet/python311.dll", "dotnet/python3._pth",
             "GameAssembly.dll", "BepInEx/core/UnityPlayer.dll", "doorstop_api.ini", "BepInEx/core/CarX.BepInEx.Verification.dll",
-            "a/__pycache__/x.pyc", "x.log", "downloads/a",
+            "a/__pycache__/x.pyc", "x.log", "downloads/a", "x/Cache",
         ] {
             assert!(assert_runtime_path(bad).is_err(), "{bad} should be rejected");
         }
     }
 
     #[test]
-    fn python_runtime_file_names() {
-        assert!(is_python_runtime_file("python3.dll"));
-        assert!(is_python_runtime_file("python311._pth"));
-        assert!(is_python_runtime_file("python.dll"));
-        assert!(!is_python_runtime_file("pythonic.dll"));
-        assert!(!is_python_runtime_file("python3.exe.txt"));
-    }
-
-    #[test]
-    fn manifest_filter_removes_legacy_notices() {
-        let m = json::parse(r#"{"notices":[{"file":"Python-LICENSE.txt"},{"file":"Iced-MIT.txt"}]}"#).unwrap();
+    fn manifest_filter_removes_legacy_and_capstone_notices() {
+        let m = json::parse(r#"{"notices":[{"file":"Python-LICENSE.txt"},{"file":"Iced-MIT.txt"},{"file":"Capstone-LLVM.txt"},{"file":"Capstone.NET-MIT.txt"}]}"#).unwrap();
         let f = filtered_manifest(m);
-        let notices = f.get("notices").unwrap().as_array().unwrap();
-        assert_eq!(notices.len(), 1);
-        assert_eq!(notices[0].get("file").unwrap().as_str(), Some("Iced-MIT.txt"));
+        let names: Vec<&str> = f.get("notices").unwrap().as_array().unwrap().iter().map(|n| n.get("file").unwrap().as_str().unwrap()).collect();
+        assert_eq!(names, ["Iced-MIT.txt", "Capstone.NET-MIT.txt"]);
     }
-}
-
-#[cfg(test)]
-mod loader_label_tests {
-    use super::*;
 
     #[test]
-    fn rust_loader_is_labelled_not_pinned() {
-        let mut files = BTreeMap::new();
-        files.insert("winhttp.dll".to_string(), b"MZ-fake".to_vec());
-        let inp = PackageInputs {
-            project_root: PathBuf::new(),
-            version: "2.0.0".into(),
-            destination: PathBuf::new(),
-            bepinex_archive: PathBuf::new(),
-            bepinex_sha256: String::new(),
-            doorstop_build_dir: PathBuf::new(),
-            loader_dll: None,
-            doorstop_source_dir: PathBuf::new(),
-            metadata_bootstrap_dll: PathBuf::new(),
-            il2cpp_common_dll: PathBuf::new(),
-            dobby_dll: PathBuf::new(),
-            capstone_dll: PathBuf::new(),
-        };
-        let with = package_manifest_json(&inp, &files, "a", "b", true);
-        let loader = with.get("loader").expect("loader entry present");
-        assert_eq!(loader.get("label").and_then(Value::as_str), Some(LOADER_LABEL_RUST));
-        assert_eq!(loader.get("sha256").and_then(Value::as_str), Some(sha256_hex(b"MZ-fake").as_str()));
-        assert_eq!(loader.get("length"), Some(&Value::Number(7.0)));
-
-        // The C build path adds no loader entry, so its manifest is unchanged.
-        let without = package_manifest_json(&inp, &files, "a", "b", false);
-        assert!(without.get("loader").is_none());
+    fn github_repository_forms() {
+        assert_eq!(github_repository("https://github.com/a/b.git").as_deref(), Some("a/b"));
+        assert_eq!(github_repository("git@github.com:a/b.git\n").as_deref(), Some("a/b"));
+        assert_eq!(github_repository("https://example.com/a/b"), None);
     }
-}
 
-#[cfg(test)]
-mod pipeline_tests {
-    use super::*;
-    use crate::zip::Archive as ZipArchive;
-
-    /// Packages a synthetic runtime from fixtures under `$XT_FIXTURE` (created
-    /// by the end-to-end script). Skipped when the fixture is absent.
     #[test]
-    fn end_to_end_package_and_verify_when_fixture_present() {
-        let Some(base) = std::env::var_os("XT_FIXTURE").map(PathBuf::from) else {
-            eprintln!("XT_FIXTURE not set; skipping end-to-end packaging test");
-            return;
-        };
-        let art = base.join("art");
-        let archive = base.join("bepinex.zip");
-        let dest = base.join("out").join(format!("r-{}.zip", std::process::id()));
-        let _ = fs::remove_dir_all(base.join("out"));
-        let bep_hash = file_sha256_hex(&archive).unwrap();
+    fn doorstop_config_bytes() {
+        let c = pinned::DOORSTOP_CONFIG;
+        assert!(c.starts_with("[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n"));
+        assert!(c.ends_with("auto_refresh=true\r\n"));
+        assert_eq!(c.matches('\r').count(), 1);
+    }
+    fn run_git(dir: &Path, args: &[&str]) {
+        let st = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=xtask", "-c", "user.email=xtask@example.invalid", "-c", "core.autocrlf=false", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(st.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&st.stderr));
+    }
+
+    fn write(p: &Path, bytes: &[u8]) {
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, bytes).unwrap();
+    }
+
+    /// Builds a CarX-Modding-like repository (with a Doorstop gitlink), a
+    /// loader repository and a fake official archive, then packages and
+    /// exports them and checks the byte-level rules of package.ps1.
+    #[test]
+    fn end_to_end_package_and_export_source() {
+        let base = std::env::temp_dir().join(format!("xtask-e2e-{}", guid_n()));
+        let proj = base.join("CarX-Modding");
+        let door = proj.wjoin("src/Doorstop");
+        let rs = base.join("carx-rs");
+        write(&door.join("LICENSE"), b"LGPL fork text\n");
+        run_git(&door, &["init", "-q"]);
+        run_git(&door, &["add", "-A"]);
+        run_git(&door, &["commit", "-q", "-m", "d"]);
+        write(&proj.join(".gitignore"), b".work/\nrelease/\n");
+        write(&proj.join("LICENSE"), b"MIT\n");
+        write(&proj.join("THIRD-PARTY-NOTICES.md"), b"See each runtime's SOURCE-DOWNLOADS.txt.\n");
+        let iced = b"iced license\n";
+        let cap = b"capstone llvm\n";
+        let manifest = format!(
+            "{{\n  \"format\": 1,\n  \"notices\": [\n    {{ \"file\": \"Iced-MIT.txt\", \"sha256\": \"{}\" }},\n    {{ \"file\": \"Capstone-LLVM.txt\", \"sha256\": \"{}\" }},\n    {{ \"file\": \"pefile-MIT.txt\", \"sha256\": \"x\" }}\n  ]\n}}\n",
+            sha256_hex(iced),
+            sha256_hex(cap)
+        );
+        write(&proj.wjoin("licenses/manifest.json"), manifest.as_bytes());
+        write(&proj.wjoin("licenses/Iced-MIT.txt"), iced);
+        write(&proj.wjoin("licenses/Capstone-LLVM.txt"), cap);
+        write(&proj.wjoin("licenses/dotnet-LICENSE.txt"), b"dotnet\n");
+        write(&proj.wjoin("licenses/SOURCE-COMPLIANCE.txt"), b"Read SOURCE-DOWNLOADS.txt at the root of the runtime ZIP.\n");
+        run_git(&proj, &["init", "-q"]);
+        run_git(&proj, &["add", "-A"]);
+        run_git(&proj, &["commit", "-q", "-m", "p"]);
+        write(&rs.wjoin("src/lib.rs"), b"// loader\n");
+        run_git(&rs, &["init", "-q"]);
+        run_git(&rs, &["add", "-A"]);
+        run_git(&rs, &["commit", "-q", "-m", "r"]);
+
+        let mut w = Writer::new();
+        let t = crate::zip::DosTime::from_parts(2024, 5, 6, 7, 8, 10);
+        for (name, data) in [
+            ("BepInEx/core/", &b""[..]),
+            ("BepInEx/core/BepInEx.Unity.IL2CPP.dll", b"il2cpp loader"),
+            ("BepInEx/core/Iced.dll", b"iced"),
+            ("BepInEx/core/x.pdb", b"pdb"),
+            ("BepInEx/core/_y.dll", b"y"),
+            ("dotnet/coreclr.dll", b"coreclr"),
+            ("dotnet/System.IO.Compression.dll", b"c"),
+            ("dotnet/System.IO.dll", b"io"),
+            ("README.txt", b"readme"),
+        ] {
+            if name.ends_with('/') { w.add_dir(name, t).unwrap() } else { w.add_file(name, data, t).unwrap() }
+        }
+        let archive = w.finish().unwrap();
+        write(&proj.wjoin(".work/downloads").join(pinned::BEPINEX_ARCHIVE_NAME), &archive);
+        write(&proj.wjoin(".work/build/doorstop-x64/winhttp.dll"), b"MZ rust loader");
+        write(&proj.wjoin(".work/build/doorstop-x64/.doorstop_version"), b"4.6.0-binary-api-compatibility\r\n");
+        write(&base.wjoin("in/dobby.dll"), b"dobby");
+        write(&base.wjoin("in/common.dll"), b"common");
+
         let inp = PackageInputs {
-            project_root: base.join("proj"),
+            project_root: proj.clone(),
+            loader_root: rs.clone(),
+            loader_repository: "owner/carx-rs".into(),
             version: "2.0.0".into(),
-            destination: dest.clone(),
-            bepinex_archive: archive,
-            bepinex_sha256: bep_hash,
-            doorstop_build_dir: art.clone(),
-            loader_dll: None,
-            doorstop_source_dir: base.join("proj/src/Doorstop"),
-            metadata_bootstrap_dll: art.join("md.dll"),
-            il2cpp_common_dll: art.join("il2cpp-common.dll"),
-            dobby_dll: art.join("dobby.dll"),
-            capstone_dll: art.join("capstone.dll"),
+            destination: None,
+            dobby_dll: base.wjoin("in/dobby.dll"),
+            il2cpp_common_dll: base.wjoin("in/common.dll"),
+            bepinex_url: "http://127.0.0.1:9/unused".into(),
+            bepinex_sha256: sha256_hex(&archive),
         };
         let report = package(&inp).expect("package");
-        assert_eq!(report.zip_path, dest);
-        // The sidecar and hash agree with the file on disk.
-        let on_disk = file_sha256_hex(&dest).unwrap();
-        assert_eq!(on_disk, report.sha256);
-        let side = fs::read_to_string(with_suffix(&dest, ".sha256")).unwrap();
-        assert!(side.starts_with(&on_disk));
-        // Full verification: manifest, per-file hashes, required files, no extras.
-        assert_eq!(verify_zip(&dest).unwrap(), on_disk);
-        // Official compatibility dir / excluded .pdb never leaks in.
-        let bytes = fs::read(&dest).unwrap();
-        let z = ZipArchive::parse(bytes).unwrap();
-        assert!(z.find("BepInEx/core/x.pdb").is_none());
-        assert!(z.find("README.txt").is_none());
-        assert!(z.find("BepInEx/core/BepInEx.Unity.IL2CPP.dll").is_some());
-        assert!(z.find("dotnet/coreclr.dll").is_some());
-        assert!(z.find("winhttp.dll").is_some());
-        // Refuse to overwrite an existing destination.
+        assert_eq!(report.zip_path, proj.wjoin("release/CarX-Drift-Racing-Online-2-BepInEx-Runtime-2.0.0.zip"));
+        assert_eq!(verify_zip(&report.zip_path).unwrap(), report.sha256);
+        let side = fs::read(with_suffix(&report.zip_path, ".sha256")).unwrap();
+        assert_eq!(side, format!("{}  CarX-Drift-Racing-Online-2-BepInEx-Runtime-2.0.0.zip\r\n", report.sha256).into_bytes());
+
+        let z = Archive::parse(fs::read(&report.zip_path).unwrap()).unwrap();
+        let names: Vec<&str> = z.entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "BepInEx/plugins/",
+                "BepInEx/patchers/",
+                ".doorstop_version",
+                "BepInEx/core/_y.dll",
+                "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
+                "BepInEx/core/dobby.dll",
+                "BepInEx/core/Iced.dll",
+                "BepInEx/core/Il2CppInterop.Common.dll",
+                "doorstop_config.ini",
+                "dotnet/coreclr.dll",
+                "dotnet/System.IO.Compression.dll",
+                "dotnet/System.IO.dll",
+                "LICENSES",
+                "winhttp.dll",
+                "BepInEx/core/package-manifest.json",
+            ]
+        );
+        // Official members keep their archive timestamps.
+        assert_eq!(z.find("dotnet/coreclr.dll").unwrap().modified, t);
+        let read = |n: &str| z.read(z.find(n).unwrap()).unwrap();
+        assert_eq!(read("doorstop_config.ini"), pinned::DOORSTOP_CONFIG.as_bytes());
+        let licenses = String::from_utf8(read("LICENSES")).unwrap();
+        assert!(licenses.starts_with("CarX Drift Racing Online 2 runtime licenses and notices\r\nSection labels"));
+        assert!(licenses.contains("\r\n\r\n===== LICENSE =====\r\nMIT\n\r\n"));
+        assert!(licenses.contains("See the exact corresponding source section below."));
+        assert!(licenses.contains("===== licenses/dotnet-LICENSE.txt =====\r\ndotnet\n\r\n\r\n===== licenses/Iced-MIT.txt ====="));
+        assert!(!licenses.contains("===== licenses/Capstone-LLVM.txt"));
+        assert!(licenses.contains("===== licenses/UnityDoorstop-fork-LGPL.txt =====\r\nLGPL fork text\n\r\n"));
+        assert!(licenses.contains("{\r\n  \"format\": 1,\r\n  \"notices\": [\r\n    {\r\n      \"file\": \"Iced-MIT.txt\""));
+        assert!(!licenses.contains("\"Capstone-LLVM.txt\""));
+        assert!(licenses.contains("Read The exact corresponding source section below."));
+        assert!(licenses.contains("https://codeload.github.com/owner/carx-rs/zip/"));
+        assert!(!licenses.contains("capstone-engine"));
+        assert!(licenses.ends_with("/tools/README.md\r\n"));
+        let manifest = String::from_utf8(read("BepInEx/core/package-manifest.json")).unwrap();
+        assert!(manifest.starts_with("{\r\n  \"format\": 1,\r\n  \"version\": \"2.0.0\",\r\n  \"profile\": \"python-free-runtime\",\r\n"));
+        assert!(manifest.ends_with("\r\n  ]\r\n}\r\n"));
+        assert!(!manifest.contains("\"loader\""));
+        assert!(z.find("BepInEx/core/BepInEx.MetadataBootstrap.dll").is_none());
+        assert!(z.find("BepInEx/core/CarX.Capstone.dll").is_none());
+        // A second run refuses the existing destination.
         assert!(package(&inp).is_err());
+
+        let out = export_source(&ExportInputs { project_root: proj.clone(), loader_root: rs.clone(), version: "2.0.0".into() }).expect("export");
+        let z = Archive::parse(fs::read(&out).unwrap()).unwrap();
+        let names: Vec<&str> = z.entries.iter().map(|e| e.name.as_str()).collect();
+        assert!(names.contains(&"licenses/Iced-MIT.txt"));
+        assert!(names.contains(&"src/Doorstop/LICENSE"));
+        assert!(names.contains(&"carx-rs/src/lib.rs"));
+        assert!(!names.contains(&"src/Doorstop"));
+        assert_eq!(names.last(), Some(&"SOURCE-REVISION.json"));
+        let rev = String::from_utf8(z.read(z.entries.last().unwrap()).unwrap()).unwrap();
+        assert!(rev.starts_with("{\r\n  \"repository\": \"https://github.com/david568303/CarX-Modding\",\r\n"));
+        assert!(rev.ends_with("\"version\": \"2.0.0\"\r\n}"));
+        let _ = fs::remove_dir_all(&base);
     }
 }
