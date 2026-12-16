@@ -1,0 +1,5 @@
+# The original loader (UnityDoorstop, built without the CRT) imported only
+# KERNEL32 and SHELL32. Link the C runtime statically so the Rust loader does
+# not need the Visual C++ Redistributable (VCRUNTIME140.dll, UCRT) either.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

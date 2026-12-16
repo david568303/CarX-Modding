@@ -1300,7 +1300,7 @@ pub(crate) mod tests {
     /// `methods` as (name, flags, signature blob).
     pub(crate) fn entry_dll(methods: &[(&str, u16, &[u8])]) -> Vec<u8> {
         let mut strings = vec![0u8];
-        let mut add = |s: &str, strings: &mut Vec<u8>| {
+        let add = |s: &str, strings: &mut Vec<u8>| {
             let at = strings.len() as u16;
             strings.extend_from_slice(s.as_bytes());
             strings.push(0);

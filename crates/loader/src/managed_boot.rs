@@ -337,7 +337,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("carx-entry-{}", crate::dotnet::new_guid_n()));
         fs::create_dir_all(&dir).unwrap();
         let path = dir.join("BepInEx.Unity.IL2CPP.dll");
-        let mut outcome = |methods: &[(&str, u16, &[u8])], hr: i32, null: bool| {
+        let outcome = |methods: &[(&str, u16, &[u8])], hr: i32, null: bool| {
             fs::write(&path, entry_dll(methods)).unwrap();
             entry_outcome(hr, null, &path)
         };

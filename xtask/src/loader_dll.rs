@@ -270,11 +270,75 @@ impl ExportReport {
     }
 }
 
+/// Names of the DLLs in the import directory of a PE32+ image (data
+/// directory 1), in table order. An image without imports gives an empty list.
+pub fn read_pe_imports(b: &[u8]) -> Res<Vec<String>> {
+    let pe = u32_at(b, 0x3C)? as usize;
+    let coff = pe + 4;
+    let section_count = u16_at(b, coff + 2)? as usize;
+    let optional_size = u16_at(b, coff + 16)? as usize;
+    let opt = coff + 20;
+    let import_rva = u32_at(b, opt + EXPORT_DIR_OFFSET + 8)?;
+    if import_rva == 0 {
+        return Ok(Vec::new());
+    }
+    let section_table = opt + optional_size;
+    let mut sections = Vec::with_capacity(section_count.min(96));
+    for i in 0..section_count {
+        let o = section_table + i * SECTION_HEADER_LEN;
+        sections.push(Section {
+            virtual_size: u32_at(b, o + 8)?,
+            virtual_address: u32_at(b, o + 12)?,
+            raw_size: u32_at(b, o + 16)?,
+            raw_pointer: u32_at(b, o + 20)?,
+        });
+    }
+    let mut dir = rva_to_offset(&sections, import_rva)?;
+    let mut names = Vec::new();
+    loop {
+        let name_rva = u32_at(b, dir + 12)?;
+        if name_rva == 0 {
+            break;
+        }
+        let start = rva_to_offset(&sections, name_rva)?;
+        let len = b.get(start..).and_then(|t| t.iter().take(MAX_EXPORT_NAME_LEN).position(|&c| c == 0)).ok_or("import name is unterminated")?;
+        names.push(String::from_utf8_lossy(&b[start..start + len]).into_owned());
+        if names.len() > 4096 {
+            return Err("import directory is too long".into());
+        }
+        dir += 20;
+    }
+    Ok(names)
+}
+
+/// Import names the loader must not have. The original UnityDoorstop DLL was
+/// built without the C runtime and imported only KERNEL32 and SHELL32; a
+/// Rust loader linked against the dynamic CRT would fail to load (and the
+/// game with it) where the Visual C++ Redistributable is not installed.
+/// `.cargo/config.toml` links the CRT statically.
+pub fn redistributable_imports(imports: &[String]) -> Vec<String> {
+    imports
+        .iter()
+        .filter(|n| {
+            let l = n.to_ascii_lowercase();
+            l.starts_with("vcruntime") || l.starts_with("msvcp") || l.starts_with("ucrtbase") || l.starts_with("api-ms-win-crt-")
+        })
+        .cloned()
+        .collect()
+}
+
 /// Read the exports of `bytes` and compare them with `expected`.
 pub fn check_loader_bytes(bytes: &[u8], expected: &[String]) -> Res<ExportReport> {
     let exp = read_pe_exports(bytes)?;
     let report = compare_exports(&exp, expected);
-    let problems = report.problems();
+    let mut problems = report.problems();
+    let crt = redistributable_imports(&read_pe_imports(bytes)?);
+    if !crt.is_empty() {
+        problems.push(format!(
+            "imports the Visual C++ runtime ({}); build with the static CRT (.cargo/config.toml)",
+            crt.join(", ")
+        ));
+    }
     if problems.is_empty() { Ok(report) } else { Err(problems.join("; ")) }
 }
 
@@ -301,6 +365,21 @@ pub fn cmd_verify_loader_dll(path: &Path) -> Res<()> {
         if report.dll_main_present { "present" } else { "absent" }
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod import_tests {
+    use super::redistributable_imports;
+
+    #[test]
+    fn dynamic_crt_imports_are_flagged() {
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(redistributable_imports(&names(&["KERNEL32.dll", "SHELL32.dll", "ntdll.dll"])).is_empty());
+        assert_eq!(
+            redistributable_imports(&names(&["KERNEL32.dll", "VCRUNTIME140.dll", "api-ms-win-crt-heap-l1-1-0.dll", "api-ms-win-core-synch-l1-2-0.dll"])),
+            names(&["VCRUNTIME140.dll", "api-ms-win-crt-heap-l1-1-0.dll"])
+        );
+    }
 }
 
 #[cfg(test)]

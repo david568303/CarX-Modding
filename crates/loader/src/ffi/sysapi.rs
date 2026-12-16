@@ -762,9 +762,23 @@ fn send_hop(
     }
 }
 
-#[link(name = "crypt32")]
-unsafe extern "system" {
-    fn CertFreeCertificateContext(cert: *mut c_void) -> i32;
+/// `crypt32!CertFreeCertificateContext`, from System32's `crypt32.dll`
+/// loaded on first use: the original loader imported only `kernel32` and
+/// `shell32`, so the game process loads no other DLL at startup because of it.
+///
+/// # Safety
+/// `cert` is a `CERT_CONTEXT` owned by the caller, freed once.
+#[allow(non_snake_case)]
+unsafe fn CertFreeCertificateContext(cert: *mut c_void) -> i32 {
+    type CertFree = unsafe extern "system" fn(*mut c_void) -> i32;
+    static FREE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    let addr = *FREE.get_or_init(|| win::proc_address(system_module("crypt32.dll")?, "CertFreeCertificateContext"));
+    let Some(addr) = addr else { return 0 };
+    // SAFETY: `addr` is crypt32's `CertFreeCertificateContext`, with this
+    // documented signature; fn pointer and usize have the same size.
+    let f = unsafe { core::mem::transmute::<usize, CertFree>(addr) };
+    // SAFETY: forwarded from the caller.
+    unsafe { f(cert) }
 }
 
 /// `HttpClient.DefaultProxy` on Windows: `SystemProxyInfo.ConstructSystemProxy`
@@ -980,10 +994,18 @@ mod system_proxy {
     /// The unicast addresses of `NetworkInterface.GetAllNetworkInterfaces()`
     /// (`GetAdaptersAddresses`), with the IPv6 scope id.
     fn local_ips() -> proxy::LocalIps {
-        #[link(name = "iphlpapi")]
-        unsafe extern "system" {
-            fn GetAdaptersAddresses(family: u32, flags: u32, reserved: *mut c_void, addresses: *mut u8, size: *mut u32) -> u32;
-        }
+        // System32's `iphlpapi.dll`, loaded on first use (see
+        // `CertFreeCertificateContext`): not a load-time import.
+        type GetAdaptersAddressesFn = unsafe extern "system" fn(u32, u32, *mut c_void, *mut u8, *mut u32) -> u32;
+        static GAA: OnceLock<Option<usize>> = OnceLock::new();
+        let Some(gaa) = *GAA.get_or_init(|| win::proc_address(super::system_module("iphlpapi.dll")?, "GetAdaptersAddresses"))
+        else {
+            return proxy::LocalIps::default();
+        };
+        // SAFETY: `gaa` is iphlpapi's `GetAdaptersAddresses`, with this
+        // documented signature; fn pointer and usize have the same size.
+        #[allow(non_snake_case)]
+        let GetAdaptersAddresses = unsafe { core::mem::transmute::<usize, GetAdaptersAddressesFn>(gaa) };
         const AF_UNSPEC: u32 = 0;
         const GAA_FLAG_INCLUDE_WINS_INFO: u32 = 0x40;
         const GAA_FLAG_INCLUDE_GATEWAYS: u32 = 0x80;
