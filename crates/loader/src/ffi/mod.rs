@@ -20,6 +20,7 @@ mod il2cpp;
 mod inject;
 mod proxy;
 mod proxy_exports;
+pub(crate) mod sysapi;
 mod win;
 
 use std::path::PathBuf;

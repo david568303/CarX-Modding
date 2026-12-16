@@ -29,6 +29,7 @@ pub mod discovery;
 pub mod dotnet;
 pub mod ini;
 pub mod log;
+pub mod managed_boot;
 pub mod metadata;
 pub mod metadata_config;
 pub mod unity_libs;
