@@ -2,7 +2,8 @@
 //! taken from Windows itself (no third-party code):
 //!
 //! * [`http_get`]: `HttpClient.GetAsync` + bounded read (`UnityBaseLibraries.Download`)
-//!   through the system `winhttp.dll`.
+//!   over Winsock + Schannel as .NET 6's `SocketsHttpHandler` does it
+//!   (`engine`); WinHTTP only resolves IE / auto-detect / PAC proxies.
 //! * [`product_version`]: `FileVersionInfo.GetVersionInfo(path).ProductVersion`
 //!   through the system `version.dll`, with .NET's code-page fallback order.
 //! * [`now_round_trip`]: `DateTimeOffset.Now.ToString("O")`.
@@ -177,27 +178,12 @@ pub fn product_version(path: &str) -> Result<Option<String>, String> {
 // ---------------------------------------------------------------------------
 
 type WinHttpOpen = unsafe extern "system" fn(*const u16, u32, *const u16, *const u16, u32) -> Handle;
-type WinHttpConnect = unsafe extern "system" fn(Handle, *const u16, u16, u32) -> Handle;
-type WinHttpOpenRequest =
-    unsafe extern "system" fn(Handle, *const u16, *const u16, *const u16, *const u16, *const *const u16, u32) -> Handle;
-type WinHttpSetOption = unsafe extern "system" fn(Handle, u32, *const c_void, u32) -> i32;
-type WinHttpSetTimeouts = unsafe extern "system" fn(Handle, i32, i32, i32, i32) -> i32;
-type WinHttpSendRequest = unsafe extern "system" fn(Handle, *const u16, u32, *const c_void, u32, u32, usize) -> i32;
-type WinHttpReceiveResponse = unsafe extern "system" fn(Handle, *mut c_void) -> i32;
-type WinHttpQueryHeaders = unsafe extern "system" fn(Handle, u32, *const u16, *mut c_void, *mut u32, *mut u32) -> i32;
-type WinHttpReadData = unsafe extern "system" fn(Handle, *mut c_void, u32, *mut u32) -> i32;
 type WinHttpCloseHandle = unsafe extern "system" fn(Handle) -> i32;
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetLastError() -> u32;
 }
-
-const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
-const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
-const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
-const WINHTTP_QUERY_STATUS_TEXT: u32 = 20;
-const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
 
 /// Outcome of [`http_get`], mapped by the caller onto the C# behaviour.
 pub enum HttpError {
@@ -223,98 +209,10 @@ pub enum HttpError {
     Transport(String),
 }
 
-/// `ERROR_WINHTTP_*` codes used below.
-const ERROR_WINHTTP_TIMEOUT: u32 = 12002;
-const ERROR_WINHTTP_NAME_NOT_RESOLVED: u32 = 12007;
-const ERROR_WINHTTP_CANNOT_CONNECT: u32 = 12029;
-const ERROR_WINHTTP_CONNECTION_ERROR: u32 = 12030;
-const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
-const WINHTTP_OPTION_REDIRECT_POLICY_NEVER: u32 = 0;
-const WINHTTP_QUERY_LOCATION: u32 = 33;
 /// `HttpClientHandler.MaxAutomaticRedirections` default.
 const MAX_REDIRECTS: u32 = 50;
 
-/// The live request handle and whether the deadline watchdog closed it.
-/// Closing the request handle is the documented way to cancel a
-/// synchronous WinHTTP call that is in progress.
-struct Watched {
-    request: usize,
-    fired: bool,
-}
-
-type Shared = std::sync::Arc<(std::sync::Mutex<Watched>, std::sync::Condvar)>;
-
-/// Stops the watchdog thread when the download ends.
-struct Watchdog {
-    shared: Shared,
-    done: std::sync::Arc<std::sync::atomic::AtomicBool>,
-}
-
-impl Watchdog {
-    fn start(deadline: Instant, close: WinHttpCloseHandle) -> Self {
-        let shared: Shared = std::sync::Arc::new((std::sync::Mutex::new(Watched { request: 0, fired: false }), std::sync::Condvar::new()));
-        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (s, d) = (shared.clone(), done.clone());
-        std::thread::spawn(move || {
-            let (lock, cv) = &*s;
-            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
-            loop {
-                if d.load(std::sync::atomic::Ordering::SeqCst) {
-                    return;
-                }
-                let now = Instant::now();
-                if now >= deadline {
-                    break;
-                }
-                g = cv.wait_timeout(g, deadline - now).unwrap_or_else(|e| e.into_inner()).0;
-            }
-            g.fired = true;
-            if g.request != 0 {
-                // SAFETY: the request handle is live (the owner clears it
-                // under this lock before closing it itself), and is closed
-                // here exactly once.
-                unsafe { close(g.request as Handle) };
-                g.request = 0;
-            }
-        });
-        Watchdog { shared, done }
-    }
-
-    /// Publishes the current request handle. False when the deadline
-    /// already passed (the handle is then closed here).
-    fn watch(&self, request: Handle, close: WinHttpCloseHandle) -> bool {
-        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        if g.fired {
-            // SAFETY: `request` is a live handle owned by the caller.
-            unsafe { close(request) };
-            return false;
-        }
-        g.request = request as usize;
-        true
-    }
-
-    /// Takes the request back and closes it (unless the watchdog did).
-    fn release(&self, close: WinHttpCloseHandle) {
-        let mut g = self.shared.0.lock().unwrap_or_else(|e| e.into_inner());
-        if g.request != 0 {
-            // SAFETY: the handle is live and owned by this hop.
-            unsafe { close(g.request as Handle) };
-            g.request = 0;
-        }
-    }
-
-    fn fired(&self) -> bool {
-        self.shared.0.lock().unwrap_or_else(|e| e.into_inner()).fired
-    }
-}
-
-impl Drop for Watchdog {
-    fn drop(&mut self) {
-        self.done.store(true, std::sync::atomic::Ordering::SeqCst);
-        self.shared.1.notify_all();
-    }
-}
-
+/// WinHTTP handles closed on drop (the proxy-resolution session).
 struct Handles {
     close: WinHttpCloseHandle,
     list: Vec<Handle>,
@@ -330,106 +228,21 @@ impl Drop for Handles {
     }
 }
 
-/// The response of one hop: status, reason phrase, Location, Content-Length.
-struct Head {
-    status: u32,
-    reason: String,
-    location: Option<String>,
-    content_length: Option<u64>,
-}
-
-type WinHttpQueryOption = unsafe extern "system" fn(Handle, u32, *mut c_void, *mut u32) -> i32;
-type WinHttpQueryAuthSchemes = unsafe extern "system" fn(Handle, *mut u32, *mut u32, *mut u32) -> i32;
-type WinHttpSetCredentials = unsafe extern "system" fn(Handle, u32, u32, *const u16, *const u16, *mut c_void) -> i32;
-type StatusCallback = unsafe extern "system" fn(Handle, usize, u32, *mut c_void, u32);
-type WinHttpSetStatusCallback = unsafe extern "system" fn(Handle, Option<StatusCallback>, u32, usize) -> usize;
-
-/// The WinHTTP exports `http_get` uses.
+/// The WinHTTP exports the proxy resolution uses (`HttpWindowsProxy` is the
+/// one part of .NET's `HttpClient` that uses WinHTTP on Windows).
 #[derive(Clone, Copy)]
 struct Api {
     open: WinHttpOpen,
-    connect: WinHttpConnect,
-    open_request: WinHttpOpenRequest,
-    set_option: WinHttpSetOption,
-    set_timeouts: WinHttpSetTimeouts,
-    send: WinHttpSendRequest,
-    receive: WinHttpReceiveResponse,
-    query: WinHttpQueryHeaders,
-    read: WinHttpReadData,
     close: WinHttpCloseHandle,
-    query_option: WinHttpQueryOption,
-    query_auth: WinHttpQueryAuthSchemes,
-    set_credentials: WinHttpSetCredentials,
-    set_status_callback: WinHttpSetStatusCallback,
 }
 
 /// The system `winhttp.dll` and its exports.
 fn winhttp_api() -> Option<(win::Module, Api)> {
     let module = system_module("winhttp.dll")?;
-    Some((
-        module,
-        Api {
-            open: bind!(module, "WinHttpOpen", WinHttpOpen),
-            connect: bind!(module, "WinHttpConnect", WinHttpConnect),
-            open_request: bind!(module, "WinHttpOpenRequest", WinHttpOpenRequest),
-            set_option: bind!(module, "WinHttpSetOption", WinHttpSetOption),
-            set_timeouts: bind!(module, "WinHttpSetTimeouts", WinHttpSetTimeouts),
-            send: bind!(module, "WinHttpSendRequest", WinHttpSendRequest),
-            receive: bind!(module, "WinHttpReceiveResponse", WinHttpReceiveResponse),
-            query: bind!(module, "WinHttpQueryHeaders", WinHttpQueryHeaders),
-            read: bind!(module, "WinHttpReadData", WinHttpReadData),
-            close: bind!(module, "WinHttpCloseHandle", WinHttpCloseHandle),
-            query_option: bind!(module, "WinHttpQueryOption", WinHttpQueryOption),
-            query_auth: bind!(module, "WinHttpQueryAuthSchemes", WinHttpQueryAuthSchemes),
-            set_credentials: bind!(module, "WinHttpSetCredentials", WinHttpSetCredentials),
-            set_status_callback: bind!(module, "WinHttpSetStatusCallback", WinHttpSetStatusCallback),
-        },
-    ))
+    Some((module, Api { open: bind!(module, "WinHttpOpen", WinHttpOpen), close: bind!(module, "WinHttpCloseHandle", WinHttpCloseHandle) }))
 }
 
 const WINHTTP_ACCESS_TYPE_NO_PROXY: u32 = 1;
-const WINHTTP_ACCESS_TYPE_NAMED_PROXY: u32 = 3;
-const WINHTTP_OPTION_PROXY: u32 = 38;
-const WINHTTP_OPTION_SERVER_CERT_CONTEXT: u32 = 78;
-const WINHTTP_AUTH_TARGET_PROXY: u32 = 1;
-const WINHTTP_AUTH_SCHEME_BASIC: u32 = 0x1;
-const WINHTTP_AUTH_SCHEME_NTLM: u32 = 0x2;
-const WINHTTP_AUTH_SCHEME_DIGEST: u32 = 0x8;
-const WINHTTP_AUTH_SCHEME_NEGOTIATE: u32 = 0x10;
-const HTTP_STATUS_PROXY_AUTH_REQ: u32 = 407;
-const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
-const WINHTTP_OPTION_DISABLE_SECURE_PROTOCOL_FALLBACK: u32 = 144;
-const WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER: u32 = 0x8;
-const WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: u32 = 0x10;
-const PROGRESS_CONNECTED: u32 = 1;
-const PROGRESS_SENDING: u32 = 2;
-
-/// Records which steps a request reached, so a failure can be classified
-/// as .NET's connection stages would (proxy unreachable, tunnel refused,
-/// TLS failed, timeout before or after the connection was ready).
-/// `context` is the address of the request's progress flags.
-///
-/// Observed WinHTTP order (Windows 11, synchronous handles): CONNECTED_TO_SERVER
-/// when the TCP connection (to the origin or the proxy) is up; SENDING_REQUEST
-/// only once the connection can carry the request, i.e. after the proxy
-/// CONNECT and the TLS handshake for HTTPS. A TLS stall, a CONNECT stall and
-/// a TCP stall never reach SENDING_REQUEST; a server that never answers the
-/// headers does. The flags are set before the watchdog closes the handle, so
-/// they stay valid after a timeout.
-unsafe extern "system" fn progress_callback(_h: Handle, context: usize, status: u32, _info: *mut c_void, _len: u32) {
-    if context == 0 {
-        return;
-    }
-    // SAFETY: `context` is the address of a leaked (never freed) AtomicU32
-    // that `send_hop` registered for this request.
-    let flags = unsafe { &*(context as *const core::sync::atomic::AtomicU32) };
-    let bit = match status {
-        WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => PROGRESS_CONNECTED,
-        WINHTTP_CALLBACK_STATUS_SENDING_REQUEST => PROGRESS_SENDING,
-        _ => 0,
-    };
-    flags.fetch_or(bit, core::sync::atomic::Ordering::SeqCst);
-}
 
 /// `WINHTTP_PROXY_INFO`.
 #[repr(C)]
@@ -440,8 +253,8 @@ struct WinHttpProxyInfo {
 }
 
 /// A failed request: the error, and whether `SocketsHttpHandler` would try
-/// the next proxy of a `MultiProxy` (`RequestRetryType.RetryOnNextProxy`: the
-/// TCP connection to the proxy could not be made).
+/// the next proxy of a `MultiProxy` (`AllowRetry != NoRetry`: a TCP connect
+/// failure, or EOF before any response byte after the pool's retries).
 struct HopError {
     error: HttpError,
     connect_failure: bool,
@@ -451,43 +264,15 @@ struct HopError {
 type CredentialFn = dyn Fn(&proxy::ProxyUri) -> Option<proxy::Credential>;
 
 /// `GET url` as `UnityBaseLibraries.Download` does it with `HttpClient`
-/// (`SocketsHttpHandler` with `UseProxy = true` and `HttpClient.DefaultProxy`):
-/// each request picks its proxy as .NET 6 does (environment variables, then
-/// the Windows settings; see `system_proxy`), redirects are followed by hand
-/// (at most 50, never HTTPS to HTTP) and pick their proxy again, a 15 s
-/// budget covers the whole call (headers and body), and `limit` caps the
-/// body. `Ok(None)` is HTTP 404.
+/// (`SocketsHttpHandler` with `UseProxy = true` and `HttpClient.DefaultProxy`)
+/// on .NET 6: each request picks its proxy as .NET does (environment
+/// variables, then the Windows settings; see `system_proxy`) and goes
+/// through `engine` (Winsock + Schannel, as `SocketsHttpHandler` +
+/// `SslStream`); redirects are followed (at most 50, never HTTPS to HTTP)
+/// and pick their proxy again; the 15 s budget covers the whole call;
+/// `limit` caps the body. `Ok(None)` is HTTP 404.
 pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u8>>, HttpError> {
-    let started = Instant::now();
-    let deadline = started + timeout;
-    let (_module, api) = winhttp_api().ok_or_else(|| HttpError::Transport("winhttp.dll could not be loaded.".into()))?;
-    let mut handles = Handles { close: api.close, list: Vec::new() };
-    let remaining_ms = || -> Result<i32, HttpError> {
-        // Out of time before a request is started: nothing is connected yet.
-        let left = deadline.checked_duration_since(Instant::now()).ok_or(HttpError::ConnectTimeout)?;
-        Ok(left.as_millis().clamp(1, i32::MAX as u128) as i32)
-    };
-
-    // The proxy is set per request (WINHTTP_OPTION_PROXY); the session itself
-    // uses none. HttpClient sends no User-Agent.
-    // SAFETY: null strings are allowed for agent, proxy name and bypass.
-    let session = unsafe { (api.open)(ptr::null(), WINHTTP_ACCESS_TYPE_NO_PROXY, ptr::null(), ptr::null(), 0) };
-    if session.is_null() {
-        // SAFETY: reads the calling thread's last-error value.
-        return Err(transport_error(unsafe { GetLastError() }, "open", "", 0));
-    }
-    handles.list.push(session);
-    let ms = remaining_ms()?;
-    // SAFETY: `session` is a live session handle.
-    unsafe { (api.set_timeouts)(session, ms, ms, ms, ms) };
-    // One TLS attempt per connection, as SslStream makes: by default WinHTTP
-    // retries a failed handshake with a second, reduced ClientHello (secure
-    // protocol fallback), which .NET never sends. Session-level option.
-    let no_fallback: u32 = 1;
-    // SAFETY: the option buffer is a BOOL of the size given.
-    unsafe { (api.set_option)(session, WINHTTP_OPTION_DISABLE_SECURE_PROTOCOL_FALLBACK, (&no_fallback as *const u32).cast(), 4) };
-
-    let watchdog = Watchdog::start(deadline, api.close);
+    let deadline = Instant::now() + timeout;
     let system = system_proxy::get();
     let mut current = url.to_string();
     let mut redirects = 0u32;
@@ -496,21 +281,13 @@ pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u
         let route = system.route(&target, &current);
         let mut cursor = system_proxy::Cursor::new(route.proxies, route.multi);
         let mut via = cursor.read_next();
-        let (mut got, head) = loop {
-            let ms = remaining_ms()?;
-            let attempt = match via.as_ref() {
-                // WinHTTP will not send a loopback target to a proxy.
-                Some(p) if target.loopback => {
-                    let credential = route.credentials.as_deref().and_then(|f| f(p));
-                    raw::send_hop(&target, p, credential, deadline).map(|(r, status, reason, location, content_length)| {
-                        (Got::Raw(Box::new(r)), Head { status, reason, location, content_length })
-                    })
-                }
-                _ => send_hop(&api, session, &mut handles, &watchdog, &target, via.as_ref(), route.credentials.as_deref(), ms)
-                    .map(|(h, head)| (Got::Win(h), head)),
-            };
-            match attempt {
-                Ok(done) => break done,
+        let resp = loop {
+            if Instant::now() >= deadline {
+                return Err(HttpError::ConnectTimeout);
+            }
+            let credential = via.as_ref().and_then(|p| route.credentials.as_deref().and_then(|f| f(p)));
+            match engine::send(&target, via.as_ref(), credential, deadline) {
+                Ok(r) => break r,
                 Err(e) if e.connect_failure && cursor.multi => match cursor.read_next_after_failure() {
                     Some(next) => via = Some(next),
                     None => return Err(e.error),
@@ -519,307 +296,52 @@ pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u
             }
         };
 
-        // SocketsHttpHandler's RedirectHandler: 300, 301, 302, 303, 307, 308
-        // with a Location, at most 50 hops, never HTTPS to HTTP. Otherwise the
-        // 3xx response itself is returned (and fails EnsureSuccessStatusCode).
-        if matches!(head.status, 300 | 301 | 302 | 303 | 307 | 308) {
-            if let Some(next) = head.location.as_deref().and_then(|l| resolve_location(&current, l)) {
+        // RedirectHandler: 300, 301, 302, 303, 307, 308 with a Location, at
+        // most 50 hops, never HTTPS to HTTP; otherwise the 3xx response is
+        // returned (and fails EnsureSuccessStatusCode). The redirect
+        // response is disposed (drained) first.
+        if matches!(resp.status, 300 | 301 | 302 | 303 | 307 | 308) {
+            if let Some(next) = resp.location.as_deref().and_then(|l| resolve_location(&current, l)) {
                 let downgrade = target.secure && next.to_ascii_lowercase().starts_with("http://");
                 if redirects < MAX_REDIRECTS && !downgrade {
                     redirects += 1;
-                    watchdog.release(api.close);
+                    resp.dispose();
                     current = next;
                     continue;
                 }
             }
         }
 
-        if head.status == 404 {
-            watchdog.release(api.close);
+        if resp.status == 404 {
+            resp.dispose();
             return Ok(None);
         }
-        if !(200..=299).contains(&head.status) {
-            watchdog.release(api.close);
-            return Err(HttpError::Status(head.status, head.reason));
+        if !(200..=299).contains(&resp.status) {
+            let error = HttpError::Status(resp.status, resp.reason.clone());
+            resp.dispose();
+            return Err(error);
         }
-        if head.content_length.is_some_and(|n| n > limit) {
-            watchdog.release(api.close);
+        if resp.content_length.is_some_and(|n| n > limit) {
+            resp.dispose();
             return Err(HttpError::TooLarge);
         }
 
-        let fail = |what: &str| -> HttpError {
-            if watchdog.fired() {
-                return HttpError::Canceled;
-            }
-            // SAFETY: reads the calling thread's last-error value.
-            let code = unsafe { GetLastError() };
-            if code == ERROR_WINHTTP_TIMEOUT {
-                return HttpError::Canceled;
-            }
-            transport_error(code, what, &target.idn_host, target.port)
-        };
+        let mut resp = resp;
         let mut body: Vec<u8> = Vec::new();
         let mut chunk = vec![0u8; 81_920];
-        let outcome = loop {
-            if watchdog.fired() || Instant::now() >= deadline {
-                break Err(HttpError::Canceled);
+        loop {
+            let n = resp.read(&mut chunk)?;
+            if n == 0 {
+                break;
             }
-            let got: u32 = match &mut got {
-                Got::Raw(r) => match r.read(&mut chunk) {
-                    Ok(n) => n as u32,
-                    Err(e) => break Err(e),
-                },
-                Got::Win(request) => {
-                    let mut n: u32 = 0;
-                    // SAFETY: `chunk` has `chunk.len()` writable bytes; `n` is
-                    // an out-pointer. A handle closed by the watchdog makes
-                    // this fail.
-                    if unsafe { (api.read)(*request, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut n) } == 0 {
-                        break Err(fail("read"));
-                    }
-                    n
-                }
-            };
-            if got == 0 {
-                // ContentLengthReadStream: an early end is an IOException.
-                if let Some(n) = head.content_length {
-                    if (body.len() as u64) < n {
-                        break Err(HttpError::Transport(format!(
-                            "The response ended prematurely, with at least {} additional bytes expected.",
-                            n - body.len() as u64
-                        )));
-                    }
-                }
-                break Ok(());
+            if body.len() as u64 + n as u64 > limit {
+                resp.dispose();
+                return Err(HttpError::TooLarge);
             }
-            if body.len() as u64 + u64::from(got) > limit {
-                break Err(HttpError::TooLarge);
-            }
-            body.extend_from_slice(&chunk[..got as usize]);
-        };
-        watchdog.release(api.close);
-        return outcome.map(|()| Some(body));
-    }
-}
-
-/// The response being read: a WinHTTP request, or the raw connection used
-/// for a loopback target through a proxy.
-enum Got {
-    Win(Handle),
-    Raw(Box<raw::Response>),
-}
-
-/// One request through `via` (or direct): connect, open, set the proxy,
-/// send, receive, answer a proxy challenge, and check the CONNECT tunnel.
-/// On success, the request handle (owned by the watchdog) and its head.
-#[allow(clippy::too_many_arguments)]
-fn send_hop(
-    api: &Api,
-    session: Handle,
-    handles: &mut Handles,
-    watchdog: &Watchdog,
-    target: &proxy::Target,
-    via: Option<&proxy::ProxyUri>,
-    credential: Option<&CredentialFn>,
-    ms: i32,
-) -> Result<(Handle, Head), HopError> {
-    // A failure to reach the proxy names the proxy's endpoint, as .NET's
-    // ConnectToTcpHostAsync does; otherwise the origin's.
-    let (err_host, err_port) = match via {
-        Some(p) => (p.idn_host.clone(), p.port),
-        None => (target.idn_host.clone(), target.port),
-    };
-    // Progress of the request (see `progress_callback`); leaked so a late
-    // notification can never see freed memory.
-    let progress: &'static core::sync::atomic::AtomicU32 = Box::leak(Box::new(core::sync::atomic::AtomicU32::new(0)));
-    let live_request = core::cell::Cell::new(ptr::null_mut::<c_void>());
-    // A timeout before SENDING_REQUEST is .NET's connect-phase cancellation.
-    let timeout = || {
-        if progress.load(core::sync::atomic::Ordering::SeqCst) & PROGRESS_SENDING == 0 {
-            HttpError::ConnectTimeout
-        } else {
-            HttpError::Timeout
+            body.extend_from_slice(&chunk[..n]);
         }
-    };
-    let fail = |what: &str| -> HopError {
-        // SAFETY: reads the calling thread's last-error value.
-        let code = unsafe { GetLastError() };
-        if watchdog.fired() || code == ERROR_WINHTTP_TIMEOUT {
-            return HopError { error: timeout(), connect_failure: false };
-        }
-        let reached = progress.load(core::sync::atomic::Ordering::SeqCst);
-        let connected = reached & PROGRESS_CONNECTED != 0;
-        let unreachable = matches!(code, ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_NAME_NOT_RESOLVED);
-        if unreachable && !connected {
-            // ConnectToTcpHostAsync failed (for a proxy: RetryOnNextProxy).
-            return HopError { error: transport_error(code, what, &err_host, err_port), connect_failure: via.is_some() };
-        }
-        // The TCP connection was made but no TLS session: through a proxy
-        // (WinHTTP does not report the CONNECT exchange; a refused tunnel is
-        // surfaced as a response and handled after `exchange`), or directly.
-        // A proxy that drops the CONNECT without answering lands here too,
-        // where .NET would report the tunnel I/O error instead.
-        let request = live_request.get();
-        if target.secure && connected && matches!(code, ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_CONNECTION_ERROR) && !request.is_null() {
-            let mut cert: *mut c_void = ptr::null_mut();
-            let mut len = size_of::<*mut c_void>() as u32;
-            // SAFETY: the buffer is one pointer, of the size given.
-            let tls = unsafe { (api.query_option)(request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, (&mut cert as *mut *mut c_void).cast(), &mut len) } != 0;
-            if tls && !cert.is_null() {
-                // SAFETY: a duplicated CERT_CONTEXT, freed once.
-                unsafe { CertFreeCertificateContext(cert) };
-            } else {
-                return HopError { error: HttpError::Transport("The SSL connection could not be established, see inner exception.".into()), connect_failure: false };
-            }
-        }
-        HopError { error: transport_error(code, what, &err_host, err_port), connect_failure: false }
-    };
-    let plain = |error: HttpError| HopError { error, connect_failure: false };
-
-    let whost = wide(target.host.trim_start_matches('[').trim_end_matches(']'));
-    // SAFETY: `whost` is NUL-terminated and outlives the call.
-    let conn = unsafe { (api.connect)(session, whost.as_ptr(), target.port, 0) };
-    if conn.is_null() {
-        return Err(fail("connect"));
-    }
-    handles.list.push(conn);
-    let verb = wide("GET");
-    let wpath = wide(&target.path);
-    // SAFETY: verb and path are NUL-terminated; null version, referrer and
-    // accept types select the defaults.
-    let request = unsafe {
-        (api.open_request)(conn, verb.as_ptr(), wpath.as_ptr(), ptr::null(), ptr::null(), ptr::null(), if target.secure { WINHTTP_FLAG_SECURE } else { 0 })
-    };
-    if request.is_null() {
-        return Err(fail("request"));
-    }
-    live_request.set(request);
-    // SAFETY: `progress_callback` has the WINHTTP_STATUS_CALLBACK signature;
-    // the context is the leaked progress flags, valid for the process.
-    unsafe {
-        (api.set_status_callback)(request, Some(progress_callback), WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER | WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, 0);
-        let context = progress as *const core::sync::atomic::AtomicU32 as usize;
-        (api.set_option)(request, WINHTTP_OPTION_CONTEXT_VALUE, (&context as *const usize).cast(), size_of::<usize>() as u32);
-    }
-    if !watchdog.watch(request, api.close) {
-        return Err(plain(HttpError::ConnectTimeout));
-    }
-    let result = (|| -> Result<Head, HopError> {
-        let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        // SAFETY: the option buffer is a u32 of the size given.
-        unsafe { (api.set_option)(request, WINHTTP_OPTION_REDIRECT_POLICY, (&policy as *const u32).cast(), 4) };
-        let mut name = via.map(|p| wide(&p.winhttp_name()));
-        // WinHTTP goes direct to loopback hosts on its own; "<-loopback>"
-        // asks it not to (.NET decides bypassing itself). Windows 11 still
-        // goes direct for 127.0.0.0/8, localhost and [::1]; see the notes.
-        let mut no_implicit_bypass = wide("<-loopback>");
-        let info = WinHttpProxyInfo {
-            access_type: if via.is_some() { WINHTTP_ACCESS_TYPE_NAMED_PROXY } else { WINHTTP_ACCESS_TYPE_NO_PROXY },
-            proxy: name.as_mut().map_or(ptr::null_mut(), |n| n.as_mut_ptr()),
-            bypass: if via.is_some() { no_implicit_bypass.as_mut_ptr() } else { ptr::null_mut() },
-        };
-        // SAFETY: `info` is a WINHTTP_PROXY_INFO whose strings outlive the
-        // call (WinHTTP copies them).
-        let set = unsafe {
-            (api.set_option)(request, WINHTTP_OPTION_PROXY, (&info as *const WinHttpProxyInfo).cast(), size_of::<WinHttpProxyInfo>() as u32)
-        };
-        if set == 0 {
-            return Err(fail("proxy"));
-        }
-        // SAFETY: `request` is live (the watchdog closes it only under its
-        // lock, after which every call below fails cleanly).
-        unsafe { (api.set_timeouts)(request, ms, ms, ms, ms) };
-        let exchange = || -> Result<u32, HopError> {
-            // SAFETY: `request` is live; no extra headers or body.
-            if unsafe { (api.send)(request, ptr::null(), 0, ptr::null(), 0, 0, 0) } == 0 {
-                return Err(fail("send"));
-            }
-            // SAFETY: `request` is live; the reserved argument must be null.
-            if unsafe { (api.receive)(request, ptr::null_mut()) } == 0 {
-                return Err(fail("receive"));
-            }
-            let mut status: u32 = 0;
-            let mut len: u32 = 4;
-            // SAFETY: `status` is a u32 out-buffer of `len` bytes.
-            let ok = unsafe {
-                (api.query)(request, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, ptr::null(), (&mut status as *mut u32).cast(), &mut len, ptr::null_mut())
-            };
-            if ok == 0 {
-                return Err(fail("status"));
-            }
-            Ok(status)
-        };
-        let mut status = exchange()?;
-
-        // AuthenticationHelper.SendWithProxyAuthAsync: a 407 is answered once
-        // with the proxy credential, preferring Negotiate, NTLM, Digest, then
-        // Basic among the offered schemes.
-        if status == HTTP_STATUS_PROXY_AUTH_REQ {
-            if let (Some(p), Some(get)) = (via, credential) {
-                if let Some(cred) = get(p) {
-                    let (mut supported, mut first, mut auth_target) = (0u32, 0u32, 0u32);
-                    // SAFETY: three u32 out-pointers.
-                    let ok = unsafe { (api.query_auth)(request, &mut supported, &mut first, &mut auth_target) } != 0;
-                    let scheme = [WINHTTP_AUTH_SCHEME_NEGOTIATE, WINHTTP_AUTH_SCHEME_NTLM, WINHTTP_AUTH_SCHEME_DIGEST, WINHTTP_AUTH_SCHEME_BASIC]
-                        .into_iter()
-                        .find(|s| ok && supported & s != 0);
-                    if let Some(scheme) = scheme {
-                        let user = wide(&cred.qualified_user());
-                        let pass = wide(&cred.password);
-                        // SAFETY: both strings are NUL-terminated and outlive
-                        // the call; the reserved parameter must be null.
-                        let set = unsafe { (api.set_credentials)(request, WINHTTP_AUTH_TARGET_PROXY, scheme, user.as_ptr(), pass.as_ptr(), ptr::null_mut()) };
-                        if set != 0 {
-                            status = exchange()?;
-                        }
-                    }
-                }
-            }
-        }
-
-        // An HTTPS request through a proxy goes through CONNECT. When the
-        // proxy refuses the tunnel there is no TLS session, and .NET throws
-        // net_http_proxy_tunnel_returned_failure_status_code (its 6.0 text
-        // ends with a stray quote).
-        if target.secure {
-            if let Some(p) = via {
-                let mut cert: *mut c_void = ptr::null_mut();
-                let mut len = size_of::<*mut c_void>() as u32;
-                // SAFETY: the buffer is one pointer, of the size given.
-                let tls = unsafe { (api.query_option)(request, WINHTTP_OPTION_SERVER_CERT_CONTEXT, (&mut cert as *mut *mut c_void).cast(), &mut len) } != 0;
-                if tls && !cert.is_null() {
-                    // SAFETY: WinHTTP returned a duplicated CERT_CONTEXT that
-                    // the caller frees.
-                    unsafe { CertFreeCertificateContext(cert) };
-                } else {
-                    return Err(plain(HttpError::Transport(format!(
-                        "The proxy tunnel request to proxy '{}' failed with status code '{status}'.\"",
-                        p.display()
-                    ))));
-                }
-            }
-        }
-
-        let header_text = |info: u32| -> Option<String> {
-            let mut buf = vec![0u16; 4096];
-            let mut bytes = (buf.len() * 2) as u32;
-            // SAFETY: `buf` has `bytes` writable bytes.
-            let ok = unsafe { (api.query)(request, info, ptr::null(), buf.as_mut_ptr().cast(), &mut bytes, ptr::null_mut()) };
-            (ok != 0).then(|| String::from_utf16_lossy(&buf[..(bytes as usize / 2)]))
-        };
-        Ok(Head {
-            status,
-            reason: header_text(WINHTTP_QUERY_STATUS_TEXT).unwrap_or_default(),
-            location: header_text(WINHTTP_QUERY_LOCATION),
-            content_length: header_text(WINHTTP_QUERY_CONTENT_LENGTH).and_then(|c| c.trim().parse::<u64>().ok()),
-        })
-    })();
-    match result {
-        Ok(head) => Ok((request, head)),
-        Err(e) => {
-            watchdog.release(api.close);
-            Err(e)
-        }
+        resp.dispose();
+        return Ok(Some(body));
     }
 }
 
@@ -1212,67 +734,119 @@ mod system_proxy {
     }
 }
 
-/// HTTP/1.1 over a plain socket and Schannel, for the one request shape
-/// WinHTTP refuses to send: a **loopback** target through a proxy. WinHTTP
-/// always goes direct to 127.0.0.0/8, `localhost` and `[::1]`, with no
-/// option or bypass token to stop it (every option 1..199 and the
-/// `<-loopback>`, `<-local>`, `-<loopback>` tokens were tried on the wire),
-/// while .NET 6 sends such requests to the proxy like any other.
+/// The download engine: HTTP/1.1 over Winsock and Schannel, as .NET 6's
+/// `SocketsHttpHandler` + `SslStream` do it on Windows (the original
+/// `Download` ran on exactly that). Every request goes through here; WinHTTP
+/// is only used for what .NET itself uses it for (IE / auto-detect / PAC
+/// proxy resolution, `system_proxy`).
 ///
-/// This follows what `SocketsHttpHandler` puts on the wire (captured from
-/// the original `Download` on .NET 6.0.7):
+/// Ported from dotnet/runtime `release/6.0` (`HttpConnection`,
+/// `HttpConnectionPool`, `ChunkedEncodingReadStream`,
+/// `ContentLengthReadStream`, `AuthenticationHelper(.Digest, .NtAuth)`,
+/// `SslStreamPal.Windows`, `SecureChannel`, `ConnectHelper`):
 ///
-/// * HTTP target: `GET http://host[:port]/path HTTP/1.1`, `Host: host[:port]`,
-///   nothing else, to the proxy.
-/// * HTTPS target: `CONNECT idnhost:port HTTP/1.1`, `Host: idnhost:port`
-///   (the IPv6 `IdnHost` has no brackets), then TLS through the tunnel with
-///   the host as the TLS target name, then `GET /path` with `Host`.
-/// * Proxy authentication on 407 with the environment credential: Negotiate,
-///   NTLM (SSPI), Digest (`AuthenticationHelper.Digest`), Basic, in that
-///   order; Digest retried once on `stale=true`.
-/// * Timeouts by phase as `http_get` reports them; socket errors as the OS
-///   text plus ` (host:port)`; TLS failures as .NET's message.
-mod raw {
-    use super::proxy::{Credential, ProxyUri, Target};
+/// * Requests are `GET /path HTTP/1.1` + `Host`, nothing else; through an
+///   HTTP proxy the absolute URI; HTTPS through a proxy is `CONNECT
+///   idnhost:port` + `Host`, then TLS in the tunnel.
+/// * TLS: `SCH_CREDENTIALS` with `SCH_CRED_MANUAL_CRED_VALIDATION |
+///   SCH_CRED_NO_DEFAULT_CREDS | SCH_SEND_AUX_RECORD | SCH_USE_STRONG_CRYPTO`,
+///   system protocols, no ALPN, the host as target name (no SNI for IPs);
+///   the certificate validated after the handshake (chain for server auth,
+///   no revocation check, SSL policy for the name), a failure answered with
+///   SslStream's fatal alert.
+/// * Connections are pooled per (kind, endpoint) for one minute idle; a
+///   pooled connection that is readable is discarded; a response is drained
+///   (up to 1 MiB, 2 s) before its connection goes back; a request that gets
+///   EOF before any response byte is retried, up to 3 times.
+/// * Response parsing, limits (64 KiB of headers), framing and every error
+///   text follow `HttpConnection`.
+/// * Proxy authentication on 407: Negotiate, NTLM (SSPI, on the same
+///   connection), Digest, Basic.
+mod engine {
+    use super::proxy::{Credential, HostKind, ProxyUri, Target};
     use super::{system_message, wide, win, HopError, HttpError};
     use core::ffi::c_void;
     use core::ptr;
-    use std::io;
-    use std::time::Instant;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
 
     const SSL_FAILED: &str = "The SSL connection could not be established, see inner exception.";
     const PREMATURE: &str = "The response ended prematurely.";
+    const SEND_ERROR: &str = "An error occurred while sending the request.";
+    /// `HttpHandlerDefaults.DefaultMaxResponseHeadersLength` (64 KiB).
+    const MAX_HEADERS: i64 = 64 * 1024;
+    /// `ChunkedEncodingReadStream.MaxChunkBytesAllowed`.
+    const MAX_CHUNK_LINE: i64 = 16 * 1024;
+    /// `HttpConnection.InitialReadBufferSize`.
+    const READ_BUFFER_SIZE: usize = 4096;
+    /// `HttpConnectionPool.MaxConnectionFailureRetries`.
+    const MAX_RETRIES: usize = 3;
+    /// `DefaultPooledConnectionIdleTimeout`.
+    const POOL_IDLE: Duration = Duration::from_secs(60);
+    /// `DefaultMaxResponseDrainSize` / `DefaultResponseDrainTimeout`.
+    const DRAIN_MAX: u64 = 1024 * 1024;
+    const DRAIN_TIME: Duration = Duration::from_secs(2);
 
-    /// Where the request is, to classify a timeout as `http_get` does.
+    /// Where a request is, to classify a timeout as .NET 6.0.7 reports it.
     #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Phase {
+    pub(super) enum Phase {
         /// TCP connect, proxy CONNECT, TLS handshake: "A task was canceled."
         Connecting,
-        /// Request sent, waiting for the response head.
+        /// Request written, waiting for the response head.
         Waiting,
-        /// Reading the body.
-        Body,
-    }
-
-    fn fail(error: HttpError) -> HopError {
-        HopError { error, connect_failure: false }
     }
 
     fn timeout_for(phase: Phase) -> HttpError {
         match phase {
             Phase::Connecting => HttpError::ConnectTimeout,
             Phase::Waiting => HttpError::Timeout,
-            Phase::Body => HttpError::Canceled,
         }
     }
 
-    /// Remaining time, or the phase's timeout error.
-    fn left(deadline: Instant, phase: Phase) -> Result<std::time::Duration, HttpError> {
-        deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| timeout_for(phase))
+    /// A failure below HTTP, as the .NET exception it would be.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Fault {
+        /// `IOException` with this message.
+        Io(String),
+        /// The transport returned 0 bytes.
+        Eof,
+        /// `HttpRequestException` with this message.
+        Http(String),
+        /// The deadline passed.
+        Timeout,
+        /// The TLS handshake failed.
+        Tls,
     }
 
-    fn is_timeout(e: &io::Error) -> bool {
-        matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+    fn plain(error: HttpError) -> HopError {
+        HopError { error, connect_failure: false }
+    }
+
+    /// The error of the request phase (`HttpConnection.SendAsyncCore` +
+    /// `MapSendException`): an `IOException` becomes "An error occurred
+    /// while sending the request."; `HttpRequestException`s keep their text.
+    fn send_phase(f: Fault, phase: Phase) -> HttpError {
+        match f {
+            Fault::Io(_) | Fault::Eof => HttpError::Transport(SEND_ERROR.into()),
+            Fault::Http(m) => HttpError::Transport(m),
+            Fault::Timeout => timeout_for(phase),
+            Fault::Tls => HttpError::Transport(SSL_FAILED.into()),
+        }
+    }
+
+    /// `Encoding.ASCII.GetString`: bytes above 0x7F become `?`.
+    fn ascii(b: &[u8]) -> String {
+        b.iter().map(|&c| if c < 0x80 { c as char } else { '?' }).collect()
+    }
+
+    /// `BitConverter.ToString`: `7A-7A`.
+    fn bitconverter(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02X}")).collect::<Vec<_>>().join("-")
+    }
+
+    /// ISO-8859-1 decode (`HttpRuleParser.DefaultHttpEncoding`).
+    fn latin1(b: &[u8]) -> String {
+        b.iter().map(|&c| c as char).collect()
     }
 
     // -----------------------------------------------------------------------
@@ -1591,6 +1165,7 @@ mod raw {
         send: unsafe extern "system" fn(Socket, *const u8, i32, i32) -> i32,
         recv: unsafe extern "system" fn(Socket, *mut u8, i32, i32) -> i32,
         closesocket: unsafe extern "system" fn(Socket) -> i32,
+        shutdown: unsafe extern "system" fn(Socket, i32) -> i32,
         last_error: unsafe extern "system" fn() -> i32,
     }
 
@@ -1611,6 +1186,7 @@ mod raw {
                 send: bind!(m, "send", unsafe extern "system" fn(Socket, *const u8, i32, i32) -> i32),
                 recv: bind!(m, "recv", unsafe extern "system" fn(Socket, *mut u8, i32, i32) -> i32),
                 closesocket: bind!(m, "closesocket", unsafe extern "system" fn(Socket) -> i32),
+                shutdown: bind!(m, "shutdown", unsafe extern "system" fn(Socket, i32) -> i32),
                 last_error: bind!(m, "WSAGetLastError", unsafe extern "system" fn() -> i32),
             };
             let mut data = [0u8; 512];
@@ -1627,64 +1203,107 @@ mod raw {
     const SO_SNDTIMEO: i32 = 0x1005;
     const SO_RCVTIMEO: i32 = 0x1006;
     const TCP_NODELAY: i32 = 1;
+    const SD_BOTH: i32 = 2;
     const FIONBIO: i32 = 0x8004_667Eu32 as i32;
     const WSAEWOULDBLOCK: i32 = 10035;
     const WSAETIMEDOUT: i32 = 10060;
     const WSAHOST_NOT_FOUND: u32 = 11001;
+    const AI_CANONNAME: i32 = 0x2;
 
-    /// A connected TCP socket with the reads and writes `raw` needs. Errors
-    /// are `io::Error`s of the Winsock codes (10060 is `TimedOut`).
+    /// A connected TCP socket (`Socket` with `NoDelay = true`).
     struct Sock {
         s: Socket,
         w: &'static Ws2,
     }
 
     impl Drop for Sock {
+        /// `NetworkStream.Dispose`: `Shutdown(SocketShutdown.Both)`, then
+        /// `Close()`; what was sent last (a TLS alert) leaves before the FIN.
         fn drop(&mut self) {
             // SAFETY: the socket was opened by `connect` and is closed once.
-            unsafe { (self.w.closesocket)(self.s) };
+            unsafe {
+                (self.w.shutdown)(self.s, SD_BOTH);
+                (self.w.closesocket)(self.s);
+            }
         }
     }
 
     enum ConnectError {
-        /// The phase deadline passed.
+        /// The deadline passed.
         Timeout,
         /// Name resolution or every address failed: the Winsock code.
         Failed(u32),
     }
 
+    /// One resolved address: family and the `sockaddr` bytes.
+    type Address = (i32, Vec<u8>);
+
     impl Sock {
-        fn last(&self) -> io::Error {
-            // SAFETY: no preconditions.
-            io::Error::from_raw_os_error(unsafe { (self.w.last_error)() })
+        /// `Dns.GetHostAddressesAsync(host)` with the request's deadline: the
+        /// lookup runs on a helper thread so a stalled resolver cannot
+        /// outlive the 15 s budget (.NET cancels it with the token).
+        fn resolve(host: &str, port: u16, deadline: Instant, canonical: bool) -> Result<(Vec<Address>, Option<String>), ConnectError> {
+            let w = ws2().ok_or(ConnectError::Failed(WSAHOST_NOT_FOUND))?;
+            let (host, service) = (host.to_string(), port.to_string());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let node = wide(&host);
+                let svc = wide(&service);
+                let hints = AddrInfoW {
+                    flags: if canonical { AI_CANONNAME } else { 0 },
+                    family: 0,
+                    socktype: SOCK_STREAM,
+                    protocol: IPPROTO_TCP,
+                    addrlen: 0,
+                    canonname: ptr::null_mut(),
+                    addr: ptr::null_mut(),
+                    next: ptr::null_mut(),
+                };
+                let mut list: *mut AddrInfoW = ptr::null_mut();
+                // SAFETY: strings are NUL-terminated; `list` receives the result.
+                let r = unsafe { (w.getaddrinfo)(node.as_ptr(), svc.as_ptr(), &hints, &mut list) };
+                if r != 0 {
+                    let _ = tx.send(Err(r as u32));
+                    return;
+                }
+                let mut out = Vec::new();
+                let mut name = None;
+                let mut ai = list;
+                while !ai.is_null() {
+                    // SAFETY: `ai` walks the list GetAddrInfoW returned.
+                    let info = unsafe { &*ai };
+                    if name.is_none() && !info.canonname.is_null() {
+                        // SAFETY: a NUL-terminated name owned by the list.
+                        name = Some(unsafe { win::wide_ptr_to_string(info.canonname) });
+                    }
+                    // SAFETY: `addr` points to `addrlen` bytes of the entry.
+                    out.push((info.family, unsafe { core::slice::from_raw_parts(info.addr as *const u8, info.addrlen) }.to_vec()));
+                    ai = info.next;
+                }
+                // SAFETY: frees the list from GetAddrInfoW.
+                unsafe { (w.freeaddrinfo)(list) };
+                let _ = tx.send(Ok((out, name)));
+            });
+            let remain = deadline.checked_duration_since(Instant::now()).unwrap_or_default();
+            match rx.recv_timeout(remain) {
+                Ok(Ok(r)) => Ok(r),
+                Ok(Err(code)) => Err(ConnectError::Failed(code)),
+                Err(_) => Err(ConnectError::Timeout),
+            }
         }
 
-        /// `Socket.ConnectAsync(DnsEndPoint)`: resolve, then each address in
-        /// turn within the deadline; the last failure is reported.
+        /// `Socket.ConnectAsync(DnsEndPoint)`: each resolved address in
+        /// order within the deadline; the last failure is reported.
         fn connect(host: &str, port: u16, deadline: Instant) -> Result<Sock, ConnectError> {
             let w = ws2().ok_or(ConnectError::Failed(WSAHOST_NOT_FOUND))?;
-            let node = wide(host);
-            let service = wide(&port.to_string());
-            let hints = AddrInfoW { flags: 0, family: 0, socktype: SOCK_STREAM, protocol: IPPROTO_TCP, addrlen: 0, canonname: ptr::null_mut(), addr: ptr::null_mut(), next: ptr::null_mut() };
-            let mut list: *mut AddrInfoW = ptr::null_mut();
-            // SAFETY: strings are NUL-terminated; `list` receives the result.
-            let r = unsafe { (w.getaddrinfo)(node.as_ptr(), service.as_ptr(), &hints, &mut list) };
-            if r != 0 {
-                return Err(ConnectError::Failed(r as u32));
-            }
+            let (addrs, _) = Sock::resolve(host, port, deadline, false)?;
             let mut last = 10061u32;
-            let mut ai = list;
-            let mut result = Err(ConnectError::Failed(last));
-            while !ai.is_null() {
-                // SAFETY: `ai` walks the list GetAddrInfoW returned.
-                let info = unsafe { &*ai };
-                ai = info.next;
+            for (family, addr) in addrs {
                 let Some(remain) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
-                    result = Err(ConnectError::Timeout);
-                    break;
+                    return Err(ConnectError::Timeout);
                 };
                 // SAFETY: plain arguments.
-                let s = unsafe { (w.socket)(info.family, SOCK_STREAM, IPPROTO_TCP) };
+                let s = unsafe { (w.socket)(family, SOCK_STREAM, IPPROTO_TCP) };
                 if s == INVALID_SOCKET {
                     continue;
                 }
@@ -1692,13 +1311,12 @@ mod raw {
                 let mut on = 1u32;
                 // SAFETY: non-blocking connect, waited with select below.
                 unsafe { (w.ioctlsocket)(s, FIONBIO, &mut on) };
-                // SAFETY: `addr`/`addrlen` come from GetAddrInfoW.
-                let c = unsafe { (w.connect)(s, info.addr, info.addrlen as i32) };
+                // SAFETY: `addr` holds a sockaddr of its length.
+                let c = unsafe { (w.connect)(s, addr.as_ptr().cast(), addr.len() as i32) };
                 // SAFETY: no preconditions.
                 let code = if c == 0 { 0 } else { unsafe { (w.last_error)() } };
                 if c != 0 && code != WSAEWOULDBLOCK {
                     last = code as u32;
-                    result = Err(ConnectError::Failed(last));
                     continue;
                 }
                 if c != 0 {
@@ -1708,8 +1326,7 @@ mod raw {
                     // SAFETY: both sets hold the one socket; `tv` is valid.
                     let n = unsafe { (w.select)(0, ptr::null_mut(), &mut wfds, &mut efds, &tv) };
                     if n == 0 {
-                        result = Err(ConnectError::Timeout);
-                        break;
+                        return Err(ConnectError::Timeout);
                     }
                     if efds.count > 0 || n < 0 {
                         let mut err = 0i32;
@@ -1717,7 +1334,6 @@ mod raw {
                         // SAFETY: SO_ERROR into an int.
                         unsafe { (w.getsockopt)(s, SOL_SOCKET, SO_ERROR, (&mut err as *mut i32).cast(), &mut len) };
                         last = if err != 0 { err as u32 } else { 10061 };
-                        result = Err(ConnectError::Failed(last));
                         continue;
                     }
                 }
@@ -1728,50 +1344,66 @@ mod raw {
                     (w.ioctlsocket)(s, FIONBIO, &mut off);
                     (w.setsockopt)(s, IPPROTO_TCP, TCP_NODELAY, (&one as *const i32).cast(), 4);
                 }
-                result = Ok(sock);
-                break;
+                return Ok(sock);
             }
-            // SAFETY: frees the list from GetAddrInfoW.
-            unsafe { (w.freeaddrinfo)(list) };
-            result
+            Err(ConnectError::Failed(last))
         }
 
-        fn timeout(&self, opt: i32, d: Option<std::time::Duration>) -> io::Result<()> {
-            let ms: u32 = d.map_or(0, |d| d.as_millis().clamp(1, u32::MAX as u128) as u32);
+        fn set_timeout(&self, opt: i32, deadline: Instant) -> Result<(), Fault> {
+            let remain = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or(Fault::Timeout)?;
+            let ms: u32 = remain.as_millis().clamp(1, u32::MAX as u128) as u32;
             // SAFETY: a DWORD option value.
             unsafe { (self.w.setsockopt)(self.s, SOL_SOCKET, opt, (&ms as *const u32).cast(), 4) };
             Ok(())
         }
 
-        fn set_read_timeout(&mut self, d: Option<std::time::Duration>) -> io::Result<()> {
-            self.timeout(SO_RCVTIMEO, d)
+        fn code(&self) -> i32 {
+            // SAFETY: no preconditions.
+            unsafe { (self.w.last_error)() }
         }
 
-        fn set_write_timeout(&mut self, d: Option<std::time::Duration>) -> io::Result<()> {
-            self.timeout(SO_SNDTIMEO, d)
-        }
-
-        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        /// `NetworkStream.Read`: `Fault::Eof` for 0 bytes, the .NET
+        /// `IOException` text for an error.
+        fn recv(&mut self, buf: &mut [u8], deadline: Instant) -> Result<usize, Fault> {
+            self.set_timeout(SO_RCVTIMEO, deadline)?;
             // SAFETY: `buf` is writable for its length.
             let n = unsafe { (self.w.recv)(self.s, buf.as_mut_ptr(), buf.len().min(i32::MAX as usize) as i32, 0) };
-            if n < 0 { Err(self.last()) } else { Ok(n as usize) }
+            match n {
+                0 => Err(Fault::Eof),
+                n if n > 0 => Ok(n as usize),
+                _ => match self.code() {
+                    WSAETIMEDOUT => Err(Fault::Timeout),
+                    c => Err(Fault::Io(format!("Unable to read data from the transport connection: {}.", system_message(c as u32)))),
+                },
+            }
         }
 
-        fn write_all(&mut self, mut data: &[u8]) -> io::Result<()> {
+        /// `NetworkStream.Write` of all of `data`.
+        fn send_all(&mut self, mut data: &[u8], deadline: Instant) -> Result<(), Fault> {
+            self.set_timeout(SO_SNDTIMEO, deadline)?;
             while !data.is_empty() {
                 // SAFETY: `data` is readable for its length.
                 let n = unsafe { (self.w.send)(self.s, data.as_ptr(), data.len().min(i32::MAX as usize) as i32, 0) };
                 if n <= 0 {
-                    return Err(self.last());
+                    return match self.code() {
+                        WSAETIMEDOUT => Err(Fault::Timeout),
+                        c => Err(Fault::Io(format!("Unable to write data to the transport connection: {}.", system_message(c as u32)))),
+                    };
                 }
                 data = &data[n as usize..];
             }
             Ok(())
         }
-    }
 
-    // `WSAETIMEDOUT` maps to `io::ErrorKind::TimedOut`.
-    const _: i32 = WSAETIMEDOUT;
+        /// `Socket.Poll(0, SelectMode.SelectRead)`.
+        fn readable_now(&self) -> bool {
+            let mut rfds = FdSet { count: 1, sockets: [self.s] };
+            let tv = TimeVal { sec: 0, usec: 0 };
+            // SAFETY: the set holds the one socket; `tv` is valid.
+            let n = unsafe { (self.w.select)(0, &mut rfds, ptr::null_mut(), ptr::null_mut(), &tv) };
+            n != 0
+        }
+    }
 
     type CertGetChainFn = unsafe extern "system" fn(
         *mut c_void,
@@ -1835,20 +1467,19 @@ mod raw {
             unsafe { (c.free_chain)(chain) }
         }
     }
-
     const SECPKG_CRED_OUTBOUND: u32 = 2;
     const SCH_CREDENTIALS_VERSION: u32 = 5;
     const SCH_CRED_NO_DEFAULT_CREDS: u32 = 0x10;
     const SCH_USE_STRONG_CRYPTO: u32 = 0x0040_0000;
     const SCH_CRED_MANUAL_CRED_VALIDATION: u32 = 0x8;
+    const SCH_SEND_AUX_RECORD: u32 = 0x0020_0000;
+    const ISC_REQ_MANUAL_CRED_VALIDATION: u32 = 0x0008_0000;
     const SECPKG_ATTR_REMOTE_CERT_CONTEXT: u32 = 0x53;
     const ISC_REQ_REPLAY_DETECT: u32 = 0x4;
     const ISC_REQ_SEQUENCE_DETECT: u32 = 0x8;
     const ISC_REQ_CONFIDENTIALITY: u32 = 0x10;
     const ISC_REQ_ALLOCATE_MEMORY: u32 = 0x100;
     const ISC_REQ_CONNECTION: u32 = 0x800;
-    const ISC_REQ_EXTENDED_ERROR: u32 = 0x4000;
-    const ISC_REQ_STREAM: u32 = 0x8000;
     const SEC_E_OK: i32 = 0;
     const SEC_I_CONTINUE_NEEDED: i32 = 0x0009_0312;
     const SEC_I_COMPLETE_NEEDED: i32 = 0x0009_0313;
@@ -1884,7 +1515,8 @@ mod raw {
         v
     }
 
-    /// A Schannel client session over a TCP stream.
+
+    /// A Schannel client session (`SslStream`).
     struct Tls {
         cred: SecHandle,
         ctx: SecHandle,
@@ -1893,59 +1525,74 @@ mod raw {
         enc: Vec<u8>,
         /// Decrypted plaintext not yet returned.
         plain: Vec<u8>,
+        /// close_notify received.
         eof: bool,
     }
 
     impl Drop for Tls {
         fn drop(&mut self) {
-            // SAFETY: both handles were created by this session and are
-            // released once.
-            unsafe {
-                DeleteSecurityContext(&mut self.ctx);
-                FreeCredentialsHandle(&mut self.cred);
-            }
+            // SAFETY: the context was created by this session and is deleted
+            // once; the credential handle is the shared cached one.
+            unsafe { DeleteSecurityContext(&mut self.ctx) };
         }
     }
 
+    /// `SslSessionsCache`: SslStream reuses one credential handle for equal
+    /// settings, so Schannel can resume sessions across connections. The
+    /// handle lives for the process.
+    fn client_credentials() -> Option<SecHandle> {
+        static CRED: Mutex<Option<SecHandle>> = Mutex::new(None);
+        let mut slot = CRED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(c) = *slot {
+            return Some(c);
+        }
+        let mut creds = SchCredentials {
+            version: SCH_CREDENTIALS_VERSION,
+            cred_format: 0,
+            creds: 0,
+            pa_cred: ptr::null_mut(),
+            root_store: ptr::null_mut(),
+            mappers: 0,
+            aph_mappers: ptr::null_mut(),
+            session_lifespan: 0,
+            flags: SCH_CRED_MANUAL_CRED_VALIDATION | SCH_CRED_NO_DEFAULT_CREDS | SCH_SEND_AUX_RECORD | SCH_USE_STRONG_CRYPTO,
+            tls_parameters: 0,
+            p_tls_parameters: ptr::null_mut(),
+        };
+        let package = wide("Microsoft Unified Security Protocol Provider");
+        let mut cred = SecHandle { lower: 0, upper: 0 };
+        let mut expiry = 0i64;
+        // SAFETY: every pointer is valid for the call; `creds` is a
+        // SCH_CREDENTIALS of version 5.
+        let r = unsafe {
+            AcquireCredentialsHandleW(
+                ptr::null(),
+                package.as_ptr(),
+                SECPKG_CRED_OUTBOUND,
+                ptr::null_mut(),
+                (&mut creds as *mut SchCredentials).cast(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                &mut cred,
+                &mut expiry,
+            )
+        };
+        (r == SEC_E_OK).then(|| {
+            *slot = Some(cred);
+            cred
+        })
+    }
+
+    /// `SslStreamPal.RequiredFlags | InitManualCredValidation`.
+    const CLIENT_FLAGS: u32 = ISC_REQ_REPLAY_DETECT | ISC_REQ_SEQUENCE_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_MANUAL_CRED_VALIDATION;
+
     impl Tls {
-        /// `SslStream.AuthenticateAsClient(targetHost)`. Errors are the TLS
-        /// failure (or the phase's timeout / socket error as `HttpError`).
-        fn handshake(sock: &mut Sock, target: &str, deadline: Instant) -> Result<Tls, HttpError> {
-            let mut creds = SchCredentials {
-                version: SCH_CREDENTIALS_VERSION,
-                cred_format: 0,
-                creds: 0,
-                pa_cred: ptr::null_mut(),
-                root_store: ptr::null_mut(),
-                mappers: 0,
-                aph_mappers: ptr::null_mut(),
-                session_lifespan: 0,
-                // Validation after the handshake, as SslStream does it.
-                flags: SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO,
-                tls_parameters: 0,
-                p_tls_parameters: ptr::null_mut(),
-            };
-            let package = wide("Microsoft Unified Security Protocol Provider");
-            let mut cred = SecHandle { lower: 0, upper: 0 };
+        /// `SslStream.AuthenticateAsClientAsync(targetHost)` as
+        /// `ConnectHelper.EstablishSslConnectionAsync` runs it: any failure
+        /// but the deadline is `Fault::Tls`.
+        fn handshake(sock: &mut Sock, target: &str, deadline: Instant) -> Result<Tls, Fault> {
+            let cred = client_credentials().ok_or(Fault::Tls)?;
             let mut expiry = 0i64;
-            // SAFETY: every pointer is valid for the call; `creds` is a
-            // SCH_CREDENTIALS of version 5.
-            let r = unsafe {
-                AcquireCredentialsHandleW(
-                    ptr::null(),
-                    package.as_ptr(),
-                    SECPKG_CRED_OUTBOUND,
-                    ptr::null_mut(),
-                    (&mut creds as *mut SchCredentials).cast(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut cred,
-                    &mut expiry,
-                )
-            };
-            if r != SEC_E_OK {
-                return Err(HttpError::Transport(SSL_FAILED.into()));
-            }
             let mut tls = Tls {
                 cred,
                 ctx: SecHandle { lower: 0, upper: 0 },
@@ -1955,9 +1602,19 @@ mod raw {
                 eof: false,
             };
             let name = wide(target);
-            let req = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_EXTENDED_ERROR;
             let mut first = true;
             let mut input: Vec<u8> = Vec::new();
+            let more = |sock: &mut Sock, input: &mut Vec<u8>| -> Result<(), Fault> {
+                let mut chunk = [0u8; 16 * 1024];
+                match sock.recv(&mut chunk, deadline) {
+                    Ok(n) => {
+                        input.extend_from_slice(&chunk[..n]);
+                        Ok(())
+                    }
+                    Err(Fault::Timeout) => Err(Fault::Timeout),
+                    Err(_) => Err(Fault::Tls),
+                }
+            };
             loop {
                 let mut in_bufs = [
                     SecBuffer { cb: input.len() as u32, kind: SECBUFFER_TOKEN, pv: input.as_mut_ptr().cast() },
@@ -1975,10 +1632,10 @@ mod raw {
                         &mut tls.cred,
                         ctx_in,
                         name.as_ptr(),
-                        req,
+                        CLIENT_FLAGS,
                         0,
-                        0,
-                        if first { ptr::null_mut() } else { &mut in_desc },
+                        0x10, // SECURITY_NATIVE_DREP
+                        &mut in_desc,
                         0,
                         &mut tls.ctx,
                         &mut out_desc,
@@ -1989,7 +1646,11 @@ mod raw {
                 first = false;
                 let token = take_token(&mut out_bufs[0]);
                 if !token.is_empty() {
-                    write_all(sock, &token, deadline, Phase::Connecting)?;
+                    match sock.send_all(&token, deadline) {
+                        Ok(()) => {}
+                        Err(Fault::Timeout) => return Err(Fault::Timeout),
+                        Err(_) => return Err(Fault::Tls),
+                    }
                 }
                 match status {
                     SEC_E_OK => {
@@ -1997,25 +1658,23 @@ mod raw {
                         // SAFETY: `sizes` is a SecPkgContext_StreamSizes.
                         let r = unsafe { QueryContextAttributesW(&mut tls.ctx, SECPKG_ATTR_STREAM_SIZES, (&mut tls.sizes as *mut StreamSizes).cast()) };
                         if r != SEC_E_OK {
-                            return Err(HttpError::Transport(SSL_FAILED.into()));
+                            return Err(Fault::Tls);
                         }
                         if let Err(alert) = tls.server_certificate(target) {
                             tls.send_alert(sock, target, alert, deadline);
-                            return Err(HttpError::Transport(SSL_FAILED.into()));
+                            return Err(Fault::Tls);
                         }
                         return Ok(tls);
                     }
                     SEC_I_CONTINUE_NEEDED => {
                         input = if in_bufs[1].kind == SECBUFFER_EXTRA { input[input.len() - in_bufs[1].cb as usize..].to_vec() } else { Vec::new() };
                         if input.is_empty() {
-                            read_more(sock, &mut input, deadline, Phase::Connecting)?;
+                            more(sock, &mut input)?;
                         }
                     }
-                    SEC_E_INCOMPLETE_MESSAGE => {
-                        read_more(sock, &mut input, deadline, Phase::Connecting)?;
-                    }
+                    SEC_E_INCOMPLETE_MESSAGE => more(sock, &mut input)?,
                     SEC_I_INCOMPLETE_CREDENTIALS => {}
-                    _ => return Err(HttpError::Transport(SSL_FAILED.into())),
+                    _ => return Err(Fault::Tls),
                 }
             }
         }
@@ -2104,18 +1763,18 @@ mod raw {
             let mut out_bufs = [SecBuffer { cb: 0, kind: SECBUFFER_TOKEN, pv: ptr::null_mut() }];
             let mut out_desc = SecBufferDesc { version: 0, count: 1, buffers: out_bufs.as_mut_ptr() };
             let (mut attrs, mut expiry) = (0u32, 0i64);
-            let req = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_EXTENDED_ERROR;
             // SAFETY: handles and buffers are valid; SSPI allocates the alert.
             unsafe {
-                InitializeSecurityContextW(&mut self.cred, &mut self.ctx, name.as_ptr(), req, 0, 0, ptr::null_mut(), 0, &mut self.ctx, &mut out_desc, &mut attrs, &mut expiry)
+                InitializeSecurityContextW(&mut self.cred, &mut self.ctx, name.as_ptr(), CLIENT_FLAGS, 0, 0x10, ptr::null_mut(), 0, &mut self.ctx, &mut out_desc, &mut attrs, &mut expiry)
             };
             let bytes = take_token(&mut out_bufs[0]);
             if !bytes.is_empty() {
-                let _ = write_all(sock, &bytes, deadline, Phase::Connecting);
+                let _ = sock.send_all(&bytes, deadline);
             }
         }
 
-        fn encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, HttpError> {
+
+        fn encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, Fault> {
             let mut out = Vec::new();
             for part in data.chunks(self.sizes.max_message.max(1) as usize) {
                 let (h, t) = (self.sizes.header as usize, self.sizes.trailer as usize);
@@ -2134,7 +1793,7 @@ mod raw {
                 let mut desc = SecBufferDesc { version: 0, count: 4, buffers: bufs.as_mut_ptr() };
                 // SAFETY: the context is established; `desc` describes `buf`.
                 if unsafe { EncryptMessage(&mut self.ctx, 0, &mut desc, 0) } != SEC_E_OK {
-                    return Err(HttpError::Transport(SSL_FAILED.into()));
+                    return Err(Fault::Io("The encryption operation failed, see inner exception.".into()));
                 }
                 let total = (bufs[0].cb + bufs[1].cb + bufs[2].cb) as usize;
                 out.extend_from_slice(&buf[..total]);
@@ -2143,8 +1802,8 @@ mod raw {
         }
 
         /// Decrypts what `enc` holds; `Ok(false)` when more ciphertext is
-        /// needed.
-        fn decrypt(&mut self, sock: &mut Sock, deadline: Instant, phase: Phase) -> Result<bool, HttpError> {
+        /// needed (`SslStream` read loop).
+        fn decrypt(&mut self, sock: &mut Sock, deadline: Instant) -> Result<bool, Fault> {
             if self.enc.is_empty() {
                 return Ok(false);
             }
@@ -2180,132 +1839,128 @@ mod raw {
                 }
                 SEC_I_RENEGOTIATE => {
                     // TLS 1.3 post-handshake message (session ticket): hand
-                    // it back to the context.
+                    // it back to the context, as SslStream does.
                     let mut input = core::mem::take(&mut self.enc);
                     let mut in_bufs = [SecBuffer { cb: input.len() as u32, kind: SECBUFFER_TOKEN, pv: input.as_mut_ptr().cast() }, empty_buffer()];
                     let mut in_desc = SecBufferDesc { version: 0, count: 2, buffers: in_bufs.as_mut_ptr() };
                     let mut out_bufs = [SecBuffer { cb: 0, kind: SECBUFFER_TOKEN, pv: ptr::null_mut() }];
                     let mut out_desc = SecBufferDesc { version: 0, count: 1, buffers: out_bufs.as_mut_ptr() };
                     let (mut attrs, mut expiry) = (0u32, 0i64);
-                    let req = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_EXTENDED_ERROR;
                     // SAFETY: as in the handshake.
                     let r = unsafe {
-                        InitializeSecurityContextW(&mut self.cred, &mut self.ctx, ptr::null(), req, 0, 0, &mut in_desc, 0, &mut self.ctx, &mut out_desc, &mut attrs, &mut expiry)
+                        InitializeSecurityContextW(&mut self.cred, &mut self.ctx, ptr::null(), CLIENT_FLAGS, 0, 0x10, &mut in_desc, 0, &mut self.ctx, &mut out_desc, &mut attrs, &mut expiry)
                     };
                     let token = take_token(&mut out_bufs[0]);
                     if !token.is_empty() {
-                        write_all(sock, &token, deadline, phase)?;
+                        sock.send_all(&token, deadline)?;
                     }
                     if in_bufs[1].kind == SECBUFFER_EXTRA {
                         self.enc = input[input.len() - in_bufs[1].cb as usize..].to_vec();
                     }
                     if r != SEC_E_OK && r != SEC_I_CONTINUE_NEEDED {
-                        return Err(HttpError::Transport(PREMATURE.into()));
+                        return Err(Fault::Io("The decryption operation failed, see inner exception.".into()));
                     }
                     Ok(true)
                 }
-                _ => Err(HttpError::Transport(PREMATURE.into())),
+                _ => Err(Fault::Io("The decryption operation failed, see inner exception.".into())),
             }
         }
     }
 
-    /// Reads more bytes into `buf`; EOF during the handshake is a TLS failure.
-    fn read_more(sock: &mut Sock, buf: &mut Vec<u8>, deadline: Instant, phase: Phase) -> Result<usize, HttpError> {
-        sock.set_read_timeout(Some(left(deadline, phase)?)).ok();
-        let mut chunk = [0u8; 16 * 1024];
-        match sock.read(&mut chunk) {
-            Ok(0) => Err(HttpError::Transport(if phase == Phase::Connecting { SSL_FAILED } else { PREMATURE }.into())),
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                Ok(n)
-            }
-            Err(e) if is_timeout(&e) => Err(timeout_for(phase)),
-            Err(_) => Err(HttpError::Transport(if phase == Phase::Connecting { SSL_FAILED } else { PREMATURE }.into())),
-        }
-    }
-
-    fn write_all(sock: &mut Sock, data: &[u8], deadline: Instant, phase: Phase) -> Result<(), HttpError> {
-        sock.set_write_timeout(Some(left(deadline, phase)?)).ok();
-        match sock.write_all(data) {
-            Ok(()) => Ok(()),
-            Err(e) if is_timeout(&e) => Err(timeout_for(phase)),
-            Err(_) => Err(HttpError::Transport("An error occurred while sending the request.".into())),
-        }
-    }
 
     // -----------------------------------------------------------------------
-    // Connection
+    // Connection (HttpConnection)
     // -----------------------------------------------------------------------
 
-    /// A TCP connection, optionally wrapped in TLS, with a read buffer.
-    pub struct Conn {
+    /// A TCP connection, optionally wrapped in TLS, with its read buffer.
+    pub(super) struct Conn {
         sock: Sock,
         tls: Option<Tls>,
+        /// Received bytes not yet consumed.
         buf: Vec<u8>,
+        /// `_readBuffer.Length`, grown as `FillAsync` does.
+        buffer_size: usize,
         deadline: Instant,
-        /// The socket reached EOF.
-        closed: bool,
+        idle_since: Instant,
+        /// `_connectionClose`.
+        close: bool,
     }
 
     impl Conn {
-        /// `ConnectToTcpHostAsync`: each resolved address in turn; the last
-        /// error names `host:port`.
-        fn open(host: &str, port: u16, deadline: Instant) -> Result<Conn, HopError> {
+        /// `ConnectToTcpHostAsync(host, port)`: a failure names `host:port`
+        /// and may be retried on the next proxy.
+        fn open(host: &str, port: u16, deadline: Instant) -> Result<Conn, (HopError, bool)> {
             let bare = host.trim_start_matches('[').trim_end_matches(']');
             match Sock::connect(bare, port, deadline) {
-                Ok(sock) => Ok(Conn { sock, tls: None, buf: Vec::new(), deadline, closed: false }),
-                Err(ConnectError::Timeout) => Err(fail(HttpError::ConnectTimeout)),
-                Err(ConnectError::Failed(code)) => {
-                    Err(HopError { error: HttpError::Transport(format!("{} ({bare}:{port})", system_message(code))), connect_failure: true })
-                }
+                Ok(sock) => Ok(Conn {
+                    sock,
+                    tls: None,
+                    buf: Vec::new(),
+                    buffer_size: READ_BUFFER_SIZE,
+                    deadline,
+                    idle_since: Instant::now(),
+                    close: false,
+                }),
+                Err(ConnectError::Timeout) => Err((plain(HttpError::ConnectTimeout), false)),
+                Err(ConnectError::Failed(code)) => Err((
+                    HopError { error: HttpError::Transport(format!("{} ({bare}:{port})", system_message(code))), connect_failure: true },
+                    false,
+                )),
             }
         }
 
-        fn send(&mut self, data: &[u8], phase: Phase) -> Result<(), HttpError> {
+        /// `ConnectHelper.EstablishSslConnectionAsync`.
+        fn secure(mut self, target: &str) -> Result<Conn, (HopError, bool)> {
+            // Nothing can arrive before our ClientHello.
+            self.buf.clear();
+            match Tls::handshake(&mut self.sock, target, self.deadline) {
+                Ok(tls) => {
+                    self.tls = Some(tls);
+                    Ok(self)
+                }
+                Err(Fault::Timeout) => Err((plain(HttpError::ConnectTimeout), false)),
+                Err(_) => Err((plain(HttpError::Transport(SSL_FAILED.into())), false)),
+            }
+        }
+
+        fn send(&mut self, data: &[u8]) -> Result<(), Fault> {
             let wire = match &mut self.tls {
                 Some(t) => t.encrypt(data)?,
                 None => data.to_vec(),
             };
-            write_all(&mut self.sock, &wire, self.deadline, phase)
+            self.sock.send_all(&wire, self.deadline)
         }
 
-        /// Fills `buf` with at least one more byte; `Ok(false)` at EOF.
-        fn fill(&mut self, phase: Phase) -> Result<bool, HttpError> {
+        /// `FillAsync`: at least one more byte in `buf`, or `Fault::Eof`.
+        fn fill(&mut self) -> Result<(), Fault> {
+            if self.buf.len() >= self.buffer_size {
+                self.buffer_size *= 2;
+            }
             match &mut self.tls {
                 None => {
-                    self.sock.set_read_timeout(Some(left(self.deadline, phase)?)).ok();
-                    let mut chunk = [0u8; 64 * 1024];
-                    match self.sock.read(&mut chunk) {
-                        Ok(0) => {
-                            self.closed = true;
-                            Ok(false)
-                        }
-                        Ok(n) => {
-                            self.buf.extend_from_slice(&chunk[..n]);
-                            Ok(true)
-                        }
-                        Err(e) if is_timeout(&e) => Err(timeout_for(phase)),
-                        Err(_) => Err(HttpError::Transport(PREMATURE.into())),
-                    }
+                    let mut chunk = vec![0u8; self.buffer_size.max(READ_BUFFER_SIZE)];
+                    let n = self.sock.recv(&mut chunk, self.deadline)?;
+                    self.buf.extend_from_slice(&chunk[..n]);
+                    Ok(())
                 }
                 Some(tls) => loop {
                     if !tls.plain.is_empty() {
                         self.buf.append(&mut tls.plain);
-                        return Ok(true);
+                        return Ok(());
                     }
                     if tls.eof {
-                        self.closed = true;
-                        return Ok(false);
+                        return Err(Fault::Eof);
                     }
-                    if tls.decrypt(&mut self.sock, self.deadline, phase)? {
+                    if tls.decrypt(&mut self.sock, self.deadline)? {
                         continue;
                     }
-                    let mut more = Vec::new();
-                    match read_more(&mut self.sock, &mut more, self.deadline, phase) {
-                        Ok(_) => tls.enc.extend_from_slice(&more),
-                        Err(HttpError::Transport(_)) => {
-                            self.closed = true;
-                            return Ok(false);
+                    let mut chunk = [0u8; 16 * 1024];
+                    match self.sock.recv(&mut chunk, self.deadline) {
+                        Ok(n) => tls.enc.extend_from_slice(&chunk[..n]),
+                        // SslStream: EOF inside a record is an IOException;
+                        // between records it is the end of the stream.
+                        Err(Fault::Eof) if !tls.enc.is_empty() => {
+                            return Err(Fault::Io("Received an unexpected EOF or 0 bytes from the transport stream.".into()));
                         }
                         Err(e) => return Err(e),
                     }
@@ -2313,194 +1968,751 @@ mod raw {
             }
         }
 
-        /// Reads one response head (skipping 1xx).
-        fn read_head(&mut self, phase: Phase) -> Result<RawHead, HttpError> {
+        /// `ReadNextResponseHeaderLineAsync` / `TryReadNextLine`: one line
+        /// without its `\n` (and a `\r` before it), folding continuation
+        /// lines when `folded`, charging `allowed` and failing past it.
+        fn read_line(&mut self, folded: bool, allowed: &mut i64, limit: i64) -> Result<Vec<u8>, Fault> {
+            let exceeded = || Fault::Http(format!("The HTTP response headers length exceeded the set limit of {limit} bytes."));
+            let mut scanned = 0usize;
             loop {
-                let end = loop {
-                    if let Some(i) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                        break i;
+                if let Some(i) = self.buf[scanned..].iter().position(|&b| b == b'\n') {
+                    let lf = scanned + i;
+                    let mut len = lf;
+                    if lf > 0 && self.buf[lf - 1] == b'\r' {
+                        len -= 1;
                     }
-                    if !self.fill(phase)? {
-                        return Err(HttpError::Transport(PREMATURE.into()));
+                    if folded && len > 0 {
+                        if lf + 1 == self.buf.len() {
+                            self.fill().map_err(|f| if f == Fault::Eof { Fault::Io(PREMATURE.into()) } else { f })?;
+                            continue;
+                        }
+                        let next = self.buf[lf + 1];
+                        if next == b' ' || next == b'\t' {
+                            if !self.buf[..lf].contains(&b':') {
+                                return Err(Fault::Http("Received an invalid folded header.".into()));
+                            }
+                            self.buf[lf] = b' ';
+                            if self.buf[lf - 1] == b'\r' {
+                                self.buf[lf - 1] = b' ';
+                            }
+                            scanned = lf + 1;
+                            continue;
+                        }
                     }
-                };
-                let text = String::from_utf8_lossy(&self.buf[..end]).into_owned();
-                self.buf.drain(..end + 4);
-                let mut lines = text.split("\r\n");
-                let status_line = lines.next().unwrap_or("");
-                let mut parts = status_line.splitn(3, ' ');
-                let version = parts.next().unwrap_or("");
-                let status: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
-                    HttpError::Transport(format!("Received an invalid status line: '{status_line}'."))
-                })?;
-                let reason = parts.next().unwrap_or("").to_string();
-                let headers: Vec<(String, String)> = lines
-                    .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
-                    .collect();
-                if (100..200).contains(&status) && status != 101 {
-                    continue;
+                    *allowed -= (lf + 1) as i64;
+                    if *allowed < 0 {
+                        return Err(exceeded());
+                    }
+                    let line = self.buf[..len].to_vec();
+                    self.buf.drain(..lf + 1);
+                    return Ok(line);
                 }
-                return Ok(RawHead { status, reason, headers, http10: version == "HTTP/1.0" });
+                scanned = self.buf.len();
+                if (scanned as i64) > *allowed {
+                    return Err(exceeded());
+                }
+                self.fill().map_err(|f| if f == Fault::Eof { Fault::Io(PREMATURE.into()) } else { f })?;
             }
+        }
+
+        /// `PrepareForReuse`: unusable when anything (data or EOF) arrived
+        /// while idle. A TLS session's handshake messages (tickets) are
+        /// consumed, as SslStream's read-ahead does, and do not count.
+        fn usable(&mut self) -> bool {
+            let probe = Instant::now() + Duration::from_millis(50);
+            while self.sock.readable_now() {
+                let Some(tls) = &mut self.tls else { return false };
+                let mut chunk = [0u8; 16 * 1024];
+                match self.sock.recv(&mut chunk, probe) {
+                    Ok(n) => tls.enc.extend_from_slice(&chunk[..n]),
+                    Err(_) => return false,
+                }
+                loop {
+                    match tls.decrypt(&mut self.sock, probe) {
+                        Ok(true) => {
+                            if !tls.plain.is_empty() || tls.eof {
+                                return false;
+                            }
+                        }
+                        Ok(false) => break,
+                        Err(_) => return false,
+                    }
+                }
+            }
+            true
         }
     }
 
-    struct RawHead {
-        status: u32,
-        reason: String,
+    // -----------------------------------------------------------------------
+    // Response head (ParseStatusLine, ParseHeaderNameValue)
+    // -----------------------------------------------------------------------
+
+    pub(super) struct Head {
+        pub status: u32,
+        pub reason: String,
         headers: Vec<(String, String)>,
-        http10: bool,
     }
 
-    impl RawHead {
+    impl Head {
         fn header(&self, name: &str) -> Option<&str> {
             self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
         }
         fn all(&self, name: &str) -> Vec<&str> {
             self.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect()
         }
+        /// A comma-separated header contains `token` (case-insensitive).
+        fn has_token(&self, name: &str, token: &str) -> bool {
+            self.all(name).iter().any(|v| v.split(',').any(|t| t.trim().split(';').next().unwrap_or("").trim().eq_ignore_ascii_case(token)))
+        }
+        /// `HttpContentHeaders.ContentLength` (Int64, `NumberStyles.None`).
         fn content_length(&self) -> Option<u64> {
-            self.header("Content-Length").and_then(|v| v.trim().parse().ok())
+            let v = self.header("Content-Length")?.trim();
+            (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())).then(|| v.parse::<i64>().ok()).flatten().map(|n| n as u64)
         }
-        fn chunked(&self) -> bool {
-            self.header("Transfer-Encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+    }
+
+    fn is_digit(b: u8) -> bool {
+        b.is_ascii_digit()
+    }
+
+    /// `ParseStatusLine`.
+    fn parse_status_line(line: &[u8]) -> Result<(u32, String), Fault> {
+        let invalid = || Fault::Http(format!("Received an invalid status line: '{}'.", ascii(line)));
+        if line.len() < 12 || line[8] != b' ' {
+            return Err(invalid());
         }
-        fn closes(&self) -> bool {
-            self.http10 || self.header("Connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"))
+        if !(line.starts_with(b"HTTP/1.") && is_digit(line[7])) {
+            return Err(invalid());
         }
+        let (a, b, c) = (line[9], line[10], line[11]);
+        if !is_digit(a) || !is_digit(b) || !is_digit(c) {
+            return Err(Fault::Http(format!("Received an invalid status code: '{}'.", ascii(&line[9..12]))));
+        }
+        let status = 100 * u32::from(a - b'0') + 10 * u32::from(b - b'0') + u32::from(c - b'0');
+        let reason = if line.len() == 12 {
+            String::new()
+        } else if line[12] == b' ' {
+            // The ReasonPhrase setter refuses CR/LF (FormatException).
+            let reason = &line[13..];
+            if reason.iter().any(|&b| b == b'\r' || b == b'\n') {
+                return Err(Fault::Http(format!("Received status phrase could not be decoded with iso-8859-1: '{}'.", ascii(reason))));
+            }
+            latin1(reason)
+        } else {
+            return Err(invalid());
+        };
+        Ok((status, reason))
+    }
+
+    /// RFC 7230 token characters (`HttpRuleParser.IsToken`).
+    fn token_char(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+    }
+
+    /// `ParseHeaderNameValue`.
+    fn parse_header(line: &[u8]) -> Result<(String, String), Fault> {
+        let invalid_line = || Fault::Http(format!("Received an invalid header line: '{}'.", ascii(line)));
+        let mut pos = 0;
+        while line[pos] != b':' && line[pos] != b' ' {
+            pos += 1;
+            if pos == line.len() {
+                return Err(invalid_line());
+            }
+        }
+        if pos == 0 {
+            return Err(Fault::Http("Received an invalid header name: ''.".into()));
+        }
+        let name = &line[..pos];
+        if !name.iter().all(|&b| token_char(b)) {
+            return Err(Fault::Http(format!("Received an invalid header name: '{}'.", ascii(name))));
+        }
+        while line[pos] == b' ' {
+            pos += 1;
+            if pos == line.len() {
+                return Err(invalid_line());
+            }
+        }
+        if line[pos] != b':' {
+            return Err(invalid_line());
+        }
+        pos += 1;
+        while pos < line.len() && (line[pos] == b' ' || line[pos] == b'\t') {
+            pos += 1;
+        }
+        let value = &line[pos..];
+        // HeaderDescriptor.GetHeaderValue: Location as UTF-8 when it is
+        // valid UTF-8, every value otherwise as ISO-8859-1.
+        let text = match core::str::from_utf8(value) {
+            Ok(v) if name.eq_ignore_ascii_case(b"Location") => v.to_string(),
+            _ => latin1(value),
+        };
+        Ok((latin1(name), text))
+    }
+
+    /// The response head of `SendAsyncCore`. `Err((fault, true))` is EOF
+    /// before any response byte, which the pool retries.
+    fn read_head(conn: &mut Conn) -> Result<Head, (Fault, bool)> {
+        if conn.buf.is_empty() {
+            match conn.fill() {
+                Ok(()) => {}
+                Err(Fault::Eof) => return Err((Fault::Eof, true)),
+                Err(f) => return Err((f, false)),
+            }
+        }
+        let mut allowed = MAX_HEADERS;
+        let mut line = conn.read_line(false, &mut allowed, MAX_HEADERS).map_err(|f| (f, false))?;
+        let (mut status, mut reason) = parse_status_line(&line).map_err(|f| (f, false))?;
+        while (100..=199).contains(&status) && status != 101 {
+            while !conn.read_line(false, &mut allowed, MAX_HEADERS).map_err(|f| (f, false))?.is_empty() {}
+            line = conn.read_line(false, &mut allowed, MAX_HEADERS).map_err(|f| (f, false))?;
+            (status, reason) = parse_status_line(&line).map_err(|f| (f, false))?;
+        }
+        let mut headers = Vec::new();
+        loop {
+            let l = conn.read_line(true, &mut allowed, MAX_HEADERS).map_err(|f| (f, false))?;
+            if l.is_empty() {
+                break;
+            }
+            headers.push(parse_header(&l).map_err(|f| (f, false))?);
+        }
+        Ok(Head { status, reason, headers })
+    }
+
+    /// `Connection: close` (6.0.7 ignores `Keep-Alive`; its timeout/max
+    /// handling came in later 6.0 servicing releases).
+    fn apply_connection_headers(conn: &mut Conn, head: &Head) {
+        if head.has_token("Connection", "close") {
+            conn.close = true;
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pool (HttpConnectionPool)
+    // -----------------------------------------------------------------------
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub(super) enum Key {
+        Http(String, u16),
+        Https(String, u16),
+        Proxy(String, u16),
+        Tunnel(String, u16, String, u16),
+        ProxyConnect(String, u16),
+    }
+
+    static POOL: Mutex<Vec<(Key, Conn)>> = Mutex::new(Vec::new());
+
+    /// An idle connection for `key` (most recently returned first), after
+    /// dropping the expired and unusable ones.
+    fn take(key: &Key) -> Option<Conn> {
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        while let Some(i) = pool.iter().rposition(|(k, _)| k == key) {
+            let (_, mut conn) = pool.remove(i);
+            if conn.idle_since.elapsed() < POOL_IDLE && conn.usable() {
+                return Some(conn);
+            }
+        }
+        None
+    }
+
+    fn give(key: Key, mut conn: Conn) {
+        if conn.close || !conn.buf.is_empty() {
+            return;
+        }
+        conn.idle_since = Instant::now();
+        let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+        pool.retain(|(_, c)| c.idle_since.elapsed() < POOL_IDLE);
+        pool.push((key, conn));
+    }
+
+    // -----------------------------------------------------------------------
+    // Response content (ContentLengthReadStream, ChunkedEncodingReadStream,
+    // ConnectionCloseReadStream)
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Chunk {
+        Header,
+        Data,
+        Terminator,
+        Trailers,
     }
 
     enum Framing {
+        /// Fully read.
+        Done,
         Length(u64),
-        Chunked { remaining: u64, done: bool },
-        UntilClose,
+        Chunked { state: Chunk, remaining: u64 },
+        Close,
+        /// CONNECT 200: the connection is now the tunnel.
+        Raw,
     }
 
-    /// A response being read through the raw connection.
-    pub struct Response {
-        conn: Conn,
+    pub(super) struct Response {
+        conn: Option<Conn>,
+        key: Key,
         framing: Framing,
+        pub status: u32,
+        pub reason: String,
+        pub location: Option<String>,
+        pub content_length: Option<u64>,
+        head: Head,
+        /// Keep the connection when the body completes (connection-bound
+        /// authentication) instead of returning it to the pool.
+        hold: bool,
     }
 
     impl Response {
-        fn new(conn: Conn, head: &RawHead, no_body: bool) -> Response {
-            let framing = if no_body {
-                Framing::Length(0)
-            } else if head.chunked() {
-                Framing::Chunked { remaining: 0, done: false }
-            } else if let Some(n) = head.content_length() {
-                Framing::Length(n)
+        fn new(conn: Conn, key: Key, head: Head, connect: bool) -> Response {
+            let content_length = head.content_length();
+            let framing = if head.status == 204 || head.status == 304 {
+                Framing::Done
+            } else if connect && head.status == 200 {
+                Framing::Raw
+            } else if let Some(n) = content_length {
+                // 6.0.7 checks Content-Length before Transfer-Encoding.
+                if n == 0 { Framing::Done } else { Framing::Length(n) }
+            } else if head.has_token("Transfer-Encoding", "chunked") {
+                Framing::Chunked { state: Chunk::Header, remaining: 0 }
             } else {
-                Framing::UntilClose
+                Framing::Close
             };
-            Response { conn, framing }
+            let location = head.header("Location").map(str::to_string);
+            let mut r = Response { conn: Some(conn), key, framing, status: head.status, reason: head.reason.clone(), location, content_length, head, hold: false };
+            if matches!(r.framing, Framing::Done) {
+                r.complete();
+            }
+            r
         }
 
-        /// The next body bytes; `Ok(0)` at the end.
+        /// `CompleteResponse`: extra bytes make the connection unusable.
+        fn complete(&mut self) {
+            self.framing = Framing::Done;
+            if self.hold {
+                if self.conn.as_ref().is_some_and(|c| !c.buf.is_empty()) {
+                    self.conn = None;
+                }
+                return;
+            }
+            if let Some(conn) = self.conn.take() {
+                give(self.key.clone(), conn);
+            }
+        }
+
+        /// The tunnel connection of a CONNECT 200.
+        fn into_conn(mut self) -> Option<Conn> {
+            self.conn.take()
+        }
+
+        /// The next body bytes, `Ok(0)` at the end; errors as the content
+        /// stream throws them (not wrapped).
         pub fn read(&mut self, out: &mut [u8]) -> Result<usize, HttpError> {
-            loop {
-                match &mut self.framing {
-                    Framing::Length(0) => return Ok(0),
-                    Framing::Length(n) => {
-                        if self.conn.buf.is_empty() && !self.conn.fill(Phase::Body)? {
-                            return Err(HttpError::Transport(format!(
-                                "The response ended prematurely, with at least {n} additional bytes expected."
-                            )));
-                        }
-                        let take = (*n as usize).min(self.conn.buf.len()).min(out.len());
-                        out[..take].copy_from_slice(&self.conn.buf[..take]);
-                        self.conn.buf.drain(..take);
-                        *n -= take as u64;
-                        return Ok(take);
-                    }
-                    Framing::UntilClose => {
-                        if self.conn.buf.is_empty() && !self.conn.fill(Phase::Body)? {
-                            return Ok(0);
-                        }
-                        let take = self.conn.buf.len().min(out.len());
-                        out[..take].copy_from_slice(&self.conn.buf[..take]);
-                        self.conn.buf.drain(..take);
-                        return Ok(take);
-                    }
-                    Framing::Chunked { done: true, .. } => return Ok(0),
-                    Framing::Chunked { remaining, done } => {
-                        if *remaining == 0 {
-                            // Chunk-size line (extensions ignored).
-                            let line_end = loop {
-                                if let Some(i) = self.conn.buf.windows(2).position(|w| w == b"\r\n") {
-                                    break i;
-                                }
-                                if !self.conn.fill(Phase::Body)? {
-                                    return Err(HttpError::Transport(PREMATURE.into()));
-                                }
-                            };
-                            let line = String::from_utf8_lossy(&self.conn.buf[..line_end]).into_owned();
-                            self.conn.buf.drain(..line_end + 2);
-                            let size = line.split(';').next().unwrap_or("").trim();
-                            let size = u64::from_str_radix(size, 16)
-                                .map_err(|_| HttpError::Transport(format!("Received chunk header length could not be parsed: '{line}'.")))?;
-                            if size == 0 {
-                                // Trailers up to the blank line.
-                                loop {
-                                    if let Some(i) = self.conn.buf.windows(2).position(|w| w == b"\r\n") {
-                                        let blank = i == 0;
-                                        self.conn.buf.drain(..i + 2);
-                                        if blank {
-                                            break;
-                                        }
-                                        continue;
-                                    }
-                                    if !self.conn.fill(Phase::Body)? {
-                                        break;
-                                    }
-                                }
-                                *done = true;
-                                return Ok(0);
-                            }
-                            *remaining = size;
-                        }
-                        if self.conn.buf.is_empty() && !self.conn.fill(Phase::Body)? {
-                            return Err(HttpError::Transport(PREMATURE.into()));
-                        }
-                        let take = (*remaining as usize).min(self.conn.buf.len()).min(out.len());
-                        out[..take].copy_from_slice(&self.conn.buf[..take]);
-                        self.conn.buf.drain(..take);
-                        *remaining -= take as u64;
-                        if *remaining == 0 {
-                            while self.conn.buf.len() < 2 {
-                                if !self.conn.fill(Phase::Body)? {
-                                    return Err(HttpError::Transport(PREMATURE.into()));
-                                }
-                            }
-                            self.conn.buf.drain(..2);
-                        }
-                        return Ok(take);
-                    }
+            match self.read_fault(out) {
+                Ok(n) => Ok(n),
+                Err(f) => {
+                    self.conn = None;
+                    self.framing = Framing::Done;
+                    Err(match f {
+                        Fault::Io(m) | Fault::Http(m) => HttpError::Transport(m),
+                        Fault::Eof => HttpError::Transport(PREMATURE.into()),
+                        Fault::Timeout => HttpError::Canceled,
+                        Fault::Tls => HttpError::Transport(SSL_FAILED.into()),
+                    })
                 }
             }
         }
 
-        /// Reads and discards the rest of the body (for a 407 retry).
-        fn drain(&mut self) -> Result<(), HttpError> {
-            let mut sink = [0u8; 16 * 1024];
-            while self.read(&mut sink)? > 0 {}
-            Ok(())
+        fn read_fault(&mut self, out: &mut [u8]) -> Result<usize, Fault> {
+            loop {
+                let Some(conn) = self.conn.as_mut() else { return Ok(0) };
+                match &mut self.framing {
+                    Framing::Done | Framing::Raw => return Ok(0),
+                    Framing::Length(n) => {
+                        if conn.buf.is_empty() {
+                            match conn.fill() {
+                                Ok(()) => {}
+                                Err(Fault::Eof) => {
+                                    return Err(Fault::Io(format!("The response ended prematurely, with at least {n} additional bytes expected.")));
+                                }
+                                Err(f) => return Err(f),
+                            }
+                        }
+                        let take = (*n as usize).min(conn.buf.len()).min(out.len());
+                        out[..take].copy_from_slice(&conn.buf[..take]);
+                        conn.buf.drain(..take);
+                        *n -= take as u64;
+                        if *n == 0 {
+                            self.complete();
+                        }
+                        return Ok(take);
+                    }
+                    Framing::Close => {
+                        if conn.buf.is_empty() {
+                            match conn.fill() {
+                                Ok(()) => {}
+                                Err(Fault::Eof) => {
+                                    self.conn = None;
+                                    self.framing = Framing::Done;
+                                    return Ok(0);
+                                }
+                                Err(f) => return Err(f),
+                            }
+                        }
+                        let take = conn.buf.len().min(out.len());
+                        out[..take].copy_from_slice(&conn.buf[..take]);
+                        conn.buf.drain(..take);
+                        return Ok(take);
+                    }
+                    Framing::Chunked { state, remaining } => match *state {
+                        Chunk::Header => {
+                            let mut allowed = MAX_CHUNK_LINE;
+                            let line = conn.read_line(false, &mut allowed, MAX_CHUNK_LINE).map_err(|f| match f {
+                                Fault::Io(m) if m == PREMATURE => Fault::Io(PREMATURE.into()),
+                                other => other,
+                            })?;
+                            // Utf8Parser.TryParse(..., 'X'): hex digits, no
+                            // sign, no prefix, fits in 64 bits.
+                            let digits = line.iter().take_while(|b| b.is_ascii_hexdigit()).count();
+                            let size = (digits > 0)
+                                .then(|| u64::from_str_radix(core::str::from_utf8(&line[..digits]).unwrap_or(""), 16).ok())
+                                .flatten()
+                                .ok_or_else(|| Fault::Io(format!("Received chunk header length could not be parsed: '{}'.", bitconverter(&line))))?;
+                            for &c in &line[digits..] {
+                                if c == b';' {
+                                    break;
+                                }
+                                if c != b' ' && c != b'\t' {
+                                    return Err(Fault::Io(format!("Received an invalid chunk extension: '{}'.", bitconverter(&line[digits..]))));
+                                }
+                            }
+                            *remaining = size;
+                            *state = if size > 0 { Chunk::Data } else { Chunk::Trailers };
+                        }
+                        Chunk::Data => {
+                            if conn.buf.is_empty() {
+                                // Direct read for large buffers (bytecount
+                                // message on EOF), else Fill.
+                                let direct = out.len() >= conn.buffer_size && *remaining >= conn.buffer_size as u64;
+                                match conn.fill() {
+                                    Ok(()) => {}
+                                    Err(Fault::Eof) if direct => {
+                                        return Err(Fault::Io(format!(
+                                            "The response ended prematurely, with at least {remaining} additional bytes expected."
+                                        )));
+                                    }
+                                    Err(Fault::Eof) => return Err(Fault::Io(PREMATURE.into())),
+                                    Err(f) => return Err(f),
+                                }
+                            }
+                            let take = (*remaining as usize).min(conn.buf.len()).min(out.len());
+                            out[..take].copy_from_slice(&conn.buf[..take]);
+                            conn.buf.drain(..take);
+                            *remaining -= take as u64;
+                            if *remaining == 0 {
+                                *state = Chunk::Terminator;
+                            }
+                            return Ok(take);
+                        }
+                        Chunk::Terminator => {
+                            let mut allowed = MAX_CHUNK_LINE;
+                            let line = conn.read_line(false, &mut allowed, MAX_CHUNK_LINE)?;
+                            if !line.is_empty() {
+                                return Err(Fault::Http(format!("Received an invalid chunk terminator: '{}'.", ascii(&line))));
+                            }
+                            *state = Chunk::Header;
+                        }
+                        Chunk::Trailers => {
+                            let mut allowed = MAX_HEADERS;
+                            loop {
+                                let line = conn.read_line(false, &mut allowed, MAX_HEADERS)?;
+                                if line.is_empty() {
+                                    break;
+                                }
+                                parse_header(&line)?;
+                            }
+                            self.complete();
+                            return Ok(0);
+                        }
+                    },
+                }
+            }
+        }
+
+        /// Response disposal: the rest of the body is drained (at most
+        /// 1 MiB, within 2 s) so the connection can go back to the pool;
+        /// otherwise it is closed.
+        pub fn dispose(mut self) {
+            let Some(conn) = self.conn.as_mut() else { return };
+            match &self.framing {
+                Framing::Done => {}
+                Framing::Close | Framing::Raw => {
+                    self.conn = None;
+                    return;
+                }
+                Framing::Length(n) if *n > DRAIN_MAX => {
+                    self.conn = None;
+                    return;
+                }
+                _ => {}
+            }
+            conn.deadline = Instant::now() + DRAIN_TIME;
+            let mut drained = 0u64;
+            let mut sink = vec![0u8; 16 * 1024];
+            while self.conn.is_some() && !matches!(self.framing, Framing::Done) {
+                match self.read_fault(&mut sink) {
+                    Ok(n) => {
+                        drained += n as u64;
+                        if drained > DRAIN_MAX {
+                            self.conn = None;
+                        }
+                    }
+                    Err(_) => self.conn = None,
+                }
+            }
         }
     }
 
     // -----------------------------------------------------------------------
-    // Proxy authentication
+    // Sending (HttpConnectionPool.SendWithVersionDetectionAndRetryAsync,
+    // AuthenticationHelper)
     // -----------------------------------------------------------------------
+
+    /// How to open a new connection for a pool.
+    type Opener<'a> = dyn FnMut() -> Result<Conn, (HopError, bool)> + 'a;
+
+    /// One request on a pooled or new connection.
+    fn request(key: &Key, open: &mut Opener<'_>, text: &str, auth: Option<&str>, deadline: Instant, connect: bool) -> Result<Response, (HopError, bool)> {
+        let mut conn = match take(key) {
+            Some(c) => c,
+            None => open()?,
+        };
+        conn.deadline = deadline;
+        let phase = if connect { Phase::Connecting } else { Phase::Waiting };
+        let mut req = String::from(text);
+        if let Some(a) = auth {
+            req.push_str(&format!("Proxy-Authorization: {a}\r\n"));
+        }
+        req.push_str("\r\n");
+        conn.send(req.as_bytes()).map_err(|f| (plain(send_phase(f, phase)), false))?;
+        let head = read_head(&mut conn).map_err(|(f, retry)| (plain(send_phase(f, phase)), retry))?;
+        apply_connection_headers(&mut conn, &head);
+        Ok(Response::new(conn, key.clone(), head, connect))
+    }
+
+    /// The pool's retry loop: EOF before any response byte is retried (3
+    /// times); the last such failure stays retryable for an outer pool.
+    fn send_with_retry(key: &Key, open: &mut Opener<'_>, text: &str, auth: Option<&str>, deadline: Instant, connect: bool) -> Result<Response, (HopError, bool)> {
+        let mut attempt = 0;
+        loop {
+            match request(key, open, text, auth, deadline, connect) {
+                Err((_, true)) if attempt < MAX_RETRIES => attempt += 1,
+                other => return other,
+            }
+        }
+    }
 
     /// The challenge data for `scheme` among the `Proxy-Authenticate` values
     /// (`TryGetChallengeDataForScheme`).
-    fn challenge<'a>(head: &'a RawHead, scheme: &str) -> Option<&'a str> {
+    fn challenge<'a>(head: &'a Head, scheme: &str) -> Option<&'a str> {
         head.all("Proxy-Authenticate").into_iter().find_map(|v| {
             let (s, rest) = match v.split_once([' ', '\t']) {
                 Some((s, r)) => (s, r.trim()),
                 None => (v, ""),
             };
             s.eq_ignore_ascii_case(scheme).then_some(rest)
+        })
+    }
+
+    /// `SendWithProxyAuthAsync` (and `SendWithNtProxyAuthAsync`): the
+    /// request, then one answer to a 407 with the proxy credential.
+    #[allow(clippy::too_many_arguments)]
+    fn with_proxy_auth(
+        key: &Key,
+        open: &mut Opener<'_>,
+        text: &str,
+        method: &str,
+        auth_uri: &str,
+        credential: Option<Credential>,
+        proxy: &ProxyUri,
+        deadline: Instant,
+        connect: bool,
+    ) -> Result<Response, (HopError, bool)> {
+        let mut resp = send_with_retry(key, open, text, None, deadline, connect)?;
+        let Some(cred) = credential else { return Ok(resp) };
+        if resp.status != 407 {
+            return Ok(resp);
+        }
+        let phase = if connect { Phase::Connecting } else { Phase::Waiting };
+        for scheme in ["Negotiate", "NTLM", "Digest", "Basic"] {
+            let Some(data) = challenge(&resp.head, scheme).map(str::to_string) else { continue };
+            match scheme {
+                "Basic" => {
+                    let token = format!("Basic {}", base64(format!("{}:{}", cred.qualified_user(), cred.password).as_bytes()));
+                    resp.dispose();
+                    resp = send_with_retry(key, open, text, Some(&token), deadline, connect)?;
+                }
+                "Digest" => {
+                    let Some(token) = digest_token(&cred, method, auth_uri, &digest_params(&data), &random_alnum()) else { break };
+                    resp.dispose();
+                    resp = send_with_retry(key, open, text, Some(&format!("Digest {token}")), deadline, connect)?;
+                    if resp.status == 407 {
+                        if let Some(again) = challenge(&resp.head, "Digest").map(digest_params) {
+                            if again.iter().any(|(k, v)| k.eq_ignore_ascii_case("stale") && v == "true") {
+                                if let Some(token) = digest_token(&cred, method, auth_uri, &again, &random_alnum()) {
+                                    resp.dispose();
+                                    resp = send_with_retry(key, open, text, Some(&format!("Digest {token}")), deadline, connect)?;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    // Connection-bound: drained and reused, or a new one when
+                    // the proxy closes it.
+                    let spn_host = if matches!(target_kind(&proxy.idn_host), HostKind::Dns) {
+                        Sock::resolve(&proxy.idn_host, proxy.port, deadline, true)
+                            .ok()
+                            .and_then(|(_, n)| n)
+                            .unwrap_or_else(|| proxy.idn_host.clone())
+                    } else {
+                        proxy.idn_host.clone()
+                    };
+                    let Some(mut nt) = NtAuth::new(scheme, &cred, &spn_host) else { continue };
+                    let mut input: Vec<u8> = if data.is_empty() { Vec::new() } else { unbase64(&data) };
+                    let mut conn = if resp.head.has_token("Connection", "close") {
+                        resp.conn = None;
+                        open()?
+                    } else {
+                        drain_keep(&mut resp).map_or_else(|| open(), Ok)?
+                    };
+                    loop {
+                        let Some(token) = nt.step(&input) else { break };
+                        if token.is_empty() {
+                            break;
+                        }
+                        conn.deadline = deadline;
+                        let mut req = String::from(text);
+                        req.push_str(&format!("Proxy-Authorization: {scheme} {}\r\n\r\n", base64(&token)));
+                        conn.send(req.as_bytes()).map_err(|f| (plain(send_phase(f, phase)), false))?;
+                        let head = read_head(&mut conn).map_err(|(f, _)| (plain(send_phase(f, phase)), false))?;
+                        apply_connection_headers(&mut conn, &head);
+                        let repeated = (head.status == 407).then(|| challenge(&head, scheme).map(str::to_string)).flatten().filter(|c| !c.is_empty());
+                        resp = Response::new(conn, key.clone(), head, connect);
+                        match repeated {
+                            Some(c) => {
+                                input = unbase64(&c);
+                                conn = match drain_keep(&mut resp) {
+                                    Some(c) => c,
+                                    None => break,
+                                };
+                            }
+                            None => break,
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        Ok(resp)
+    }
+
+    /// Drains `resp` and takes its connection back (for connection-bound
+    /// authentication), or `None` when it cannot be reused.
+    fn drain_keep(resp: &mut Response) -> Option<Conn> {
+        resp.hold = true;
+        if matches!(resp.framing, Framing::Done) && resp.conn.is_none() {
+            // Completed at construction: the connection went to the pool.
+            let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
+            let i = pool.iter().rposition(|(k, _)| *k == resp.key)?;
+            return Some(pool.remove(i).1);
+        }
+        let mut sink = vec![0u8; 16 * 1024];
+        while !matches!(resp.framing, Framing::Done | Framing::Raw | Framing::Close) {
+            match resp.read_fault(&mut sink) {
+                Ok(_) => {}
+                Err(_) => return None,
+            }
+        }
+        if matches!(resp.framing, Framing::Close) {
+            return None;
+        }
+        let conn = resp.conn.take()?;
+        (!conn.close).then_some(conn)
+    }
+
+    fn target_kind(host: &str) -> HostKind {
+        if host.parse::<std::net::Ipv4Addr>().is_ok() {
+            HostKind::IPv4
+        } else if host.trim_start_matches('[').trim_end_matches(']').parse::<std::net::Ipv6Addr>().is_ok() {
+            HostKind::IPv6
+        } else {
+            HostKind::Dns
+        }
+    }
+
+    fn authority(target: &Target) -> String {
+        let default = if target.secure { 443 } else { 80 };
+        if target.port == default { target.host.clone() } else { format!("{}:{}", target.host, target.port) }
+    }
+
+    /// One request of `http_get` for `target`, direct or through `via`.
+    pub fn send(target: &Target, via: Option<&ProxyUri>, credential: Option<Credential>, deadline: Instant) -> Result<Response, HopError> {
+        let auth = authority(target);
+        let get = format!("GET {} HTTP/1.1\r\nHost: {auth}\r\n", target.path);
+        let result = match via {
+            None => {
+                let mut open = || {
+                    let conn = Conn::open(&target.idn_host, target.port, deadline)?;
+                    if target.secure { conn.secure(&target.idn_host) } else { Ok(conn) }
+                };
+                let key = if target.secure { Key::Https(target.idn_host.clone(), target.port) } else { Key::Http(target.idn_host.clone(), target.port) };
+                send_with_retry(&key, &mut open, &get, None, deadline, false)
+            }
+            Some(p) if !target.secure => {
+                let mut open = || Conn::open(&p.idn_host, p.port, deadline);
+                let text = format!("GET http://{auth}{} HTTP/1.1\r\nHost: {auth}\r\n", target.path);
+                with_proxy_auth(&Key::Proxy(p.idn_host.clone(), p.port), &mut open, &text, "GET", &target.path, credential, p, deadline, false)
+            }
+            Some(p) => {
+                // EstablishProxyTunnelAsync through the ProxyConnect pool.
+                let connect_auth = format!("{}:{}", target.idn_host, target.port);
+                let connect = format!("CONNECT {connect_auth} HTTP/1.1\r\nHost: {connect_auth}\r\n");
+                let mut open = || {
+                    let mut proxy_open = || Conn::open(&p.idn_host, p.port, deadline);
+                    let resp = with_proxy_auth(
+                        &Key::ProxyConnect(p.idn_host.clone(), p.port),
+                        &mut proxy_open,
+                        &connect,
+                        "CONNECT",
+                        &p.path,
+                        credential.clone(),
+                        p,
+                        deadline,
+                        true,
+                    )?;
+                    if resp.status != 200 {
+                        let status = resp.status;
+                        resp.dispose();
+                        return Err((
+                            plain(HttpError::Transport(format!(
+                                "The proxy tunnel request to proxy '{}' failed with status code '{status}'.\"",
+                                p.display()
+                            ))),
+                            false,
+                        ));
+                    }
+                    let conn = resp.into_conn().ok_or_else(|| (plain(HttpError::Transport(SSL_FAILED.into())), false))?;
+                    conn.secure(&target.idn_host)
+                };
+                let key = Key::Tunnel(target.idn_host.clone(), target.port, p.idn_host.clone(), p.port);
+                send_with_retry(&key, &mut open, &get, None, deadline, false)
+            }
+        };
+        // `SendAsyncMultiProxy` moves on for any retryable failure: a
+        // connect failure (`RetryOnNextProxy`) or EOF before a response
+        // that outlived the pool's retries (`RetryOnConnectionFailure`).
+        result.map_err(|(mut e, retryable)| {
+            e.connect_failure |= retryable;
+            e
         })
     }
 
@@ -2875,146 +3087,49 @@ mod raw {
         }
     }
 
-    // -----------------------------------------------------------------------
-    // One hop
-    // -----------------------------------------------------------------------
+    #[cfg(test)]
+    mod tests {
+        use super::*;
 
-    fn authority(target: &Target) -> String {
-        let default = if target.secure { 443 } else { 80 };
-        if target.port == default { target.host.clone() } else { format!("{}:{}", target.host, target.port) }
-    }
-
-    /// Sends `head_text` (without the final blank line) plus an optional
-    /// `Proxy-Authorization`, and reads the response head.
-    fn exchange(conn: &mut Conn, head_text: &str, auth: Option<&str>) -> Result<RawHead, HttpError> {
-        let mut req = String::from(head_text);
-        if let Some(a) = auth {
-            req.push_str(&format!("Proxy-Authorization: {a}\r\n"));
-        }
-        req.push_str("\r\n");
-        conn.send(req.as_bytes(), Phase::Connecting)?;
-        conn.read_head(Phase::Waiting)
-    }
-
-    /// Sends one proxied request (`GET` absolute-form, or `CONNECT`) and
-    /// answers a 407 as `SendWithProxyAuthAsync` does. Returns the final
-    /// head and the connection it arrived on.
-    fn proxied(
-        proxy: &ProxyUri,
-        head_text: &str,
-        method: &str,
-        auth_uri: &str,
-        is_connect: bool,
-        credential: Option<Credential>,
-        deadline: Instant,
-    ) -> Result<(Conn, RawHead), HopError> {
-        let mut conn = Conn::open(&proxy.idn_host, proxy.port, deadline)?;
-        let map_phase = |e: HttpError, connect: bool| -> HttpError {
-            // A CONNECT not yet answered is still the connect phase.
-            match e {
-                HttpError::Timeout if connect => HttpError::ConnectTimeout,
-                other => other,
+        fn http(f: Result<(u32, String), Fault>) -> String {
+            match f {
+                Ok((s, r)) => format!("{s} {r}"),
+                Err(Fault::Http(m)) => m,
+                Err(_) => "other".into(),
             }
-        };
-        let mut head = exchange(&mut conn, head_text, None).map_err(|e| fail(map_phase(e, is_connect)))?;
-        if head.status != 407 {
-            return Ok((conn, head));
         }
-        let Some(cred) = credential else { return Ok((conn, head)) };
-        // Drains the 407 body; reconnects when the proxy closes.
-        let reuse = |conn: Conn, head: &RawHead| -> Result<Conn, HopError> {
-            let keep = !head.closes() && (head.content_length().is_some() || head.chunked());
-            let mut r = Response::new(conn, head, false);
-            if keep && r.drain().is_ok() && !r.conn.closed {
-                return Ok(r.conn);
-            }
-            Conn::open(&proxy.idn_host, proxy.port, deadline)
-        };
-        for scheme in ["Negotiate", "NTLM", "Digest", "Basic"] {
-            let Some(data) = challenge(&head, scheme).map(str::to_string) else { continue };
-            match scheme {
-                "Basic" => {
-                    let token = format!("Basic {}", base64(format!("{}:{}", cred.qualified_user(), cred.password).as_bytes()));
-                    conn = reuse(conn, &head)?;
-                    head = exchange(&mut conn, head_text, Some(&token)).map_err(|e| fail(map_phase(e, is_connect)))?;
-                }
-                "Digest" => {
-                    let cnonce = random_alnum();
-                    let Some(token) = digest_token(&cred, method, auth_uri, &digest_params(&data), &cnonce) else { break };
-                    conn = reuse(conn, &head)?;
-                    head = exchange(&mut conn, head_text, Some(&format!("Digest {token}"))).map_err(|e| fail(map_phase(e, is_connect)))?;
-                    if head.status == 407 {
-                        if let Some(again) = challenge(&head, "Digest").map(digest_params) {
-                            if again.iter().any(|(k, v)| k.eq_ignore_ascii_case("stale") && v == "true") {
-                                let cnonce = random_alnum();
-                                if let Some(token) = digest_token(&cred, method, auth_uri, &again, &cnonce) {
-                                    conn = reuse(conn, &head)?;
-                                    head = exchange(&mut conn, head_text, Some(&format!("Digest {token}"))).map_err(|e| fail(map_phase(e, is_connect)))?;
-                                }
-                            }
-                        }
-                    }
-                }
-                _ => {
-                    let Some(mut nt) = NtAuth::new(scheme, &cred, &proxy.idn_host) else { continue };
-                    let mut input = Vec::new();
-                    loop {
-                        let Some(token) = nt.step(&input) else { break };
-                        if token.is_empty() {
-                            break;
-                        }
-                        conn = reuse(conn, &head)?;
-                        head = exchange(&mut conn, head_text, Some(&format!("{scheme} {}", base64(&token)))).map_err(|e| fail(map_phase(e, is_connect)))?;
-                        match challenge(&head, scheme) {
-                            Some(c) if head.status == 407 && !c.is_empty() => input = unbase64(c),
-                            _ => break,
-                        }
-                    }
-                }
-            }
-            break;
-        }
-        Ok((conn, head))
-    }
 
-    /// One request for a loopback `target` through `proxy`.
-    pub fn send_hop(
-        target: &Target,
-        proxy: &ProxyUri,
-        credential: Option<Credential>,
-        deadline: Instant,
-    ) -> Result<(Response, u32, String, Option<String>, Option<u64>), HopError> {
-        let auth = authority(target);
-        if !target.secure {
-            let absolute = format!("http://{auth}{}", target.path);
-            let head_text = format!("GET {absolute} HTTP/1.1\r\nHost: {auth}\r\n");
-            let (conn, head) = proxied(proxy, &head_text, "GET", &target.path, false, credential, deadline)?;
-            let (status, reason) = (head.status, head.reason.clone());
-            let location = head.header("Location").map(str::to_string);
-            let length = head.content_length();
-            return Ok((Response::new(conn, &head, false), status, reason, location, length));
+        /// Expected texts: `HttpConnection.ParseStatusLine` /
+        /// `ParseHeaderNameValue` (release/6.0) and the .NET 6.0.7 runs.
+        #[test]
+        fn response_heads_parse_like_httpconnection() {
+            assert_eq!(http(parse_status_line(b"HTTP/1.1 200 OK")), "200 OK");
+            assert_eq!(http(parse_status_line(b"HTTP/1.0 404 Not Found")), "404 Not Found");
+            assert_eq!(http(parse_status_line(b"HTTP/1.7 503")), "503 ");
+            assert_eq!(http(parse_status_line(b"HTTP/1.1 200 \xE9t\xE9")), "200 \u{e9}t\u{e9}");
+            assert_eq!(http(parse_status_line(b"HELLO WORLD")), "Received an invalid status line: 'HELLO WORLD'.");
+            assert_eq!(http(parse_status_line(b"http/1.1 200 OK")), "Received an invalid status line: 'http/1.1 200 OK'.");
+            assert_eq!(http(parse_status_line(b"HTTP/2.0 200 OK")), "Received an invalid status line: 'HTTP/2.0 200 OK'.");
+            assert_eq!(http(parse_status_line(b"HTTP/1.1 200OK")), "Received an invalid status line: 'HTTP/1.1 200OK'.");
+            assert_eq!(http(parse_status_line(b"HTTP/1.1 abc OK")), "Received an invalid status code: 'abc'.");
+            assert_eq!(http(parse_status_line(b"HTTP/1.1 \xFF00 x")), "Received an invalid status code: '?00'.");
+            let h = |l: &[u8]| match parse_header(l) {
+                Ok((k, v)) => format!("{k}={v}"),
+                Err(Fault::Http(m)) => m,
+                Err(_) => "other".into(),
+            };
+            assert_eq!(h(b"Content-Length:  12"), "Content-Length=12");
+            assert_eq!(h(b"X-A :\tv "), "X-A=v ");
+            assert_eq!(h(b"Bad Header"), "Received an invalid header line: 'Bad Header'.");
+            assert_eq!(h(b"NoColon"), "Received an invalid header line: 'NoColon'.");
+            assert_eq!(h(b": v"), "Received an invalid header name: ''.");
+            assert_eq!(h(b"A(b): v"), "Received an invalid header name: 'A(b)'.");
+            assert_eq!(bitconverter(b"zz"), "7A-7A");
+            assert_eq!(h(b"Location: /\xC3\xA9"), "Location=/\u{e9}");
+            assert_eq!(h(b"Location: /\xE9"), "Location=/\u{e9}");
+            assert_eq!(h(b"X-B: \xC3\xA9"), "X-B=\u{c3}\u{a9}");
+            assert_eq!(http(parse_status_line(b"HTTP/1.1 200 a\rb")), "Received status phrase could not be decoded with iso-8859-1: 'a\rb'.");
         }
-        let connect_auth = format!("{}:{}", target.idn_host, target.port);
-        let head_text = format!("CONNECT {connect_auth} HTTP/1.1\r\nHost: {connect_auth}\r\n");
-        let (mut conn, head) = proxied(proxy, &head_text, "CONNECT", &proxy.path, true, credential, deadline)?;
-        if head.status != 200 {
-            return Err(fail(HttpError::Transport(format!(
-                "The proxy tunnel request to proxy '{}' failed with status code '{}'.\"",
-                proxy.display(),
-                head.status
-            ))));
-        }
-        // Nothing can follow the 200 before our ClientHello.
-        conn.buf.clear();
-        let tls = Tls::handshake(&mut conn.sock, &target.idn_host, deadline).map_err(fail)?;
-        conn.tls = Some(tls);
-        let request = format!("GET {} HTTP/1.1\r\nHost: {auth}\r\n\r\n", target.path);
-        conn.send(request.as_bytes(), Phase::Connecting).map_err(fail)?;
-        let head = conn.read_head(Phase::Waiting).map_err(fail)?;
-        let (status, reason) = (head.status, head.reason.clone());
-        let location = head.header("Location").map(str::to_string);
-        let length = head.content_length();
-        Ok((Response::new(conn, &head, false), status, reason, location, length))
     }
 }
 
@@ -3043,23 +3158,6 @@ fn resolve_location(current: &str, location: &str) -> Option<String> {
     let path = path.split(['?', '#']).next().unwrap_or("/");
     let dir = &path[..path.rfind('/').map_or(0, |i| i + 1)];
     Some(format!("{scheme}://{authority}{dir}{location}"))
-}
-
-/// The .NET 6 message for a WinHTTP failure. Socket-level failures carry
-/// the OS text of the matching Winsock error (in the system language, as
-/// `SocketException.Message` does) plus ` (host:port)`.
-fn transport_error(code: u32, what: &str, host: &str, port: u16) -> HttpError {
-    let socket = |wsa: u32| HttpError::Transport(format!("{} ({host}:{port})", system_message(wsa)));
-    match code {
-        ERROR_WINHTTP_TIMEOUT => HttpError::Timeout,
-        ERROR_WINHTTP_NAME_NOT_RESOLVED => socket(11001), // WSAHOST_NOT_FOUND
-        ERROR_WINHTTP_CANNOT_CONNECT => socket(10061),    // WSAECONNREFUSED
-        ERROR_WINHTTP_CONNECTION_ERROR => HttpError::Transport("An error occurred while sending the request.".into()),
-        12175 | 12045 | 12044 | 12057 | 12037 | 12038 => {
-            HttpError::Transport("The SSL connection could not be established, see inner exception.".into())
-        }
-        _ => HttpError::Transport(format!("An error occurred while sending the request. (WinHTTP {what} error {code})")),
-    }
 }
 
 #[link(name = "kernel32")]
@@ -3111,8 +3209,9 @@ mod tests {
     fn winsock_text_comes_from_the_system() {
         let m = system_message(11001);
         assert!(!m.is_empty() && !m.ends_with('\n'));
-        match transport_error(ERROR_WINHTTP_NAME_NOT_RESOLVED, "connect", "h", 443) {
-            HttpError::Transport(t) => assert_eq!(t, format!("{m} (h:443)")),
+        // An unresolvable name: the OS text of WSAHOST_NOT_FOUND + (host:port).
+        match http_get("http://carx-no-such-host.invalid:81/x", Duration::from_secs(10), 1 << 20) {
+            Err(HttpError::Transport(t)) => assert_eq!(t, format!("{m} (carx-no-such-host.invalid:81)")),
             _ => panic!("expected a transport error"),
         }
     }
@@ -3228,8 +3327,7 @@ mod tests {
         assert_eq!(pick(&cfg, "https://a.corp/x", Some(Some((Some("pac:3128".into()), None)))), "pac:3128");
         assert_eq!(pick(&cfg, "https://h.example/x", Some(None)), "direct");
         assert_eq!(pick(&cfg, "https://a.corp/x", Some(Some((Some("x".into()), Some("b".into()))))), "direct");
-        // Without <local>, a loopback target is proxied like any other (and
-        // `http_get` sends it through `raw`, since WinHTTP would go direct).
+        // Without <local>, a loopback target is proxied like any other.
         let no_local = IeConfig { proxy: Some("p:8080".into()), ..IeConfig::default() };
         assert_eq!(pick(&no_local, "https://127.0.0.1/x", None), "p:8080");
         assert_eq!(pick(&no_local, "http://localhost/x", None), "p:8080");
@@ -3237,7 +3335,7 @@ mod tests {
 
     #[test]
     fn md5_matches_rfc1321_vectors() {
-        let h = |s: &str| super::raw::md5(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let h = |s: &str| super::engine::md5(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
         assert_eq!(h(""), "d41d8cd98f00b204e9800998ecf8427e");
         assert_eq!(h("abc"), "900150983cd24fb0d6963f7d28e17f72");
         assert_eq!(h("12345678901234567890123456789012345678901234567890123456789012345678901234567890"), "57edf4a22be3c955ac49da2e2107b67a");
@@ -3245,7 +3343,7 @@ mod tests {
 
     #[test]
     fn digest_parse_and_token_follow_dotnet6() {
-        use super::raw::{digest_params, digest_token};
+        use super::engine::{digest_params, digest_token};
         let p = digest_params(r#"realm="carx", qop="auth", nonce="abc", opaque="5ccc""#);
         assert_eq!(p.len(), 4);
         assert_eq!(p[1], ("qop".to_string(), "auth".to_string()));
@@ -3272,8 +3370,9 @@ mod tests {
         let (Ok(url), Ok(px)) = (std::env::var("CARX_RAW_URL"), std::env::var("CARX_RAW_PROXY")) else { return };
         let t = super::proxy::target(&url).unwrap();
         let p = super::proxy::parse_http_uri(&format!("http://{px}")).unwrap();
-        match super::raw::send_hop(&t, &p, None, Instant::now() + Duration::from_secs(15)) {
-            Ok((mut r, status, reason, _, len)) => {
+        match super::engine::send(&t, Some(&p), None, Instant::now() + Duration::from_secs(15)) {
+            Ok(mut r) => {
+                let (status, reason, len) = (r.status, r.reason.clone(), r.content_length);
                 let mut total = 0usize;
                 let mut buf = vec![0u8; 65536];
                 loop {
@@ -3436,7 +3535,7 @@ mod tests {
 /// then `HttpWindowsProxy` (`WinInetProxyHelper`, `MultiProxy`,
 /// `FailedProxyCache`, `SimpleRegex`). Everything here is string logic; the
 /// Win32 queries are in `system_proxy`, and `http_get` applies the result
-/// per request with `WINHTTP_OPTION_PROXY` (named proxy or none).
+/// per request through `engine` (direct, or to the chosen proxy).
 ///
 /// Source: dotnet/runtime `release/6.0`, `System.Net.Http` (the files named
 /// above) and `Common/src/System/Text/SimpleRegex.cs`. The `Uri` behaviour
@@ -3462,37 +3561,28 @@ mod tests {
 ///   minutes), falling back to the manual proxy; the manual list parsed by
 ///   `MultiProxy` (`http=`/`https=` entries, `http://`/`https://` prefixes,
 ///   always plain HTTP to the proxy) with failover to the next entry when
-///   the TCP connection to a proxy fails, and a 30-minute failed-proxy
+///   the TCP connection to a proxy fails (or the request got no response
+///   after the pool's retries), and a 30-minute failed-proxy
 ///   cache; the manual bypass list parsed as .NET does, `*` wildcards,
 ///   `<local>` (loopback, local interface addresses, dot-less hosts). Windows
 ///   proxies carry no credentials (`DefaultProxyCredentials` is null).
 /// * Proxy authentication (environment credentials only): no pre-emptive
 ///   header; on 407 the challenge is answered once, preferring Negotiate,
-///   NTLM, Digest, then Basic (`WinHttpSetCredentials` on the proxy target,
-///   which also covers the CONNECT of an HTTPS request).
+///   NTLM (SSPI, on the same connection), Digest, then Basic
+///   (`AuthenticationHelper`), for plain requests and for the CONNECT of an
+///   HTTPS request alike.
 /// * HTTPS through a proxy uses CONNECT. A non-200 answer to the CONNECT is
 ///   the 6.0 message "The proxy tunnel request to proxy '{proxy}' failed
 ///   with status code '{code}'.\"" (the stray quote is in the 6.0 and 8.0
 ///   resources). For plain HTTP through a proxy the proxy's 407/502 is the
 ///   response, and fails `EnsureSuccessStatusCode` as usual.
 /// * A proxy that cannot be reached gives the OS socket text followed by
-///   ` (proxyhost:port)`, as for an origin.
+///   ` (proxyhost:port)`, as for an origin. A proxy that drops the CONNECT
+///   gives "An error occurred while sending the request." (after the pool's
+///   retries), as .NET does.
 ///
-/// Limits of doing this with WinHTTP (no third-party code):
+/// Limits:
 ///
-/// * WinHTTP always goes direct to loopback hosts (127.0.0.0/8, `localhost`,
-///   `[::1]`), whatever the bypass list (`<-loopback>` included) or option
-///   (all of 1..199 tried on the wire). A loopback target with a proxy is
-///   therefore sent by `raw` (sockets + Schannel), which reproduces .NET's
-///   requests byte for byte.
-/// * When an HTTPS request through a proxy fails after the TCP connection
-///   to the proxy, WinHTTP reports the same error whether the TLS handshake
-///   failed or the proxy dropped the CONNECT without an answer; both give
-///   the TLS message here, while .NET reports the second as a tunnel I/O
-///   error. (WinHTTP's second, reduced ClientHello after a failed handshake
-///   is switched off with `WINHTTP_OPTION_DISABLE_SECURE_PROTOCOL_FALLBACK`.)
-/// * Basic credentials are encoded by WinHTTP; for non-ASCII user names or
-///   passwords that may differ from .NET's UTF-8 (not tested).
 /// * A non-ASCII proxy host ending in `-` makes .NET's `Uri.IdnHost` throw
 ///   at request time; here the value is ignored (no proxy).
 pub(crate) mod proxy {
@@ -3551,11 +3641,6 @@ pub(crate) mod proxy {
             self.idn_host == other.idn_host && self.port == other.port && self.path == other.path
         }
 
-        /// The `host:port` form WinHTTP takes for `WINHTTP_OPTION_PROXY`.
-        pub fn winhttp_name(&self) -> String {
-            let host = if self.host.starts_with('[') { format!("[{}]", self.idn_host.split('%').next().unwrap_or("")) } else { self.idn_host.clone() };
-            format!("{host}:{}", self.port)
-        }
     }
 
     /// The `HostNameType` of a request host.
@@ -4016,7 +4101,7 @@ pub(crate) mod proxy {
     }
 
     impl Credential {
-        /// The user name as Basic and WinHTTP take it: `domain\user` when a
+        /// The user name as Basic takes it: `domain\user` when a
         /// domain is set.
         pub fn qualified_user(&self) -> String {
             match self.domain.as_deref().filter(|d| !d.is_empty()) {
