@@ -186,6 +186,48 @@ pub fn log_path(core_directory: &Path) -> PathBuf {
     core_directory.parent().map(Path::to_path_buf).unwrap_or_default().join("metadata-bootstrap.log")
 }
 
+/// `COR_E_TYPELOAD`: `coreclr_create_delegate` found the assembly but not
+/// the type.
+pub const COR_E_TYPELOAD: i32 = 0x8013_1522_u32 as i32;
+/// `COR_E_MISSINGMETHOD`: no static method of that name.
+pub const COR_E_MISSINGMETHOD: i32 = 0x8013_1513_u32 as i32;
+
+/// The exception the C# `Entrypoint.Start` threw at the step where
+/// `coreclr_create_delegate` failed with `hresult` (0 with a null delegate
+/// counts as a missing method):
+///
+/// * `COR_E_TYPELOAD`: `GetType("Doorstop.Entrypoint", throwOnError: true)`'s
+///   `TypeLoadException`, naming the assembly by its display name.
+/// * `COR_E_MISSINGMETHOD`: the bootstrap's own `MissingMethodException`.
+/// * Anything else: the runtime could not load the assembly by name (it
+///   reports `0x80070002` for unreadable images too), so the file gets the
+///   `Assembly.LoadFrom` check and its `BadImageFormatException`. A file that
+///   passes it (for example one whose assembly name is not its file name)
+///   gets `GetType`'s `TypeLoadException` when it lacks the type, and
+///   otherwise keeps the `MissingMethodException`, where the C# would have
+///   loaded it and gone on.
+pub fn create_delegate_error(hresult: i32, assembly_path: &Path) -> BootError {
+    let missing = || BootError::new("System.MissingMethodException", "BepInEx Doorstop.Entrypoint.Start was not found.");
+    let bytes = fs::read(assembly_path).unwrap_or_default();
+    let type_load = || match crate::clrmeta::assembly_display_name(&bytes) {
+        Some(name) => BootError::new(
+            "System.TypeLoadException",
+            format!("Could not load type 'Doorstop.Entrypoint' from assembly '{name}'."),
+        ),
+        None => missing(),
+    };
+    match hresult {
+        0 | COR_E_MISSINGMETHOD => missing(),
+        COR_E_TYPELOAD => type_load(),
+        _ => match crate::clrmeta::load_from_check(&bytes) {
+            Err(e) => BootError::new("System.BadImageFormatException", e.message(&assembly_path.display().to_string())),
+            // `LoadFrom` would have loaded it; then `GetType` decides.
+            Ok(()) if crate::clrmeta::defines_type(&bytes, "Doorstop", "Entrypoint") == Some(false) => type_load(),
+            Ok(()) => missing(),
+        },
+    }
+}
+
 /// The last step of the C# `try` before `method.Invoke`: logs "Metadata
 /// ready; starting the BepInEx preloader." once the BepInEx entry point was
 /// found. A log failure goes to the `catch` ([`report_failure`]) and the
@@ -213,6 +255,26 @@ pub fn host_log(log_path: &Path, timestamp: &str, message: &str) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn create_delegate_failures_map_to_the_csharp_exceptions() {
+        let dir = std::env::temp_dir().join(format!("carx-cderr-{}", crate::dotnet::new_guid_n()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("BepInEx.Unity.IL2CPP.dll");
+        fs::write(&path, crate::clrmeta::tests::managed_dll("BepInEx.Unity.IL2CPP", 1)).unwrap();
+        let e = create_delegate_error(COR_E_TYPELOAD, &path);
+        assert_eq!(e.kind, "System.TypeLoadException");
+        assert_eq!(
+            e.message,
+            "Could not load type 'Doorstop.Entrypoint' from assembly 'BepInEx.Unity.IL2CPP, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null'."
+        );
+        assert_eq!(create_delegate_error(COR_E_MISSINGMETHOD, &path).message, "BepInEx Doorstop.Entrypoint.Start was not found.");
+        fs::write(&path, b"not an assembly").unwrap();
+        let e = create_delegate_error(0x8007_0002_u32 as i32, &path);
+        assert_eq!(e.kind, "System.BadImageFormatException");
+        assert_eq!(e.message, format!("Bad IL format. The format of the file '{}' is invalid.", path.display()));
+        let _ = fs::remove_dir_all(&dir);
+    }
     use crate::unity_libs::DownloadError;
     use std::cell::RefCell;
     use std::time::Duration;

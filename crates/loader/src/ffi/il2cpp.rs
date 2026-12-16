@@ -29,7 +29,6 @@ use crate::bootstrap::{c_file_name, c_folder_name, ENTRYPOINT_METHOD, ENTRYPOINT
 use crate::config::Config;
 use crate::ini::Ini;
 use crate::managed_boot;
-use crate::unity_libs::BootError;
 
 /// The target file name that selects the native managed bootstrap.
 const BEPINEX_IL2CPP_ASSEMBLY: &str = "BepInEx.Unity.IL2CPP.dll";
@@ -468,7 +467,7 @@ fn il2cpp_doorstop_bootstrap() {
     win::env_set("DOORSTOP_INVOKE_DLL_PATH", Some(&assembly_path));
     let (result, startup) = create(&c_file_name(&assembly_path, false));
     if result != 0 || startup.is_null() {
-        let error = BootError::new("System.MissingMethodException", "BepInEx Doorstop.Entrypoint.Start was not found.");
+        let error = managed_boot::create_delegate_error(result, Path::new(&assembly_path));
         managed_boot::report_failure(&platform, Some(managed_boot::log_path(core_dir)), &error);
         return;
     }
