@@ -27,7 +27,6 @@ if ($ReviewedRuntimeZip) {
         $dependencies = [ordered]@{
             'capstone.dll' = 'BepInEx/compatibility/python/Lib/site-packages/capstone/lib/capstone.dll'
             'dobby.dll' = 'BepInEx/core/dobby.dll'
-            'Il2CppInterop.Common.dll' = 'BepInEx/core/Il2CppInterop.Common.dll'
         }
         foreach ($name in $dependencies.Keys) {
             $entry = $archive.GetEntry($dependencies[$name])
@@ -37,23 +36,26 @@ if ($ReviewedRuntimeZip) {
     } finally { $archive.Dispose() }
     $capstoneDll = Join-Path $scratch 'capstone.dll'
     $dobbyDll = Join-Path $scratch 'dobby.dll'
-    $commonDll = Join-Path $scratch 'Il2CppInterop.Common.dll'
 } else {
     $capstoneRoot = Join-Path $scratch 'capstone'
     $dobbyRoot = Join-Path $scratch 'dobby'
-    $commonRoot = Join-Path $scratch 'common'
     & (Join-Path $PSScriptRoot 'build-capstone.ps1') -BuildRoot $capstoneRoot | Out-Host
     & (Join-Path $PSScriptRoot 'build-dobby.ps1') -BuildRoot $dobbyRoot | Out-Host
     $capstone = Get-Content -LiteralPath (Join-Path $capstoneRoot 'build-provenance.json') -Raw | ConvertFrom-Json
     $dobby = Get-Content -LiteralPath (Join-Path $dobbyRoot 'build-provenance.json') -Raw | ConvertFrom-Json
-    & (Join-Path $PSScriptRoot 'build-il2cpp-common.ps1') -BuildRoot $commonRoot | Out-Host
-    $common = Get-Content -LiteralPath (Join-Path $commonRoot 'build-record.json') -Raw | ConvertFrom-Json
     $CapstoneIncludeDir = Join-Path $capstone.sourceRoot 'include'
     $capstoneDll = $capstone.dll
     $dobbyDll = $dobby.dll
-    $commonDll = $common.candidate
 }
 
+# Il2CppInterop Runtime and Common are always built from src/Il2CppInterop: the
+# reviewed runtime holds the 1.5.3 files that src/Il2CppInterop replaces.
+$interopRoot = Join-Path $scratch 'il2cppinterop'
+& (Join-Path $PSScriptRoot 'build-il2cppinterop.ps1') -BuildRoot $interopRoot | Out-Host
+$interop = Get-Content -LiteralPath (Join-Path $interopRoot 'build-record.json') -Raw | ConvertFrom-Json
+$runtimeDll = @($interop.outputs | Where-Object file -eq 'Il2CppInterop.Runtime.dll')[0].candidate
+$commonDll = @($interop.outputs | Where-Object file -eq 'Il2CppInterop.Common.dll')[0].candidate
+
 & (Join-Path $PSScriptRoot 'build.ps1') -CapstoneIncludeDir $CapstoneIncludeDir | Out-Host
-& (Join-Path $PSScriptRoot 'package.ps1') -Version $Version -Destination $Destination -CapstoneDll $capstoneDll -DobbyDll $dobbyDll -Il2CppCommonDll $commonDll
+& (Join-Path $PSScriptRoot 'package.ps1') -Version $Version -Destination $Destination -CapstoneDll $capstoneDll -DobbyDll $dobbyDll -Il2CppRuntimeDll $runtimeDll -Il2CppCommonDll $commonDll
 & (Join-Path $PSScriptRoot 'export-source.ps1') -Version $Version

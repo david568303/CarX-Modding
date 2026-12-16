@@ -86,6 +86,23 @@ namespace Il2CppInterop.Runtime.Injection.Hooks
 
                     Logger.Instance.LogTrace($"imageGetTypeXrefs.Length: {imageGetTypeXrefs.Length}");
 
+                    // Unity 6000.3 MSVC (seen on 6000.3.28f1): GetIndexForTypeDefinitionInternal is not inlined into
+                    // Image::GetType. Both of its paths call it and tail-jump to GetTypeInfoFromTypeDefinitionIndex with
+                    // the result, so the targets are [helper, target, helper, target]. The helper is a leaf that turns a
+                    // type definition pointer into an index; taking First() below would hook it with an (int index)
+                    // detour, truncating the pointer. Only this exact shape is handled; every other layout is unchanged.
+                    if (imageGetTypeXrefs.Length == 4 &&
+                        imageGetTypeXrefs[0] == imageGetTypeXrefs[2] && imageGetTypeXrefs[1] == imageGetTypeXrefs[3] &&
+                        imageGetTypeXrefs[0] != imageGetTypeXrefs[1] &&
+                        (imageGetTypeXrefs[1].ToInt64() & 0xF) == 0 &&
+                        !XrefScannerLowLevel.JumpTargets(imageGetTypeXrefs[0]).Any() &&
+                        XrefScannerLowLevel.JumpTargets(imageGetTypeXrefs[1]).Any())
+                    {
+                        Logger.Instance.LogTrace("Image::GetType converts the handle in 0x{Helper}, then calls 0x{Target}",
+                            imageGetTypeXrefs[0].ToInt64().ToString("X2"), imageGetTypeXrefs[1].ToInt64().ToString("X2"));
+                        return imageGetTypeXrefs[1];
+                    }
+
                     // If the game is built as IL2CPP Master, GetAssemblyTypeHandle is inlined, xrefs length is 3 and it's the first function call,
                     // if not, it's the last call.
                     var getTypeInfoFromHandle = imageGetTypeXrefs.Length == 2 ? imageGetTypeXrefs.Last() : imageGetTypeXrefs.First();

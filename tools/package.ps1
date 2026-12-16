@@ -2,6 +2,7 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^[0-9]+(\.[0-9]+){2,3}$')][string]$Version,
     [Parameter(Mandatory)][string]$CapstoneDll,
     [Parameter(Mandatory)][string]$DobbyDll,
+    [Parameter(Mandatory)][string]$Il2CppRuntimeDll,
     [Parameter(Mandatory)][string]$Il2CppCommonDll,
     [string]$Destination
 )
@@ -66,6 +67,9 @@ try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
     }
 } finally { $official.Dispose() }
+# Il2CppInterop Runtime and Common 1.6.0 from src/Il2CppInterop replace the
+# official 1.5.3 files; Generator and HarmonySupport stay the official ones.
+Add-PackageFile $Il2CppRuntimeDll 'BepInEx/core/Il2CppInterop.Runtime.dll'
 Add-PackageFile $Il2CppCommonDll 'BepInEx/core/Il2CppInterop.Common.dll'
 Add-PackageFile $DobbyDll 'BepInEx/core/dobby.dll'
 Add-PackageFile $CapstoneDll 'BepInEx/core/CarX.Capstone.dll'
@@ -124,25 +128,32 @@ $licenseText = @(
 )
 
 # Every runtime source, with this project's modifications, is in one repository.
+# An entry with its own revision is source that the current src/ no longer holds.
 $sources = @(
     @{component='CarX compatibility, metadata bootstrap and build scripts'; path=''; upstream=''; commit=''},
     @{component='UnityDoorstop 4.6.0, modified'; path='src/Doorstop'; upstream='NeighTools/UnityDoorstop'; commit='1c3ece1f1e6c20f4aa74d5402baabf8a0098d282'},
     @{component='BepInEx 6.0.0-be.791'; path='src/BepInEx'; upstream='BepInEx/BepInEx'; commit='b782da4ac54e1072d2857f4a2f77c80c3ef08005'},
-    @{component='Il2CppInterop 1.5.3'; path='src/Il2CppInterop'; upstream='BepInEx/Il2CppInterop'; commit='dbda1cb353b0f4253345dc45136d170b9e50a5a0'},
+    @{component='Il2CppInterop 1.6.0, modified (Il2CppInterop.Runtime and Il2CppInterop.Common)'; path='src/Il2CppInterop'; upstream='BepInEx/Il2CppInterop'; commit='d4535df0840963916a6bd2df2d935453e035b9eb'},
+    @{component='Il2CppInterop 1.5.3 (official Il2CppInterop.Generator and Il2CppInterop.HarmonySupport)'; path='src/Il2CppInterop'; upstream='BepInEx/Il2CppInterop'; commit='dbda1cb353b0f4253345dc45136d170b9e50a5a0'; revision='1117c78ae1543b9f90d7eabf3c90e1af92c8d930'},
     @{component='Capstone 5.0.9, modified'; path='src/Capstone'; upstream='capstone-engine/capstone'; commit='022575848782a4801fd150fdbc927effcbca0864'},
     @{component='Dobby 1.0.5'; path='src/Dobby'; upstream='BepInEx/Dobby'; commit='888d971214900374edbca6206fad6ded8a2c1311'}
 )
 $sourceUrl = "https://codeload.github.com/david568303/CarX-Modding/zip/$rootRevision"
 $sourceText = @('', 'EXACT CORRESPONDING SOURCE FOR THE WINDOWS X64 RUNTIME', '',
-    'All runtime sources, including every modification, are in one archive:', $sourceUrl, '')
+    'All runtime sources, including every modification, are in one repository; the packaged revision:', $sourceUrl, '')
 foreach ($source in $sources) {
     $source.repository = 'david568303/CarX-Modding'
-    $source.revision = $rootRevision
-    $source.url = $sourceUrl
+    $ownRevision = $source.ContainsKey('revision')
+    if (-not $ownRevision) { $source.revision = $rootRevision }
+    $source.url = "https://codeload.github.com/david568303/CarX-Modding/zip/$($source.revision)"
     if (-not $source.path) { continue }
-    $sourceText += @(
-        "$($source.component): $($source.path)",
-        "  based on https://github.com/$($source.upstream)/tree/$($source.commit)", '')
+    $sourceText += @("$($source.component): $($source.path)")
+    if ($ownRevision) {
+        $sourceText += @("  at revision $($source.revision) of the same repository:", "  $($source.url)",
+            "  unchanged https://github.com/$($source.upstream)/tree/$($source.commit)", '')
+    } else {
+        $sourceText += @("  based on https://github.com/$($source.upstream)/tree/$($source.commit)", '')
+    }
 }
 $sourceText += @(
     "Build instructions: https://github.com/david568303/CarX-Modding/blob/$rootRevision/README.md#build"

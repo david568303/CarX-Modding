@@ -14,7 +14,7 @@ The installable runtime includes the components below and retains their notices.
 | --- | --- | --- | --- | --- |
 | UnityDoorstop | 4.6.0 / modified fork from 1c3ece1 | LGPL-2.1-only | [UnityDoorstop-LGPL-2.1.txt](licenses/UnityDoorstop-LGPL-2.1.txt) | loader |
 | BepInEx | 6.0.0-be.791+b782da4 | LGPL-2.1-only | [BepInEx-LGPL-2.1.txt](licenses/BepInEx-LGPL-2.1.txt) | loader |
-| Il2CppInterop | 1.5.3+dbda1cb | LGPL-3.0-only | [Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt](licenses/Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt) | loader |
+| Il2CppInterop | Runtime and Common 1.6.0+d4535df, modified; Generator and HarmonySupport 1.5.3+dbda1cb | LGPL-3.0-only | [Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt](licenses/Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt) | loader |
 | HarmonyX | 2.10.2 | MIT | [HarmonyX-MIT.txt](licenses/HarmonyX-MIT.txt) | loader |
 | AsmResolver family | 6.0.0-beta.5+124e161 | MIT | [AsmResolver-MIT.txt](licenses/AsmResolver-MIT.txt) | loader |
 | AssetRipper.CIL | 1.2.2+06216e6 | MIT | [AssetRipper.CIL-MIT.txt](licenses/AssetRipper.CIL-MIT.txt) | loader |
@@ -44,7 +44,12 @@ build/package metadata; the unchanged official BepInEx archive is SHA-256
 `bb1c510909b69522733791f3a0817a487379a52da6468a492f1c9c19b3ec6f9a`.
 In that baseline, bundled BepInEx, Il2CppInterop and their upstream dependencies
 are unchanged. The separate source-build runtime profile rebuilds modified
-UnityDoorstop, unchanged Il2CppInterop.Common 1.5.3 source, and Capstone native 5.0.9
+UnityDoorstop; Il2CppInterop.Runtime and Il2CppInterop.Common 1.6.0 from
+Il2CppInterop v1.6.0 (`d4535df0840963916a6bd2df2d935453e035b9eb`) with two later
+upstream fixes and the CarX changes in `src/Il2CppInterop/CARX-CHANGES.md`, in place
+of the official 1.5.3 files (Il2CppInterop.Generator and Il2CppInterop.HarmonySupport
+stay the official 1.5.3 files from unchanged source
+`dbda1cb353b0f4253345dc45136d170b9e50a5a0`); and Capstone native 5.0.9
 from commit `022575848782a4801fd150fdbc927effcbca0864` with the maintained correctness,
 version resources and Windows protection flags. Doorstop uses the native Capstone DLL.
 The follow-up profile also rebuilds Dobby 1.0.5 from unchanged runtime source

@@ -1,6 +1,7 @@
 using System;
 using System.Linq;
 using System.Runtime.InteropServices;
+using Iced.Intel;
 using Il2CppInterop.Common;
 using Il2CppInterop.Common.XrefScans;
 using Il2CppInterop.Runtime.Runtime;
@@ -87,6 +88,45 @@ namespace Il2CppInterop.Runtime.Injection.Hooks
             }
 
             return Original(methodDefinition, classInst, methodInst);
+        }
+
+        /// <summary>
+        /// True on Windows x64 when the function that reaches GenericMethod::GetMethod builds an Il2CppGenericMethod
+        /// on its stack and passes its address in rcx (seen on Unity 6000.3 MSVC). Its callee is then the one-parameter
+        /// GetMethod(const Il2CppGenericMethod*), which <see cref="GenericMethod_GetMethod_Hook"/> handles, not the
+        /// three-parameter variant this hook's delegate describes.
+        /// </summary>
+        internal static bool CalleeTakesGenericMethodPointer()
+        {
+            if (!OperatingSystem.IsWindows()) return false;
+            var api = InjectorHelpers.GetIl2CppExport(nameof(IL2CPP.il2cpp_object_get_virtual_method));
+            if (api == IntPtr.Zero) return false;
+            var getVirtualMethod = XrefScannerLowLevel.JumpTargets(api).FirstOrDefault();
+            if (getVirtualMethod == IntPtr.Zero) return false;
+            var shim = XrefScannerLowLevel.JumpTargets(getVirtualMethod).LastOrDefault();
+            if (shim == IntPtr.Zero) return false;
+            var target = XrefScannerLowLevel.JumpTargets(shim).LastOrDefault();
+            if (target == IntPtr.Zero) return false;
+
+            var decoder = XrefScanner.DecoderForAddress(shim);
+            var rcxIsStackAddress = false;
+            while (true)
+            {
+                decoder.Decode(out var instruction);
+                if (decoder.LastError == DecoderError.NoMoreBytes || instruction.Mnemonic == Mnemonic.Int3 ||
+                    instruction.FlowControl == FlowControl.Return)
+                    return false;
+                if (instruction.FlowControl is FlowControl.Call or FlowControl.UnconditionalBranch)
+                {
+                    if (instruction.Op0Kind is OpKind.NearBranch32 or OpKind.NearBranch64 && (nint)instruction.NearBranchTarget == target)
+                        return rcxIsStackAddress;
+                    rcxIsStackAddress = false;
+                }
+                else if (instruction.Mnemonic == Mnemonic.Lea && instruction.Op0Register == Register.RCX)
+                    rcxIsStackAddress = instruction.MemoryBase == Register.RSP;
+                else if (instruction.Op0Kind == OpKind.Register && instruction.Op0Register.GetFullRegister() == Register.RCX)
+                    rcxIsStackAddress = false;
+            }
         }
 
         public override IntPtr FindTargetMethod()

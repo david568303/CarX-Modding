@@ -24,11 +24,11 @@
     },
     {
       "component": "Il2CppInterop",
-      "version": "1.5.3+dbda1cb",
+      "version": "Runtime and Common 1.6.0+d4535df, modified; Generator and HarmonySupport 1.5.3+dbda1cb",
       "license": "LGPL-3.0-only",
       "file": "Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt",
-      "url": "https://raw.githubusercontent.com/BepInEx/Il2CppInterop/dbda1cb353b0f4253345dc45136d170b9e50a5a0/LICENSE",
-      "upstream": "https://github.com/BepInEx/Il2CppInterop/tree/dbda1cb353b0f4253345dc45136d170b9e50a5a0",
+      "url": "https://raw.githubusercontent.com/BepInEx/Il2CppInterop/d4535df0840963916a6bd2df2d935453e035b9eb/LICENSE",
+      "upstream": "https://github.com/BepInEx/Il2CppInterop/tree/d4535df0840963916a6bd2df2d935453e035b9eb",
       "appliesTo": "loader",
       "sha256": "5eecce16e59e24ddd9d3712012517a033f2cd0459ace22b43d5659d4624abff0"
     },

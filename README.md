@@ -16,7 +16,7 @@ with every modification committed in place:
 | --- | --- | --- | --- |
 | `src/Doorstop` | UnityDoorstop 4.6.0 fork | [NeighTools/UnityDoorstop 1c3ece1](https://github.com/NeighTools/UnityDoorstop/commit/1c3ece1f1e6c20f4aa74d5402baabf8a0098d282) | Native IL2CPP API discovery; see [COMPATIBILITY.md](src/Doorstop/COMPATIBILITY.md) |
 | `src/BepInEx` | BepInEx 6.0.0-be.791 | [BepInEx/BepInEx b782da4](https://github.com/BepInEx/BepInEx/tree/b782da4ac54e1072d2857f4a2f77c80c3ef08005) | None; the official be.791 core files are shipped |
-| `src/Il2CppInterop` | Il2CppInterop 1.5.3 | [BepInEx/Il2CppInterop dbda1cb](https://github.com/BepInEx/Il2CppInterop/tree/dbda1cb353b0f4253345dc45136d170b9e50a5a0) | `global.json` SDK roll-forward only |
+| `src/Il2CppInterop` | Il2CppInterop 1.6.0 | [BepInEx/Il2CppInterop v1.6.0, d4535df](https://github.com/BepInEx/Il2CppInterop/tree/d4535df0840963916a6bd2df2d935453e035b9eb) | Upstream fixes #301 and #290 cherry-picked; Unity 6000.3 hook-finder fixes; `VirtualQuery` without TerraFX; SDK roll-forward. Builds the shipped Runtime and Common DLLs; Generator and HarmonySupport stay the official be.791 1.5.3 files ([dbda1cb](https://github.com/BepInEx/Il2CppInterop/tree/dbda1cb353b0f4253345dc45136d170b9e50a5a0)) |
 | `src/Dobby` | Dobby 1.0.5 | [BepInEx/Dobby 888d971](https://github.com/BepInEx/Dobby/tree/888d971214900374edbca6206fad6ded8a2c1311) | Windows version resource and compiler protections |
 | `src/Capstone` | Capstone 5.0.9 | [capstone-engine/capstone 0225758](https://github.com/capstone-engine/capstone/tree/022575848782a4801fd150fdbc927effcbca0864) | Encoding-size initialization fix, version resource and compiler protections |
 | `src/MetadataBootstrap` | Metadata bootstrap | Original | — |
