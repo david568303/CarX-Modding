@@ -53,8 +53,9 @@ feature profile with version resources and compiler protections. Its compiled
 LLVM clear-cache component's attribution and complete Apache 2.0 with LLVM
 exception terms are retained in
 [Dobby-LLVM-exception-NOTICE.txt](licenses/Dobby-LLVM-exception-NOTICE.txt).
-Exact revisions, modifications and build instructions are in
-[SOURCE-BUILDS.md](docs/SOURCE-BUILDS.md) and each runtime's LICENSES file.
+Exact revisions and modifications are in each component's CARX-CHANGES.md
+under src/ and in each runtime's LICENSES file; build instructions are in the
+[README](README.md#build).
 
 The source-built native DLLs statically link Microsoft's release C/C++ runtime.
 The [MSVC runtime notice](licenses/MSVC-2026-CRT-NOTICE.txt),

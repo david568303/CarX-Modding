@@ -145,7 +145,7 @@ foreach ($source in $sources) {
         "  based on https://github.com/$($source.upstream)/tree/$($source.commit)", '')
 }
 $sourceText += @(
-    "Build instructions: https://github.com/david568303/CarX-Modding/blob/$rootRevision/docs/SOURCE-BUILDS.md"
+    "Build instructions: https://github.com/david568303/CarX-Modding/blob/$rootRevision/README.md#build"
 )
 ($licenseText + $sourceText) | Set-Content -LiteralPath (Join-Path $stageRoot 'LICENSES') -Encoding utf8
 

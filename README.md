@@ -25,7 +25,23 @@ with every modification committed in place:
 [UnityDoorstop fork](https://github.com/david568303/UnityDoorstop) with its full commit
 history. Each other upstream source was added unchanged in its own commit, and
 the modifications follow in a separate commit, so `git log -- src/<component>`
-shows exactly what changed. GitHub's automatic source ZIP contains everything.
+shows exactly what changed. Each modified component also has a `CARX-CHANGES.md`
+(`COMPATIBILITY.md` for Doorstop). GitHub's automatic source ZIP contains everything.
+
+## How it works
+
+1. Doorstop (`winhttp.dll`) discovers the aliases used by Unity's loader and checks
+   each one against the loaded GameAssembly. It uses the validated map in memory and
+   publishes a copy for the metadata bootstrap. Its decoder is
+   `BepInEx/core/CarX.Capstone.dll`.
+2. After Unity's native initialization, the managed bootstrap checks the installed
+   metadata against the paired binaries. It validates the decoded tables and checks
+   the input hashes again before publishing the cache.
+3. The bootstrap hands control to the stock BepInEx preloader. Later launches reuse
+   the metadata only when the input and output hashes match.
+
+The normalizer currently supports recognized metadata schemas 38 and 39; a new
+schema or obfuscator redesign may require further implementation.
 
 ## Build
 
@@ -36,28 +52,21 @@ cd CarX-Modding
 ```
 
 Use PowerShell 7, existing Visual Studio C++ x64 build tools, CMake, and a .NET SDK
-that can target .NET 6. The release builder checks the hash of the official BepInEx ZIP
-and builds the other runtime parts from `src/`.
-Python is used only by developer reference tests.
-See [third-party notices](THIRD-PARTY-NOTICES.md) for exact dependency versions and source.
-See [source-built DLLs and runtime packaging](docs/SOURCE-BUILDS.md) for the reviewed source-build profile.
+that can target .NET 6. The release builder downloads the official
+[BepInEx 6.0.0-be.791 Windows x64 build](https://builds.bepinex.dev/projects/bepinex_be/791/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.791%2Bb782da4.zip),
+checks its SHA-256 and builds every other runtime part from `src/`. Each dependency
+builder copies its committed source to a new build directory, refuses uncommitted
+changes, and records the source commit, output SHA-256 and compiler in its build
+report. Native linker output may vary across toolchains.
+
+The build writes an installable runtime ZIP, a complete source ZIP of the repository
+and SHA-256 files to `release/`. Both ZIPs include the licenses and notices, and the
+runtime's LICENSES file names the exact source revision. Build releases from a clean
+tagged checkout; the tag keeps providing the corresponding source.
 
 Original game binaries, metadata and generated interop assemblies are not distributed
-in the repository or release assets.
-
-## Compatibility and verification
-
-The loader discovers and validates API assignments from the paired native game binaries.
-The normalizer currently
-supports recognized metadata schemas 38 and 39; a new schema or obfuscator redesign may
-require further implementation.
-
-Local checks cover API discovery, map validation, cache publication, metadata handling
-and bootstrap behavior. Native regression tests use synthetic fixture DLLs.
-
-Public CI runs tests that need no proprietary game files. Private-fixture tests report
-skips when their inputs are absent; the full game-based checks are local-only.
-See [testing instructions](docs/TESTING.md).
+in the repository or release assets. See [tests/README.md](tests/README.md) for
+testing; public CI runs the tests that need no game files.
 
 ## Licensing and commercial use
 
@@ -75,7 +84,8 @@ See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and [licenses/](licenses/).
 - `src/ApiResolver`, `src/MetadataNormalizer`: reference implementations for testing.
 - `src/Doorstop`: UnityDoorstop fork, merged with its full history.
 - `src/BepInEx`, `src/Il2CppInterop`, `src/Dobby`, `src/Capstone`: runtime dependency sources.
-- `tests`, `tools`: relevant tests and build/package commands.
+- `tests`: tests; see [tests/README.md](tests/README.md).
+- `tools`: build and package commands.
 - `.work`, `release`: ignored dependencies, private test inputs and generated outputs.
 
 Release assets exclude private game inputs, generated metadata and interop, and logs.

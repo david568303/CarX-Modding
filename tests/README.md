@@ -22,12 +22,12 @@ archives and interrupted updates. It checks that an exact archive replaces the
 fallback and invalidates the previous binding hash, while custom sources remain
 under user control.
 
-The source-build loader has a separate [synthetic host smoke suite](../tests/NativeLoaderSmoke/README.md).
+The source-build loader has a separate [synthetic host smoke suite](NativeLoaderSmoke/README.md).
 Supply explicit candidate/baseline DLLs and fresh output directories to verify proxy
 forwarding, unload/reload/rebase behavior and enabled import hooks without starting
 CoreCLR or the game.
 
-The [Dobby comparison suite](../tests/DobbyCompatibility/README.md) builds fixture
+The [Dobby comparison suite](DobbyCompatibility/README.md) builds fixture
 hosts and exercises the actual BepInEx native-detour wrapper on isolated CoreCLR
 6.0.7 inputs. It compares original/rebuilt DLL behavior without starting the game.
 Two existing conditional-branch relocation failures remain failures on both
