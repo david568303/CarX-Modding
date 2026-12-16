@@ -39,7 +39,9 @@ pub fn download_error_message(e: HttpError) -> String {
         HttpError::Status(code, reason) => format!("Response status code does not indicate success: {code} ({reason})."),
         HttpError::TooLarge => "Unity library archive exceeds the download limit.".to_string(),
         HttpError::Timeout => {
-            "The request was canceled due to the configured HttpClient.Timeout of 15 seconds elapsing.".to_string()
+            // The per-download token and HttpClient.Timeout are both 15 s; .NET
+            // reports the token's cancellation.
+            "The operation was canceled.".to_string()
         }
         HttpError::Canceled => "The operation was canceled.".to_string(),
         HttpError::Transport(m) => m,
@@ -102,7 +104,7 @@ mod tests {
         assert_eq!(download_error_message(HttpError::TooLarge), "Unity library archive exceeds the download limit.");
         assert_eq!(
             download_error_message(HttpError::Timeout),
-            "The request was canceled due to the configured HttpClient.Timeout of 15 seconds elapsing."
+            "The operation was canceled."
         );
         assert_eq!(download_error_message(HttpError::Canceled), "The operation was canceled.");
         assert_eq!(download_error_message(HttpError::Transport("x".into())), "x");

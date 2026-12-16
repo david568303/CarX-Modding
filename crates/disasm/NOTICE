@@ -1,0 +1,10 @@
+carx-disasm
+
+capstone.rs, capstone_valid.rs and x86_vex.rs reproduce the decoding
+behaviour of the Capstone disassembly framework 5.x (instruction ids,
+groups, register effects and which encodings are accepted). The validity
+tables were generated at development time by enumerating encodings through
+Capstone; no Capstone source code is included. Capstone and the LLVM tables
+it derives from are distributed under the licenses in licenses/
+(Capstone-BSD-3-Clause.txt, Capstone-LLVM.txt); their notices are kept
+with this crate and with any binary that links it.

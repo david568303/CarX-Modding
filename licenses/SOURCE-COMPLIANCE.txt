@@ -1,0 +1,30 @@
+CORRESPONDING SOURCE AND REPLACEMENT INSTRUCTIONS
+
+SOURCE-DOWNLOADS.txt at the root of the runtime ZIP identifies the complete,
+corresponding source revisions for the Rust loader (a translation of the
+modified UnityDoorstop fork, LGPL-2.1), BepInEx, Il2CppInterop and Dobby.
+The CarX-Modding revision includes the compatibility source, notices and the
+Dobby patches; the Rust loader repository contains the loader source and its
+build tool (xtask) needed to rebuild winhttp.dll. The upstream components
+keep their original licenses.
+
+BUILDING REPLACEMENTS
+
+Follow the pinned build instructions linked in SOURCE-DOWNLOADS.txt.
+Build winhttp.dll from the Rust loader source with a stable Rust toolchain
+for x86_64-pc-windows-msvc (cargo run -p xtask -- build-doorstop). For
+BepInEx and Il2CppInterop, use the pinned upstream project files and feeds.
+For the Dobby build, use the patches and build tool in the sources (Visual
+Studio x64 toolchain and CMake). ABI-compatible replacements need not be
+identical to the original builds byte for byte.
+
+INSTALLING REPLACEMENTS
+
+Close the game. Install compatible rebuilt versions at their runtime paths:
+  winhttp.dll
+  BepInEx/core/ (BepInEx, Il2CppInterop and Dobby DLLs)
+Start the game normally to load your replacements.
+
+This project allows modifying and replacing LGPL components and reverse
+engineering needed to debug those modifications. It imposes no signature
+gate on replacement libraries.

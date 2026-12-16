@@ -221,12 +221,13 @@ fn load_license_manifest(root: &Path) -> Res<Value> {
     json::parse(&read_text(&root.wjoin("licenses/manifest.json"))?)
 }
 
+/// The Capstone notices stay: the Rust loader links carx-disasm, whose
+/// validity tables were generated from Capstone (crates/disasm/NOTICE).
 fn excluded_notice(file: &str) -> bool {
-    pinned::LEGACY_NOTICES.iter().chain(pinned::CAPSTONE_NATIVE_NOTICES.iter()).any(|n| n.eq_ignore_ascii_case(file))
+    pinned::LEGACY_NOTICES.iter().any(|n| n.eq_ignore_ascii_case(file))
 }
 
 /// `$licenses.notices = @($licenses.notices | Where-Object file -NotIn $legacyNotices)`,
-/// with the Capstone native notices excluded as well.
 fn filtered_manifest(mut manifest: Value) -> Value {
     if let Value::Object(items) = &mut manifest {
         for (k, v) in items.iter_mut() {
@@ -368,7 +369,14 @@ fn licenses_lines(inp: &PackageInputs, manifest: &Value, srcs: &[Source], loader
     lines.push(manifest.to_dotnet());
     lines.push(String::new());
     lines.push(format!("===== {source_compliance} ====="));
-    let compliance = read_text(&root.join(source_compliance))?;
+    // The Rust loader's own compliance text (its replacement paths differ
+    // from the C loader's); the original's is used only if it is absent.
+    let rust_compliance = inp.loader_root.join("licenses").join("SOURCE-COMPLIANCE.txt");
+    let compliance = if rust_compliance.is_file() {
+        read_text(&rust_compliance)?
+    } else {
+        read_text(&root.join(source_compliance))?
+    };
     lines.push(
         compliance
             .replace("SOURCE-DOWNLOADS.txt at the root of the runtime ZIP", "The exact corresponding source section below")
@@ -712,7 +720,7 @@ mod tests {
         let m = json::parse(r#"{"notices":[{"file":"Python-LICENSE.txt"},{"file":"Iced-MIT.txt"},{"file":"Capstone-LLVM.txt"},{"file":"Capstone.NET-MIT.txt"}]}"#).unwrap();
         let f = filtered_manifest(m);
         let names: Vec<&str> = f.get("notices").unwrap().as_array().unwrap().iter().map(|n| n.get("file").unwrap().as_str().unwrap()).collect();
-        assert_eq!(names, ["Iced-MIT.txt", "Capstone.NET-MIT.txt"]);
+        assert_eq!(names, ["Iced-MIT.txt", "Capstone-LLVM.txt", "Capstone.NET-MIT.txt"]);
     }
 
     #[test]
@@ -777,6 +785,10 @@ mod tests {
         run_git(&proj, &["add", "-A"]);
         run_git(&proj, &["commit", "-q", "-m", "p"]);
         write(&rs.wjoin("src/lib.rs"), b"// loader\n");
+        write(
+            &rs.wjoin("licenses/SOURCE-COMPLIANCE.txt"),
+            &std::fs::read(super::super::commands::workspace_root().join("licenses").join("SOURCE-COMPLIANCE.txt")).unwrap(),
+        );
         run_git(&rs, &["init", "-q"]);
         run_git(&rs, &["add", "-A"]);
         run_git(&rs, &["commit", "-q", "-m", "r"]);
@@ -851,11 +863,15 @@ mod tests {
         assert!(licenses.contains("\r\n\r\n===== LICENSE =====\r\nMIT\n\r\n"));
         assert!(licenses.contains("See the exact corresponding source section below."));
         assert!(licenses.contains("===== licenses/dotnet-LICENSE.txt =====\r\ndotnet\n\r\n\r\n===== licenses/Iced-MIT.txt ====="));
-        assert!(!licenses.contains("===== licenses/Capstone-LLVM.txt"));
+        // Capstone notices are kept (carx-disasm's tables; crates/disasm/NOTICE).
+        assert!(licenses.contains("===== licenses/Capstone-LLVM.txt"));
         assert!(licenses.contains("===== licenses/UnityDoorstop-fork-LGPL.txt =====\r\nLGPL fork text\n\r\n"));
         assert!(licenses.contains("{\r\n  \"format\": 1,\r\n  \"notices\": [\r\n    {\r\n      \"file\": \"Iced-MIT.txt\""));
-        assert!(!licenses.contains("\"Capstone-LLVM.txt\""));
-        assert!(licenses.contains("Read The exact corresponding source section below."));
+        assert!(licenses.contains("\"Capstone-LLVM.txt\""));
+        // The Rust loader's own compliance text replaces the C loader's.
+        assert!(licenses.contains("===== licenses/SOURCE-COMPLIANCE.txt =====\r\nCORRESPONDING SOURCE AND REPLACEMENT INSTRUCTIONS"));
+        assert!(licenses.contains("The exact corresponding source section below identifies the complete,"));
+        assert!(!licenses.contains("BepInEx/core/CarX.Capstone.dll"));
         assert!(licenses.contains("https://codeload.github.com/owner/carx-rs/zip/"));
         assert!(!licenses.contains("capstone-engine"));
         assert!(licenses.ends_with("/tools/README.md\r\n"));

@@ -142,20 +142,40 @@ pub fn inflate64(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
     inflate_mode(data, max_output, true)
 }
 
+const LIMIT: &str = "output exceeds limit";
+
+/// Decodes at most `max_output` bytes and stops there without error, as a
+/// .NET `ZipArchiveEntry` stream stops at the entry's declared length.
+/// Malformed data before that point is still an error.
+pub fn inflate_prefix(data: &[u8], max_output: usize, deflate64: bool) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    match run(data, max_output, deflate64, &mut out) {
+        Err(e) if e.0 == LIMIT => Ok(out),
+        Err(e) => Err(e),
+        Ok(()) => Ok(out),
+    }
+}
+
 fn inflate_mode(data: &[u8], max_output: usize, deflate64: bool) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    run(data, max_output, deflate64, &mut out)?;
+    Ok(out)
+}
+
+fn run(data: &[u8], max_output: usize, deflate64: bool, out: &mut Vec<u8>) -> Result<()> {
     let mut br = BitReader::new(data);
-    let mut out: Vec<u8> = Vec::new();
+    let out = out;
     loop {
         let last = br.bits(1)?;
         match br.bits(2)? {
-            0 => stored(&mut br, &mut out, max_output)?,
+            0 => stored(&mut br, out, max_output)?,
             1 => {
                 let (lit, dist) = fixed_tables(deflate64)?;
-                codes(&mut br, &mut out, &lit, &dist, max_output, deflate64)?;
+                codes(&mut br, out, &lit, &dist, max_output, deflate64)?;
             }
             2 => {
                 let (lit, dist) = dynamic_tables(&mut br, deflate64)?;
-                codes(&mut br, &mut out, &lit, &dist, max_output, deflate64)?;
+                codes(&mut br, out, &lit, &dist, max_output, deflate64)?;
             }
             _ => return err("invalid block type"),
         }
@@ -163,7 +183,7 @@ fn inflate_mode(data: &[u8], max_output: usize, deflate64: bool) -> Result<Vec<u
             break;
         }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn stored(br: &mut BitReader<'_>, out: &mut Vec<u8>, max_output: usize) -> Result<()> {
@@ -173,11 +193,12 @@ fn stored(br: &mut BitReader<'_>, out: &mut Vec<u8>, max_output: usize) -> Resul
     if len != (!nlen & 0xffff) {
         return err("stored block length check failed");
     }
-    if out.len() + len > max_output {
-        return err("output exceeds limit");
-    }
     for _ in 0..len {
-        out.push(br.bits(8)? as u8);
+        let b = br.bits(8)? as u8;
+        if out.len() >= max_output {
+            return err(LIMIT);
+        }
+        out.push(b);
     }
     Ok(())
 }
@@ -264,7 +285,7 @@ fn codes(
         let sym = lit.decode(br)? as usize;
         if sym < 256 {
             if out.len() >= max_output {
-                return err("output exceeds limit");
+                return err(LIMIT);
             }
             out.push(sym as u8);
         } else if sym == 256 {
@@ -288,11 +309,13 @@ fn codes(
             if d > out.len() {
                 return err("distance too far back");
             }
-            if out.len() + len > max_output {
-                return err("output exceeds limit");
-            }
+            // Output up to the limit is kept, so a prefix decode returns
+            // exactly `max_output` bytes.
             let start = out.len() - d;
             for k in 0..len {
+                if out.len() >= max_output {
+                    return err(LIMIT);
+                }
                 let b = out[start + k];
                 out.push(b);
             }
@@ -358,6 +381,13 @@ mod tests {
             }
             b
         }
+    }
+
+    #[test]
+    fn prefix_stops_at_limit() {
+        let data = unhex("011400ebff73746f72656420626c6f636b207061796c6f6164");
+        assert_eq!(inflate_prefix(&data, 6, false).unwrap(), b"stored");
+        assert!(inflate(&data, 6).is_err());
     }
 
     #[test]

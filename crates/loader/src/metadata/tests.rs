@@ -71,7 +71,7 @@ fn cache_reuse_requires_input_and_output_identities() {
     let f = fixture("identity");
     let calls = Cell::new(0);
     let mut lines: Vec<String> = Vec::new();
-    let mut run = |lines: &mut Vec<String>| {
+    let run = |lines: &mut Vec<String>| {
         prepare_with(&f.paths, &mut |m| {
             lines.push(m.to_string());
             Ok(())

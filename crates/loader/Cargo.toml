@@ -2,7 +2,8 @@
 name = "carx-loader"
 version.workspace = true
 edition.workspace = true
-license.workspace = true
+# A translation of the LGPL-2.1 UnityDoorstop loader (see NOTICE, LICENSE).
+license = "LGPL-2.1-only"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

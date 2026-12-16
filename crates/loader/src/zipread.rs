@@ -6,7 +6,7 @@
 //! Every failure is an `InvalidDataException` in .NET; it is reported here
 //! as `Err(message)` with the .NET message text.
 
-use carx_inflate::{inflate, inflate64};
+use carx_inflate::inflate_prefix;
 
 pub struct ZipEntry {
     /// `ZipArchiveEntry.FullName`: the name decoded as UTF-8.
@@ -221,7 +221,8 @@ impl<'a> ZipArchive<'a> {
             return Ok(body.to_vec());
         }
         let limit = usize::try_from(entry.length).unwrap_or(usize::MAX);
-        let decoded = if entry.method == 9 { inflate64(body, limit) } else { inflate(body, limit) };
+        // The entry stream ends at the declared length (`Length`).
+        let decoded = inflate_prefix(body, limit, entry.method == 9);
         decoded.map_err(|e| format!("The archive entry was compressed using an unsupported compression method or is corrupt ({e})."))
     }
 }
