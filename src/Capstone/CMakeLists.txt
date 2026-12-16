@@ -851,3 +851,5 @@ endif()
 
 set(CPACK_PROJECT_CONFIG_FILE "${CMAKE_SOURCE_DIR}/CPackConfig.cmake")
 include(CPackConfig.txt)
+
+include("${CMAKE_CURRENT_LIST_DIR}/msvc-provenance.cmake")

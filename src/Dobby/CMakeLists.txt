@@ -505,3 +505,5 @@ endif()
 
 add_subdirectory(example)
 
+
+include("${CMAKE_CURRENT_LIST_DIR}/msvc-provenance.cmake")
