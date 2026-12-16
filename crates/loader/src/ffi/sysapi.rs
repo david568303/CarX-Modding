@@ -398,6 +398,7 @@ const WINHTTP_AUTH_SCHEME_DIGEST: u32 = 0x8;
 const WINHTTP_AUTH_SCHEME_NEGOTIATE: u32 = 0x10;
 const HTTP_STATUS_PROXY_AUTH_REQ: u32 = 407;
 const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
+const WINHTTP_OPTION_DISABLE_SECURE_PROTOCOL_FALLBACK: u32 = 144;
 const WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER: u32 = 0x8;
 const WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: u32 = 0x10;
 const PROGRESS_CONNECTED: u32 = 1;
@@ -479,6 +480,12 @@ pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u
     let ms = remaining_ms()?;
     // SAFETY: `session` is a live session handle.
     unsafe { (api.set_timeouts)(session, ms, ms, ms, ms) };
+    // One TLS attempt per connection, as SslStream makes: by default WinHTTP
+    // retries a failed handshake with a second, reduced ClientHello (secure
+    // protocol fallback), which .NET never sends. Session-level option.
+    let no_fallback: u32 = 1;
+    // SAFETY: the option buffer is a BOOL of the size given.
+    unsafe { (api.set_option)(session, WINHTTP_OPTION_DISABLE_SECURE_PROTOCOL_FALLBACK, (&no_fallback as *const u32).cast(), 4) };
 
     let watchdog = Watchdog::start(deadline, api.close);
     let system = system_proxy::get();
@@ -489,9 +496,20 @@ pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u
         let route = system.route(&target, &current);
         let mut cursor = system_proxy::Cursor::new(route.proxies, route.multi);
         let mut via = cursor.read_next();
-        let (request, head) = loop {
+        let (mut got, head) = loop {
             let ms = remaining_ms()?;
-            match send_hop(&api, session, &mut handles, &watchdog, &target, via.as_ref(), route.credentials.as_deref(), ms) {
+            let attempt = match via.as_ref() {
+                // WinHTTP will not send a loopback target to a proxy.
+                Some(p) if target.loopback => {
+                    let credential = route.credentials.as_deref().and_then(|f| f(p));
+                    raw::send_hop(&target, p, credential, deadline).map(|(r, status, reason, location, content_length)| {
+                        (Got::Raw(Box::new(r)), Head { status, reason, location, content_length })
+                    })
+                }
+                _ => send_hop(&api, session, &mut handles, &watchdog, &target, via.as_ref(), route.credentials.as_deref(), ms)
+                    .map(|(h, head)| (Got::Win(h), head)),
+            };
+            match attempt {
                 Ok(done) => break done,
                 Err(e) if e.connect_failure && cursor.multi => match cursor.read_next_after_failure() {
                     Some(next) => via = Some(next),
@@ -546,12 +564,22 @@ pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u
             if watchdog.fired() || Instant::now() >= deadline {
                 break Err(HttpError::Canceled);
             }
-            let mut got: u32 = 0;
-            // SAFETY: `chunk` has `chunk.len()` writable bytes; `got` is an
-            // out-pointer. A handle closed by the watchdog makes this fail.
-            if unsafe { (api.read)(request, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut got) } == 0 {
-                break Err(fail("read"));
-            }
+            let got: u32 = match &mut got {
+                Got::Raw(r) => match r.read(&mut chunk) {
+                    Ok(n) => n as u32,
+                    Err(e) => break Err(e),
+                },
+                Got::Win(request) => {
+                    let mut n: u32 = 0;
+                    // SAFETY: `chunk` has `chunk.len()` writable bytes; `n` is
+                    // an out-pointer. A handle closed by the watchdog makes
+                    // this fail.
+                    if unsafe { (api.read)(*request, chunk.as_mut_ptr().cast(), chunk.len() as u32, &mut n) } == 0 {
+                        break Err(fail("read"));
+                    }
+                    n
+                }
+            };
             if got == 0 {
                 // ContentLengthReadStream: an early end is an IOException.
                 if let Some(n) = head.content_length {
@@ -572,6 +600,13 @@ pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u
         watchdog.release(api.close);
         return outcome.map(|()| Some(body));
     }
+}
+
+/// The response being read: a WinHTTP request, or the raw connection used
+/// for a loopback target through a proxy.
+enum Got {
+    Win(Handle),
+    Raw(Box<raw::Response>),
 }
 
 /// One request through `via` (or direct): connect, open, set the proxy,
@@ -1177,6 +1212,1812 @@ mod system_proxy {
     }
 }
 
+/// HTTP/1.1 over a plain socket and Schannel, for the one request shape
+/// WinHTTP refuses to send: a **loopback** target through a proxy. WinHTTP
+/// always goes direct to 127.0.0.0/8, `localhost` and `[::1]`, with no
+/// option or bypass token to stop it (every option 1..199 and the
+/// `<-loopback>`, `<-local>`, `-<loopback>` tokens were tried on the wire),
+/// while .NET 6 sends such requests to the proxy like any other.
+///
+/// This follows what `SocketsHttpHandler` puts on the wire (captured from
+/// the original `Download` on .NET 6.0.7):
+///
+/// * HTTP target: `GET http://host[:port]/path HTTP/1.1`, `Host: host[:port]`,
+///   nothing else, to the proxy.
+/// * HTTPS target: `CONNECT idnhost:port HTTP/1.1`, `Host: idnhost:port`
+///   (the IPv6 `IdnHost` has no brackets), then TLS through the tunnel with
+///   the host as the TLS target name, then `GET /path` with `Host`.
+/// * Proxy authentication on 407 with the environment credential: Negotiate,
+///   NTLM (SSPI), Digest (`AuthenticationHelper.Digest`), Basic, in that
+///   order; Digest retried once on `stale=true`.
+/// * Timeouts by phase as `http_get` reports them; socket errors as the OS
+///   text plus ` (host:port)`; TLS failures as .NET's message.
+mod raw {
+    use super::proxy::{Credential, ProxyUri, Target};
+    use super::{system_message, wide, win, HopError, HttpError};
+    use core::ffi::c_void;
+    use core::ptr;
+    use std::io;
+    use std::time::Instant;
+
+    const SSL_FAILED: &str = "The SSL connection could not be established, see inner exception.";
+    const PREMATURE: &str = "The response ended prematurely.";
+
+    /// Where the request is, to classify a timeout as `http_get` does.
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Phase {
+        /// TCP connect, proxy CONNECT, TLS handshake: "A task was canceled."
+        Connecting,
+        /// Request sent, waiting for the response head.
+        Waiting,
+        /// Reading the body.
+        Body,
+    }
+
+    fn fail(error: HttpError) -> HopError {
+        HopError { error, connect_failure: false }
+    }
+
+    fn timeout_for(phase: Phase) -> HttpError {
+        match phase {
+            Phase::Connecting => HttpError::ConnectTimeout,
+            Phase::Waiting => HttpError::Timeout,
+            Phase::Body => HttpError::Canceled,
+        }
+    }
+
+    /// Remaining time, or the phase's timeout error.
+    fn left(deadline: Instant, phase: Phase) -> Result<std::time::Duration, HttpError> {
+        deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()).ok_or_else(|| timeout_for(phase))
+    }
+
+    fn is_timeout(e: &io::Error) -> bool {
+        matches!(e.kind(), io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock)
+    }
+
+    // -----------------------------------------------------------------------
+    // Schannel (SSPI)
+    // -----------------------------------------------------------------------
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct SecHandle {
+        lower: usize,
+        upper: usize,
+    }
+
+    #[repr(C)]
+    struct SecBuffer {
+        cb: u32,
+        kind: u32,
+        pv: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct SecBufferDesc {
+        version: u32,
+        count: u32,
+        buffers: *mut SecBuffer,
+    }
+
+    /// `SCH_CREDENTIALS` (version 5), as SslStream uses on Windows versions
+    /// with TLS 1.3.
+    #[repr(C)]
+    struct SchCredentials {
+        version: u32,
+        cred_format: u32,
+        creds: u32,
+        pa_cred: *mut c_void,
+        root_store: *mut c_void,
+        mappers: u32,
+        aph_mappers: *mut c_void,
+        session_lifespan: u32,
+        flags: u32,
+        tls_parameters: u32,
+        p_tls_parameters: *mut c_void,
+    }
+
+    /// `SEC_WINNT_AUTH_IDENTITY_W`.
+    #[repr(C)]
+    struct AuthIdentity {
+        user: *const u16,
+        user_length: u32,
+        domain: *const u16,
+        domain_length: u32,
+        password: *const u16,
+        password_length: u32,
+        flags: u32,
+    }
+
+    #[repr(C)]
+    struct StreamSizes {
+        header: u32,
+        trailer: u32,
+        max_message: u32,
+        buffers: u32,
+        block_size: u32,
+    }
+
+    type AcquireFn = unsafe extern "system" fn(*const u16, *const u16, u32, *mut c_void, *mut c_void, *mut c_void, *mut c_void, *mut SecHandle, *mut i64) -> i32;
+    type InitFn = unsafe extern "system" fn(
+        *mut SecHandle,
+        *mut SecHandle,
+        *const u16,
+        u32,
+        u32,
+        u32,
+        *mut SecBufferDesc,
+        u32,
+        *mut SecHandle,
+        *mut SecBufferDesc,
+        *mut u32,
+        *mut i64,
+    ) -> i32;
+    type QueryFn = unsafe extern "system" fn(*mut SecHandle, u32, *mut c_void) -> i32;
+    type EncryptFn = unsafe extern "system" fn(*mut SecHandle, u32, *mut SecBufferDesc, u32) -> i32;
+    type DecryptFn = unsafe extern "system" fn(*mut SecHandle, *mut SecBufferDesc, u32, *mut u32) -> i32;
+    type FreeBufferFn = unsafe extern "system" fn(*mut c_void) -> i32;
+    type HandleFn = unsafe extern "system" fn(*mut SecHandle) -> i32;
+    type ApplyFn = unsafe extern "system" fn(*mut SecHandle, *mut SecBufferDesc) -> i32;
+    type GenRandomFn = unsafe extern "system" fn(*mut c_void, *mut u8, u32, u32) -> i32;
+
+    /// SSPI from the system `secur32.dll`, loaded on first use (the loader
+    /// adds no static import for this rarely used path).
+    struct Sspi {
+        acquire: AcquireFn,
+        init: InitFn,
+        query: QueryFn,
+        encrypt: EncryptFn,
+        decrypt: DecryptFn,
+        free_buffer: FreeBufferFn,
+        delete_context: HandleFn,
+        free_credentials: HandleFn,
+        apply_control: ApplyFn,
+    }
+
+    fn sspi() -> Option<&'static Sspi> {
+        static SSPI: std::sync::OnceLock<Option<Sspi>> = std::sync::OnceLock::new();
+        SSPI.get_or_init(|| {
+            let m = super::system_module("secur32.dll")?;
+            Some(Sspi {
+                acquire: bind!(m, "AcquireCredentialsHandleW", AcquireFn),
+                init: bind!(m, "InitializeSecurityContextW", InitFn),
+                query: bind!(m, "QueryContextAttributesW", QueryFn),
+                encrypt: bind!(m, "EncryptMessage", EncryptFn),
+                decrypt: bind!(m, "DecryptMessage", DecryptFn),
+                free_buffer: bind!(m, "FreeContextBuffer", FreeBufferFn),
+                delete_context: bind!(m, "DeleteSecurityContext", HandleFn),
+                free_credentials: bind!(m, "FreeCredentialsHandle", HandleFn),
+                apply_control: bind!(m, "ApplyControlToken", ApplyFn),
+            })
+        })
+        .as_ref()
+    }
+
+    /// `SEC_E_INTERNAL_ERROR`, when `secur32.dll` cannot be loaded.
+    const SEC_E_UNAVAILABLE: i32 = 0x8009_0304u32 as i32;
+
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    unsafe fn AcquireCredentialsHandleW(
+        principal: *const u16,
+        package: *const u16,
+        use_: u32,
+        logon_id: *mut c_void,
+        auth_data: *mut c_void,
+        get_key: *mut c_void,
+        get_key_arg: *mut c_void,
+        cred: *mut SecHandle,
+        expiry: *mut i64,
+    ) -> i32 {
+        // SAFETY: forwarded unchanged to the documented export (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe { (s.acquire)(principal, package, use_, logon_id, auth_data, get_key, get_key_arg, cred, expiry) })
+    }
+
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    unsafe fn InitializeSecurityContextW(
+        cred: *mut SecHandle,
+        context: *mut SecHandle,
+        target: *const u16,
+        req: u32,
+        reserved1: u32,
+        data_rep: u32,
+        input: *mut SecBufferDesc,
+        reserved2: u32,
+        new_context: *mut SecHandle,
+        output: *mut SecBufferDesc,
+        attrs: *mut u32,
+        expiry: *mut i64,
+    ) -> i32 {
+        // SAFETY: forwarded unchanged to the documented export (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe {
+            (s.init)(cred, context, target, req, reserved1, data_rep, input, reserved2, new_context, output, attrs, expiry)
+        })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn QueryContextAttributesW(context: *mut SecHandle, attribute: u32, buffer: *mut c_void) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe { (s.query)(context, attribute, buffer) })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn EncryptMessage(context: *mut SecHandle, qop: u32, message: *mut SecBufferDesc, seq: u32) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe { (s.encrypt)(context, qop, message, seq) })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn DecryptMessage(context: *mut SecHandle, message: *mut SecBufferDesc, seq: u32, qop: *mut u32) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe { (s.decrypt)(context, message, seq, qop) })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn FreeContextBuffer(buffer: *mut c_void) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe { (s.free_buffer)(buffer) })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn DeleteSecurityContext(context: *mut SecHandle) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe { (s.delete_context)(context) })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn FreeCredentialsHandle(cred: *mut SecHandle) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe { (s.free_credentials)(cred) })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn ApplyControlToken(context: *mut SecHandle, input: *mut SecBufferDesc) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        sspi().map_or(SEC_E_UNAVAILABLE, |s| unsafe { (s.apply_control)(context, input) })
+    }
+
+    /// `BCryptGenRandom` from the system `bcrypt.dll` (loaded on use).
+    #[allow(non_snake_case)]
+    unsafe fn BCryptGenRandom(alg: *mut c_void, buffer: *mut u8, len: u32, flags: u32) -> i32 {
+        static GEN: std::sync::OnceLock<Option<GenRandomFn>> = std::sync::OnceLock::new();
+        let f = GEN.get_or_init(|| {
+            let m = super::system_module("bcrypt.dll")?;
+            Some(bind!(m, "BCryptGenRandom", GenRandomFn))
+        });
+        // SAFETY: forwarded unchanged (caller contract).
+        f.map_or(-1, |f| unsafe { f(alg, buffer, len, flags) })
+    }
+
+    /// The start of `CERT_CONTEXT` (encoding, encoded bytes, info, store).
+    #[repr(C)]
+    struct CertContext {
+        encoding: u32,
+        encoded: *mut u8,
+        encoded_len: u32,
+        info: *mut c_void,
+        store: *mut c_void,
+    }
+
+    /// `CERT_CHAIN_PARA` with `RequestedUsage` inlined: `CERT_USAGE_MATCH`
+    /// and its `CERT_ENHKEY_USAGE` are 8-byte aligned (x64), hence the
+    /// padding.
+    #[repr(C)]
+    struct CertChainPara {
+        size: u32,
+        _pad0: u32,
+        usage_type: u32,
+        _pad1: u32,
+        usage_count: u32,
+        usage: *mut *mut u8,
+    }
+
+    /// The start of `CERT_CHAIN_CONTEXT` (size, then `CERT_TRUST_STATUS`).
+    #[repr(C)]
+    struct CertChainContext {
+        size: u32,
+        error_status: u32,
+        info_status: u32,
+    }
+
+    #[repr(C)]
+    struct SslExtraPolicyPara {
+        size: u32,
+        auth_type: u32,
+        checks: u32,
+        server_name: *mut u16,
+    }
+
+    #[repr(C)]
+    struct ChainPolicyPara {
+        size: u32,
+        flags: u32,
+        extra: *mut c_void,
+    }
+
+    #[repr(C)]
+    struct ChainPolicyStatus {
+        size: u32,
+        error: u32,
+        chain_index: i32,
+        element_index: i32,
+        extra: *mut c_void,
+    }
+
+    // -----------------------------------------------------------------------
+    // Winsock, from System32's ws2_32.dll loaded on first use (std::net would
+    // add a load-time import; the original loader imported only kernel32 and
+    // shell32).
+    // -----------------------------------------------------------------------
+
+    type Socket = usize;
+    const INVALID_SOCKET: Socket = usize::MAX;
+
+    /// `ADDRINFOW`.
+    #[repr(C)]
+    struct AddrInfoW {
+        flags: i32,
+        family: i32,
+        socktype: i32,
+        protocol: i32,
+        addrlen: usize,
+        canonname: *mut u16,
+        addr: *mut c_void,
+        next: *mut AddrInfoW,
+    }
+
+    /// `fd_set` for one socket.
+    #[repr(C)]
+    struct FdSet {
+        count: u32,
+        sockets: [Socket; 1],
+    }
+
+    #[repr(C)]
+    struct TimeVal {
+        sec: i32,
+        usec: i32,
+    }
+
+    struct Ws2 {
+        startup: unsafe extern "system" fn(u16, *mut u8) -> i32,
+        getaddrinfo: unsafe extern "system" fn(*const u16, *const u16, *const AddrInfoW, *mut *mut AddrInfoW) -> i32,
+        freeaddrinfo: unsafe extern "system" fn(*mut AddrInfoW),
+        socket: unsafe extern "system" fn(i32, i32, i32) -> Socket,
+        connect: unsafe extern "system" fn(Socket, *const c_void, i32) -> i32,
+        ioctlsocket: unsafe extern "system" fn(Socket, i32, *mut u32) -> i32,
+        select: unsafe extern "system" fn(i32, *mut FdSet, *mut FdSet, *mut FdSet, *const TimeVal) -> i32,
+        getsockopt: unsafe extern "system" fn(Socket, i32, i32, *mut u8, *mut i32) -> i32,
+        setsockopt: unsafe extern "system" fn(Socket, i32, i32, *const u8, i32) -> i32,
+        send: unsafe extern "system" fn(Socket, *const u8, i32, i32) -> i32,
+        recv: unsafe extern "system" fn(Socket, *mut u8, i32, i32) -> i32,
+        closesocket: unsafe extern "system" fn(Socket) -> i32,
+        last_error: unsafe extern "system" fn() -> i32,
+    }
+
+    fn ws2() -> Option<&'static Ws2> {
+        static WS2: std::sync::OnceLock<Option<Ws2>> = std::sync::OnceLock::new();
+        WS2.get_or_init(|| {
+            let m = super::system_module("ws2_32.dll")?;
+            let w = Ws2 {
+                startup: bind!(m, "WSAStartup", unsafe extern "system" fn(u16, *mut u8) -> i32),
+                getaddrinfo: bind!(m, "GetAddrInfoW", unsafe extern "system" fn(*const u16, *const u16, *const AddrInfoW, *mut *mut AddrInfoW) -> i32),
+                freeaddrinfo: bind!(m, "FreeAddrInfoW", unsafe extern "system" fn(*mut AddrInfoW)),
+                socket: bind!(m, "socket", unsafe extern "system" fn(i32, i32, i32) -> Socket),
+                connect: bind!(m, "connect", unsafe extern "system" fn(Socket, *const c_void, i32) -> i32),
+                ioctlsocket: bind!(m, "ioctlsocket", unsafe extern "system" fn(Socket, i32, *mut u32) -> i32),
+                select: bind!(m, "select", unsafe extern "system" fn(i32, *mut FdSet, *mut FdSet, *mut FdSet, *const TimeVal) -> i32),
+                getsockopt: bind!(m, "getsockopt", unsafe extern "system" fn(Socket, i32, i32, *mut u8, *mut i32) -> i32),
+                setsockopt: bind!(m, "setsockopt", unsafe extern "system" fn(Socket, i32, i32, *const u8, i32) -> i32),
+                send: bind!(m, "send", unsafe extern "system" fn(Socket, *const u8, i32, i32) -> i32),
+                recv: bind!(m, "recv", unsafe extern "system" fn(Socket, *mut u8, i32, i32) -> i32),
+                closesocket: bind!(m, "closesocket", unsafe extern "system" fn(Socket) -> i32),
+                last_error: bind!(m, "WSAGetLastError", unsafe extern "system" fn() -> i32),
+            };
+            let mut data = [0u8; 512];
+            // SAFETY: `data` is larger than WSADATA; version 2.2.
+            (unsafe { (w.startup)(0x0202, data.as_mut_ptr()) } == 0).then_some(w)
+        })
+        .as_ref()
+    }
+
+    const SOCK_STREAM: i32 = 1;
+    const IPPROTO_TCP: i32 = 6;
+    const SOL_SOCKET: i32 = 0xFFFF;
+    const SO_ERROR: i32 = 0x1007;
+    const SO_SNDTIMEO: i32 = 0x1005;
+    const SO_RCVTIMEO: i32 = 0x1006;
+    const TCP_NODELAY: i32 = 1;
+    const FIONBIO: i32 = 0x8004_667Eu32 as i32;
+    const WSAEWOULDBLOCK: i32 = 10035;
+    const WSAETIMEDOUT: i32 = 10060;
+    const WSAHOST_NOT_FOUND: u32 = 11001;
+
+    /// A connected TCP socket with the reads and writes `raw` needs. Errors
+    /// are `io::Error`s of the Winsock codes (10060 is `TimedOut`).
+    struct Sock {
+        s: Socket,
+        w: &'static Ws2,
+    }
+
+    impl Drop for Sock {
+        fn drop(&mut self) {
+            // SAFETY: the socket was opened by `connect` and is closed once.
+            unsafe { (self.w.closesocket)(self.s) };
+        }
+    }
+
+    enum ConnectError {
+        /// The phase deadline passed.
+        Timeout,
+        /// Name resolution or every address failed: the Winsock code.
+        Failed(u32),
+    }
+
+    impl Sock {
+        fn last(&self) -> io::Error {
+            // SAFETY: no preconditions.
+            io::Error::from_raw_os_error(unsafe { (self.w.last_error)() })
+        }
+
+        /// `Socket.ConnectAsync(DnsEndPoint)`: resolve, then each address in
+        /// turn within the deadline; the last failure is reported.
+        fn connect(host: &str, port: u16, deadline: Instant) -> Result<Sock, ConnectError> {
+            let w = ws2().ok_or(ConnectError::Failed(WSAHOST_NOT_FOUND))?;
+            let node = wide(host);
+            let service = wide(&port.to_string());
+            let hints = AddrInfoW { flags: 0, family: 0, socktype: SOCK_STREAM, protocol: IPPROTO_TCP, addrlen: 0, canonname: ptr::null_mut(), addr: ptr::null_mut(), next: ptr::null_mut() };
+            let mut list: *mut AddrInfoW = ptr::null_mut();
+            // SAFETY: strings are NUL-terminated; `list` receives the result.
+            let r = unsafe { (w.getaddrinfo)(node.as_ptr(), service.as_ptr(), &hints, &mut list) };
+            if r != 0 {
+                return Err(ConnectError::Failed(r as u32));
+            }
+            let mut last = 10061u32;
+            let mut ai = list;
+            let mut result = Err(ConnectError::Failed(last));
+            while !ai.is_null() {
+                // SAFETY: `ai` walks the list GetAddrInfoW returned.
+                let info = unsafe { &*ai };
+                ai = info.next;
+                let Some(remain) = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero()) else {
+                    result = Err(ConnectError::Timeout);
+                    break;
+                };
+                // SAFETY: plain arguments.
+                let s = unsafe { (w.socket)(info.family, SOCK_STREAM, IPPROTO_TCP) };
+                if s == INVALID_SOCKET {
+                    continue;
+                }
+                let sock = Sock { s, w };
+                let mut on = 1u32;
+                // SAFETY: non-blocking connect, waited with select below.
+                unsafe { (w.ioctlsocket)(s, FIONBIO, &mut on) };
+                // SAFETY: `addr`/`addrlen` come from GetAddrInfoW.
+                let c = unsafe { (w.connect)(s, info.addr, info.addrlen as i32) };
+                // SAFETY: no preconditions.
+                let code = if c == 0 { 0 } else { unsafe { (w.last_error)() } };
+                if c != 0 && code != WSAEWOULDBLOCK {
+                    last = code as u32;
+                    result = Err(ConnectError::Failed(last));
+                    continue;
+                }
+                if c != 0 {
+                    let mut wfds = FdSet { count: 1, sockets: [s] };
+                    let mut efds = FdSet { count: 1, sockets: [s] };
+                    let tv = TimeVal { sec: remain.as_secs().min(i32::MAX as u64) as i32, usec: remain.subsec_micros() as i32 };
+                    // SAFETY: both sets hold the one socket; `tv` is valid.
+                    let n = unsafe { (w.select)(0, ptr::null_mut(), &mut wfds, &mut efds, &tv) };
+                    if n == 0 {
+                        result = Err(ConnectError::Timeout);
+                        break;
+                    }
+                    if efds.count > 0 || n < 0 {
+                        let mut err = 0i32;
+                        let mut len = 4i32;
+                        // SAFETY: SO_ERROR into an int.
+                        unsafe { (w.getsockopt)(s, SOL_SOCKET, SO_ERROR, (&mut err as *mut i32).cast(), &mut len) };
+                        last = if err != 0 { err as u32 } else { 10061 };
+                        result = Err(ConnectError::Failed(last));
+                        continue;
+                    }
+                }
+                let mut off = 0u32;
+                let one = 1i32;
+                // SAFETY: back to blocking; TCP_NODELAY as SocketsHttpHandler sets it.
+                unsafe {
+                    (w.ioctlsocket)(s, FIONBIO, &mut off);
+                    (w.setsockopt)(s, IPPROTO_TCP, TCP_NODELAY, (&one as *const i32).cast(), 4);
+                }
+                result = Ok(sock);
+                break;
+            }
+            // SAFETY: frees the list from GetAddrInfoW.
+            unsafe { (w.freeaddrinfo)(list) };
+            result
+        }
+
+        fn timeout(&self, opt: i32, d: Option<std::time::Duration>) -> io::Result<()> {
+            let ms: u32 = d.map_or(0, |d| d.as_millis().clamp(1, u32::MAX as u128) as u32);
+            // SAFETY: a DWORD option value.
+            unsafe { (self.w.setsockopt)(self.s, SOL_SOCKET, opt, (&ms as *const u32).cast(), 4) };
+            Ok(())
+        }
+
+        fn set_read_timeout(&mut self, d: Option<std::time::Duration>) -> io::Result<()> {
+            self.timeout(SO_RCVTIMEO, d)
+        }
+
+        fn set_write_timeout(&mut self, d: Option<std::time::Duration>) -> io::Result<()> {
+            self.timeout(SO_SNDTIMEO, d)
+        }
+
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            // SAFETY: `buf` is writable for its length.
+            let n = unsafe { (self.w.recv)(self.s, buf.as_mut_ptr(), buf.len().min(i32::MAX as usize) as i32, 0) };
+            if n < 0 { Err(self.last()) } else { Ok(n as usize) }
+        }
+
+        fn write_all(&mut self, mut data: &[u8]) -> io::Result<()> {
+            while !data.is_empty() {
+                // SAFETY: `data` is readable for its length.
+                let n = unsafe { (self.w.send)(self.s, data.as_ptr(), data.len().min(i32::MAX as usize) as i32, 0) };
+                if n <= 0 {
+                    return Err(self.last());
+                }
+                data = &data[n as usize..];
+            }
+            Ok(())
+        }
+    }
+
+    // `WSAETIMEDOUT` maps to `io::ErrorKind::TimedOut`.
+    const _: i32 = WSAETIMEDOUT;
+
+    type CertGetChainFn = unsafe extern "system" fn(
+        *mut c_void,
+        *mut CertContext,
+        *mut c_void,
+        *mut c_void,
+        *const CertChainPara,
+        u32,
+        *mut c_void,
+        *mut *mut CertChainContext,
+    ) -> i32;
+    type CertVerifyPolicyFn = unsafe extern "system" fn(*const u8, *mut CertChainContext, *const ChainPolicyPara, *mut ChainPolicyStatus) -> i32;
+    type CertFreeChainFn = unsafe extern "system" fn(*mut CertChainContext);
+
+    /// crypt32's chain functions, loaded on first use.
+    struct Crypt {
+        get_chain: CertGetChainFn,
+        verify_policy: CertVerifyPolicyFn,
+        free_chain: CertFreeChainFn,
+    }
+
+    fn crypt() -> Option<&'static Crypt> {
+        static CRYPT: std::sync::OnceLock<Option<Crypt>> = std::sync::OnceLock::new();
+        CRYPT
+            .get_or_init(|| {
+                let m = super::system_module("crypt32.dll")?;
+                Some(Crypt {
+                    get_chain: bind!(m, "CertGetCertificateChain", CertGetChainFn),
+                    verify_policy: bind!(m, "CertVerifyCertificateChainPolicy", CertVerifyPolicyFn),
+                    free_chain: bind!(m, "CertFreeCertificateChain", CertFreeChainFn),
+                })
+            })
+            .as_ref()
+    }
+
+    #[allow(non_snake_case, clippy::too_many_arguments)]
+    unsafe fn CertGetCertificateChain(
+        engine: *mut c_void,
+        cert: *mut CertContext,
+        time: *mut c_void,
+        additional: *mut c_void,
+        para: *const CertChainPara,
+        flags: u32,
+        reserved: *mut c_void,
+        chain: *mut *mut CertChainContext,
+    ) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        crypt().map_or(0, |c| unsafe { (c.get_chain)(engine, cert, time, additional, para, flags, reserved, chain) })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn CertVerifyCertificateChainPolicy(oid: *const u8, chain: *mut CertChainContext, para: *const ChainPolicyPara, status: *mut ChainPolicyStatus) -> i32 {
+        // SAFETY: forwarded unchanged (caller contract).
+        crypt().map_or(0, |c| unsafe { (c.verify_policy)(oid, chain, para, status) })
+    }
+
+    #[allow(non_snake_case)]
+    unsafe fn CertFreeCertificateChain(chain: *mut CertChainContext) {
+        if let Some(c) = crypt() {
+            // SAFETY: forwarded unchanged (caller contract).
+            unsafe { (c.free_chain)(chain) }
+        }
+    }
+
+    const SECPKG_CRED_OUTBOUND: u32 = 2;
+    const SCH_CREDENTIALS_VERSION: u32 = 5;
+    const SCH_CRED_NO_DEFAULT_CREDS: u32 = 0x10;
+    const SCH_USE_STRONG_CRYPTO: u32 = 0x0040_0000;
+    const SCH_CRED_MANUAL_CRED_VALIDATION: u32 = 0x8;
+    const SECPKG_ATTR_REMOTE_CERT_CONTEXT: u32 = 0x53;
+    const ISC_REQ_REPLAY_DETECT: u32 = 0x4;
+    const ISC_REQ_SEQUENCE_DETECT: u32 = 0x8;
+    const ISC_REQ_CONFIDENTIALITY: u32 = 0x10;
+    const ISC_REQ_ALLOCATE_MEMORY: u32 = 0x100;
+    const ISC_REQ_CONNECTION: u32 = 0x800;
+    const ISC_REQ_EXTENDED_ERROR: u32 = 0x4000;
+    const ISC_REQ_STREAM: u32 = 0x8000;
+    const SEC_E_OK: i32 = 0;
+    const SEC_I_CONTINUE_NEEDED: i32 = 0x0009_0312;
+    const SEC_I_COMPLETE_NEEDED: i32 = 0x0009_0313;
+    const SEC_I_COMPLETE_AND_CONTINUE: i32 = 0x0009_0314;
+    const SEC_I_CONTEXT_EXPIRED: i32 = 0x0009_0317;
+    const SEC_I_INCOMPLETE_CREDENTIALS: i32 = 0x0009_0320;
+    const SEC_I_RENEGOTIATE: i32 = 0x0009_0321;
+    const SEC_E_INCOMPLETE_MESSAGE: i32 = 0x8009_0318u32 as i32;
+    const SECBUFFER_EMPTY: u32 = 0;
+    const SECBUFFER_DATA: u32 = 1;
+    const SECBUFFER_TOKEN: u32 = 2;
+    const SECBUFFER_EXTRA: u32 = 5;
+    const SECBUFFER_STREAM_TRAILER: u32 = 6;
+    const SECBUFFER_STREAM_HEADER: u32 = 7;
+    const SECPKG_ATTR_STREAM_SIZES: u32 = 4;
+    const SEC_WINNT_AUTH_IDENTITY_UNICODE: u32 = 2;
+
+    fn empty_buffer() -> SecBuffer {
+        SecBuffer { cb: 0, kind: SECBUFFER_EMPTY, pv: ptr::null_mut() }
+    }
+
+    /// Takes the token SSPI allocated in `out` (ISC_REQ_ALLOCATE_MEMORY).
+    fn take_token(out: &mut SecBuffer) -> Vec<u8> {
+        if out.pv.is_null() || out.cb == 0 {
+            return Vec::new();
+        }
+        // SAFETY: SSPI allocated `cb` bytes at `pv`; they are copied, then
+        // freed once with FreeContextBuffer.
+        let v = unsafe { core::slice::from_raw_parts(out.pv as *const u8, out.cb as usize) }.to_vec();
+        // SAFETY: as above.
+        unsafe { FreeContextBuffer(out.pv) };
+        out.pv = ptr::null_mut();
+        v
+    }
+
+    /// A Schannel client session over a TCP stream.
+    struct Tls {
+        cred: SecHandle,
+        ctx: SecHandle,
+        sizes: StreamSizes,
+        /// Received ciphertext not yet decrypted.
+        enc: Vec<u8>,
+        /// Decrypted plaintext not yet returned.
+        plain: Vec<u8>,
+        eof: bool,
+    }
+
+    impl Drop for Tls {
+        fn drop(&mut self) {
+            // SAFETY: both handles were created by this session and are
+            // released once.
+            unsafe {
+                DeleteSecurityContext(&mut self.ctx);
+                FreeCredentialsHandle(&mut self.cred);
+            }
+        }
+    }
+
+    impl Tls {
+        /// `SslStream.AuthenticateAsClient(targetHost)`. Errors are the TLS
+        /// failure (or the phase's timeout / socket error as `HttpError`).
+        fn handshake(sock: &mut Sock, target: &str, deadline: Instant) -> Result<Tls, HttpError> {
+            let mut creds = SchCredentials {
+                version: SCH_CREDENTIALS_VERSION,
+                cred_format: 0,
+                creds: 0,
+                pa_cred: ptr::null_mut(),
+                root_store: ptr::null_mut(),
+                mappers: 0,
+                aph_mappers: ptr::null_mut(),
+                session_lifespan: 0,
+                // Validation after the handshake, as SslStream does it.
+                flags: SCH_CRED_NO_DEFAULT_CREDS | SCH_CRED_MANUAL_CRED_VALIDATION | SCH_USE_STRONG_CRYPTO,
+                tls_parameters: 0,
+                p_tls_parameters: ptr::null_mut(),
+            };
+            let package = wide("Microsoft Unified Security Protocol Provider");
+            let mut cred = SecHandle { lower: 0, upper: 0 };
+            let mut expiry = 0i64;
+            // SAFETY: every pointer is valid for the call; `creds` is a
+            // SCH_CREDENTIALS of version 5.
+            let r = unsafe {
+                AcquireCredentialsHandleW(
+                    ptr::null(),
+                    package.as_ptr(),
+                    SECPKG_CRED_OUTBOUND,
+                    ptr::null_mut(),
+                    (&mut creds as *mut SchCredentials).cast(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut cred,
+                    &mut expiry,
+                )
+            };
+            if r != SEC_E_OK {
+                return Err(HttpError::Transport(SSL_FAILED.into()));
+            }
+            let mut tls = Tls {
+                cred,
+                ctx: SecHandle { lower: 0, upper: 0 },
+                sizes: StreamSizes { header: 0, trailer: 0, max_message: 0, buffers: 0, block_size: 0 },
+                enc: Vec::new(),
+                plain: Vec::new(),
+                eof: false,
+            };
+            let name = wide(target);
+            let req = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_EXTENDED_ERROR;
+            let mut first = true;
+            let mut input: Vec<u8> = Vec::new();
+            loop {
+                let mut in_bufs = [
+                    SecBuffer { cb: input.len() as u32, kind: SECBUFFER_TOKEN, pv: input.as_mut_ptr().cast() },
+                    empty_buffer(),
+                ];
+                let mut in_desc = SecBufferDesc { version: 0, count: 2, buffers: in_bufs.as_mut_ptr() };
+                let mut out_bufs = [SecBuffer { cb: 0, kind: SECBUFFER_TOKEN, pv: ptr::null_mut() }];
+                let mut out_desc = SecBufferDesc { version: 0, count: 1, buffers: out_bufs.as_mut_ptr() };
+                let mut attrs = 0u32;
+                let ctx_in: *mut SecHandle = if first { ptr::null_mut() } else { &mut tls.ctx };
+                // SAFETY: the handles, buffers and target name are valid for
+                // the call; SSPI allocates the output token.
+                let status = unsafe {
+                    InitializeSecurityContextW(
+                        &mut tls.cred,
+                        ctx_in,
+                        name.as_ptr(),
+                        req,
+                        0,
+                        0,
+                        if first { ptr::null_mut() } else { &mut in_desc },
+                        0,
+                        &mut tls.ctx,
+                        &mut out_desc,
+                        &mut attrs,
+                        &mut expiry,
+                    )
+                };
+                first = false;
+                let token = take_token(&mut out_bufs[0]);
+                if !token.is_empty() {
+                    write_all(sock, &token, deadline, Phase::Connecting)?;
+                }
+                match status {
+                    SEC_E_OK => {
+                        tls.enc = if in_bufs[1].kind == SECBUFFER_EXTRA { input[input.len() - in_bufs[1].cb as usize..].to_vec() } else { Vec::new() };
+                        // SAFETY: `sizes` is a SecPkgContext_StreamSizes.
+                        let r = unsafe { QueryContextAttributesW(&mut tls.ctx, SECPKG_ATTR_STREAM_SIZES, (&mut tls.sizes as *mut StreamSizes).cast()) };
+                        if r != SEC_E_OK {
+                            return Err(HttpError::Transport(SSL_FAILED.into()));
+                        }
+                        if let Err(alert) = tls.server_certificate(target) {
+                            tls.send_alert(sock, target, alert, deadline);
+                            return Err(HttpError::Transport(SSL_FAILED.into()));
+                        }
+                        return Ok(tls);
+                    }
+                    SEC_I_CONTINUE_NEEDED => {
+                        input = if in_bufs[1].kind == SECBUFFER_EXTRA { input[input.len() - in_bufs[1].cb as usize..].to_vec() } else { Vec::new() };
+                        if input.is_empty() {
+                            read_more(sock, &mut input, deadline, Phase::Connecting)?;
+                        }
+                    }
+                    SEC_E_INCOMPLETE_MESSAGE => {
+                        read_more(sock, &mut input, deadline, Phase::Connecting)?;
+                    }
+                    SEC_I_INCOMPLETE_CREDENTIALS => {}
+                    _ => return Err(HttpError::Transport(SSL_FAILED.into())),
+                }
+            }
+        }
+
+        /// SslStream's validation once the handshake is done
+        /// (`CertificateValidationPal.VerifyCertificateProperties`): the
+        /// chain of the presented certificate (its store as extra
+        /// certificates) for server authentication with no revocation check
+        /// (`X509Chain.Build`), and the SSL policy with every check but the
+        /// name ignored. `Err` carries the fatal alert
+        /// `CreateFatalHandshakeAlertToken` picks.
+        fn server_certificate(&mut self, target: &str) -> Result<(), u32> {
+            const BAD_CERTIFICATE: u32 = 42;
+            const UNSUPPORTED_CERT: u32 = 43;
+            const CERTIFICATE_REVOKED: u32 = 44;
+            const CERTIFICATE_EXPIRED: u32 = 45;
+            const CERTIFICATE_UNKNOWN: u32 = 46;
+            const UNKNOWN_CA: u32 = 48;
+            let mut cert: *mut CertContext = ptr::null_mut();
+            // SAFETY: the attribute is a PCCERT_CONTEXT out-pointer.
+            if unsafe { QueryContextAttributesW(&mut self.ctx, SECPKG_ATTR_REMOTE_CERT_CONTEXT, (&mut cert as *mut *mut CertContext).cast()) } != SEC_E_OK
+                || cert.is_null()
+            {
+                // RemoteCertificateNotAvailable.
+                return Err(CERTIFICATE_UNKNOWN);
+            }
+            let mut oid = *b"1.3.6.1.5.5.7.3.1\0";
+            let mut usage = [oid.as_mut_ptr()];
+            let para = CertChainPara { size: size_of::<CertChainPara>() as u32, _pad0: 0, usage_type: 0, _pad1: 0, usage_count: 1, usage: usage.as_mut_ptr() };
+            let mut chain: *mut CertChainContext = ptr::null_mut();
+            // SAFETY: `cert` is the server certificate context; its store
+            // carries the intermediates the server sent.
+            let built = unsafe { CertGetCertificateChain(ptr::null_mut(), cert, ptr::null_mut(), (*cert).store, &para, 0, ptr::null_mut(), &mut chain) } != 0;
+            let (mut chain_errors, mut name_mismatch) = (u32::MAX, false);
+            if built && !chain.is_null() {
+                // SAFETY: `chain` is a valid chain context; its trust status
+                // starts with the error status DWORD.
+                chain_errors = unsafe { (*chain).error_status };
+                let mut name = wide(target);
+                let mut extra = SslExtraPolicyPara { size: size_of::<SslExtraPolicyPara>() as u32, auth_type: 2, checks: 0, server_name: name.as_mut_ptr() };
+                // CERT_CHAIN_POLICY_IGNORE_ALL without IGNORE_INVALID_NAME.
+                let policy = ChainPolicyPara { size: size_of::<ChainPolicyPara>() as u32, flags: 0x0FFF & !0x40, extra: (&mut extra as *mut SslExtraPolicyPara).cast() };
+                let mut status = ChainPolicyStatus { size: size_of::<ChainPolicyStatus>() as u32, error: 0, chain_index: 0, element_index: 0, extra: ptr::null_mut() };
+                const CERT_CHAIN_POLICY_SSL: usize = 4;
+                const CERT_E_CN_NO_MATCH: u32 = 0x800B_010F;
+                // SAFETY: the chain was just built; the parameter structures
+                // are valid for the call.
+                unsafe { CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL as *const u8, chain, &policy, &mut status) };
+                name_mismatch = status.error == CERT_E_CN_NO_MATCH;
+                // SAFETY: frees the chain built above.
+                unsafe { CertFreeCertificateChain(chain) };
+            }
+            // SAFETY: frees the context SSPI returned.
+            unsafe { super::CertFreeCertificateContext(cert.cast()) };
+            match (chain_errors != 0, name_mismatch) {
+                (false, false) => Ok(()),
+                (false, true) => Err(BAD_CERTIFICATE),
+                (true, true) => Err(CERTIFICATE_UNKNOWN),
+                (true, false) => {
+                    // GetAlertMessageFromChain: the first chain status, in
+                    // flag order (its last test is always true in 6.0).
+                    let first = if chain_errors == u32::MAX { 0 } else { chain_errors & chain_errors.wrapping_neg() };
+                    Err(match first {
+                        0x20 | 0x80 | 0x1_0000 => UNKNOWN_CA,
+                        0x4 | 0x100_0000 => CERTIFICATE_REVOKED,
+                        0x1 | 0x2 | 0x2_0000 => CERTIFICATE_EXPIRED,
+                        0x8_0000 => UNSUPPORTED_CERT,
+                        0 => CERTIFICATE_UNKNOWN,
+                        _ => BAD_CERTIFICATE,
+                    })
+                }
+            }
+        }
+
+        /// `CreateFatalHandshakeAlertToken` + `SendAuthResetSignal`: the
+        /// fatal alert, sent before the stream is dropped.
+        fn send_alert(&mut self, sock: &mut Sock, target: &str, alert: u32, deadline: Instant) {
+            let mut token = [2u32, 2u32, alert]; // SCHANNEL_ALERT, TLS1_ALERT_FATAL
+            let mut bufs = [SecBuffer { cb: 12, kind: SECBUFFER_TOKEN, pv: token.as_mut_ptr().cast() }];
+            let mut desc = SecBufferDesc { version: 0, count: 1, buffers: bufs.as_mut_ptr() };
+            // SAFETY: the context exists; `desc` holds a SCHANNEL_ALERT_TOKEN.
+            if unsafe { ApplyControlToken(&mut self.ctx, &mut desc) } != SEC_E_OK {
+                return;
+            }
+            let name = wide(target);
+            let mut out_bufs = [SecBuffer { cb: 0, kind: SECBUFFER_TOKEN, pv: ptr::null_mut() }];
+            let mut out_desc = SecBufferDesc { version: 0, count: 1, buffers: out_bufs.as_mut_ptr() };
+            let (mut attrs, mut expiry) = (0u32, 0i64);
+            let req = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_EXTENDED_ERROR;
+            // SAFETY: handles and buffers are valid; SSPI allocates the alert.
+            unsafe {
+                InitializeSecurityContextW(&mut self.cred, &mut self.ctx, name.as_ptr(), req, 0, 0, ptr::null_mut(), 0, &mut self.ctx, &mut out_desc, &mut attrs, &mut expiry)
+            };
+            let bytes = take_token(&mut out_bufs[0]);
+            if !bytes.is_empty() {
+                let _ = write_all(sock, &bytes, deadline, Phase::Connecting);
+            }
+        }
+
+        fn encrypt(&mut self, data: &[u8]) -> Result<Vec<u8>, HttpError> {
+            let mut out = Vec::new();
+            for part in data.chunks(self.sizes.max_message.max(1) as usize) {
+                let (h, t) = (self.sizes.header as usize, self.sizes.trailer as usize);
+                let mut buf = vec![0u8; h + part.len() + t];
+                buf[h..h + part.len()].copy_from_slice(part);
+                let base = buf.as_mut_ptr();
+                // SAFETY: the three regions lie inside `buf`.
+                let mut bufs = unsafe {
+                    [
+                        SecBuffer { cb: h as u32, kind: SECBUFFER_STREAM_HEADER, pv: base.cast() },
+                        SecBuffer { cb: part.len() as u32, kind: SECBUFFER_DATA, pv: base.add(h).cast() },
+                        SecBuffer { cb: t as u32, kind: SECBUFFER_STREAM_TRAILER, pv: base.add(h + part.len()).cast() },
+                        empty_buffer(),
+                    ]
+                };
+                let mut desc = SecBufferDesc { version: 0, count: 4, buffers: bufs.as_mut_ptr() };
+                // SAFETY: the context is established; `desc` describes `buf`.
+                if unsafe { EncryptMessage(&mut self.ctx, 0, &mut desc, 0) } != SEC_E_OK {
+                    return Err(HttpError::Transport(SSL_FAILED.into()));
+                }
+                let total = (bufs[0].cb + bufs[1].cb + bufs[2].cb) as usize;
+                out.extend_from_slice(&buf[..total]);
+            }
+            Ok(out)
+        }
+
+        /// Decrypts what `enc` holds; `Ok(false)` when more ciphertext is
+        /// needed.
+        fn decrypt(&mut self, sock: &mut Sock, deadline: Instant, phase: Phase) -> Result<bool, HttpError> {
+            if self.enc.is_empty() {
+                return Ok(false);
+            }
+            let mut bufs = [
+                SecBuffer { cb: self.enc.len() as u32, kind: SECBUFFER_DATA, pv: self.enc.as_mut_ptr().cast() },
+                empty_buffer(),
+                empty_buffer(),
+                empty_buffer(),
+            ];
+            let mut desc = SecBufferDesc { version: 0, count: 4, buffers: bufs.as_mut_ptr() };
+            // SAFETY: `desc` describes `enc`, decrypted in place.
+            let status = unsafe { DecryptMessage(&mut self.ctx, &mut desc, 0, ptr::null_mut()) };
+            if status == SEC_E_INCOMPLETE_MESSAGE {
+                return Ok(false);
+            }
+            let mut extra: Vec<u8> = Vec::new();
+            for b in &bufs {
+                if b.kind == SECBUFFER_DATA && b.cb > 0 {
+                    // SAFETY: SSPI points the DATA buffer at plaintext inside `enc`.
+                    self.plain.extend_from_slice(unsafe { core::slice::from_raw_parts(b.pv as *const u8, b.cb as usize) });
+                }
+                if b.kind == SECBUFFER_EXTRA && b.cb > 0 {
+                    // SAFETY: SSPI points the EXTRA buffer at unprocessed input inside `enc`.
+                    extra = unsafe { core::slice::from_raw_parts(b.pv as *const u8, b.cb as usize) }.to_vec();
+                }
+            }
+            self.enc = extra;
+            match status {
+                SEC_E_OK => Ok(true),
+                SEC_I_CONTEXT_EXPIRED => {
+                    self.eof = true;
+                    Ok(true)
+                }
+                SEC_I_RENEGOTIATE => {
+                    // TLS 1.3 post-handshake message (session ticket): hand
+                    // it back to the context.
+                    let mut input = core::mem::take(&mut self.enc);
+                    let mut in_bufs = [SecBuffer { cb: input.len() as u32, kind: SECBUFFER_TOKEN, pv: input.as_mut_ptr().cast() }, empty_buffer()];
+                    let mut in_desc = SecBufferDesc { version: 0, count: 2, buffers: in_bufs.as_mut_ptr() };
+                    let mut out_bufs = [SecBuffer { cb: 0, kind: SECBUFFER_TOKEN, pv: ptr::null_mut() }];
+                    let mut out_desc = SecBufferDesc { version: 0, count: 1, buffers: out_bufs.as_mut_ptr() };
+                    let (mut attrs, mut expiry) = (0u32, 0i64);
+                    let req = ISC_REQ_SEQUENCE_DETECT | ISC_REQ_REPLAY_DETECT | ISC_REQ_CONFIDENTIALITY | ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_STREAM | ISC_REQ_EXTENDED_ERROR;
+                    // SAFETY: as in the handshake.
+                    let r = unsafe {
+                        InitializeSecurityContextW(&mut self.cred, &mut self.ctx, ptr::null(), req, 0, 0, &mut in_desc, 0, &mut self.ctx, &mut out_desc, &mut attrs, &mut expiry)
+                    };
+                    let token = take_token(&mut out_bufs[0]);
+                    if !token.is_empty() {
+                        write_all(sock, &token, deadline, phase)?;
+                    }
+                    if in_bufs[1].kind == SECBUFFER_EXTRA {
+                        self.enc = input[input.len() - in_bufs[1].cb as usize..].to_vec();
+                    }
+                    if r != SEC_E_OK && r != SEC_I_CONTINUE_NEEDED {
+                        return Err(HttpError::Transport(PREMATURE.into()));
+                    }
+                    Ok(true)
+                }
+                _ => Err(HttpError::Transport(PREMATURE.into())),
+            }
+        }
+    }
+
+    /// Reads more bytes into `buf`; EOF during the handshake is a TLS failure.
+    fn read_more(sock: &mut Sock, buf: &mut Vec<u8>, deadline: Instant, phase: Phase) -> Result<usize, HttpError> {
+        sock.set_read_timeout(Some(left(deadline, phase)?)).ok();
+        let mut chunk = [0u8; 16 * 1024];
+        match sock.read(&mut chunk) {
+            Ok(0) => Err(HttpError::Transport(if phase == Phase::Connecting { SSL_FAILED } else { PREMATURE }.into())),
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                Ok(n)
+            }
+            Err(e) if is_timeout(&e) => Err(timeout_for(phase)),
+            Err(_) => Err(HttpError::Transport(if phase == Phase::Connecting { SSL_FAILED } else { PREMATURE }.into())),
+        }
+    }
+
+    fn write_all(sock: &mut Sock, data: &[u8], deadline: Instant, phase: Phase) -> Result<(), HttpError> {
+        sock.set_write_timeout(Some(left(deadline, phase)?)).ok();
+        match sock.write_all(data) {
+            Ok(()) => Ok(()),
+            Err(e) if is_timeout(&e) => Err(timeout_for(phase)),
+            Err(_) => Err(HttpError::Transport("An error occurred while sending the request.".into())),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Connection
+    // -----------------------------------------------------------------------
+
+    /// A TCP connection, optionally wrapped in TLS, with a read buffer.
+    pub struct Conn {
+        sock: Sock,
+        tls: Option<Tls>,
+        buf: Vec<u8>,
+        deadline: Instant,
+        /// The socket reached EOF.
+        closed: bool,
+    }
+
+    impl Conn {
+        /// `ConnectToTcpHostAsync`: each resolved address in turn; the last
+        /// error names `host:port`.
+        fn open(host: &str, port: u16, deadline: Instant) -> Result<Conn, HopError> {
+            let bare = host.trim_start_matches('[').trim_end_matches(']');
+            match Sock::connect(bare, port, deadline) {
+                Ok(sock) => Ok(Conn { sock, tls: None, buf: Vec::new(), deadline, closed: false }),
+                Err(ConnectError::Timeout) => Err(fail(HttpError::ConnectTimeout)),
+                Err(ConnectError::Failed(code)) => {
+                    Err(HopError { error: HttpError::Transport(format!("{} ({bare}:{port})", system_message(code))), connect_failure: true })
+                }
+            }
+        }
+
+        fn send(&mut self, data: &[u8], phase: Phase) -> Result<(), HttpError> {
+            let wire = match &mut self.tls {
+                Some(t) => t.encrypt(data)?,
+                None => data.to_vec(),
+            };
+            write_all(&mut self.sock, &wire, self.deadline, phase)
+        }
+
+        /// Fills `buf` with at least one more byte; `Ok(false)` at EOF.
+        fn fill(&mut self, phase: Phase) -> Result<bool, HttpError> {
+            match &mut self.tls {
+                None => {
+                    self.sock.set_read_timeout(Some(left(self.deadline, phase)?)).ok();
+                    let mut chunk = [0u8; 64 * 1024];
+                    match self.sock.read(&mut chunk) {
+                        Ok(0) => {
+                            self.closed = true;
+                            Ok(false)
+                        }
+                        Ok(n) => {
+                            self.buf.extend_from_slice(&chunk[..n]);
+                            Ok(true)
+                        }
+                        Err(e) if is_timeout(&e) => Err(timeout_for(phase)),
+                        Err(_) => Err(HttpError::Transport(PREMATURE.into())),
+                    }
+                }
+                Some(tls) => loop {
+                    if !tls.plain.is_empty() {
+                        self.buf.append(&mut tls.plain);
+                        return Ok(true);
+                    }
+                    if tls.eof {
+                        self.closed = true;
+                        return Ok(false);
+                    }
+                    if tls.decrypt(&mut self.sock, self.deadline, phase)? {
+                        continue;
+                    }
+                    let mut more = Vec::new();
+                    match read_more(&mut self.sock, &mut more, self.deadline, phase) {
+                        Ok(_) => tls.enc.extend_from_slice(&more),
+                        Err(HttpError::Transport(_)) => {
+                            self.closed = true;
+                            return Ok(false);
+                        }
+                        Err(e) => return Err(e),
+                    }
+                },
+            }
+        }
+
+        /// Reads one response head (skipping 1xx).
+        fn read_head(&mut self, phase: Phase) -> Result<RawHead, HttpError> {
+            loop {
+                let end = loop {
+                    if let Some(i) = self.buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break i;
+                    }
+                    if !self.fill(phase)? {
+                        return Err(HttpError::Transport(PREMATURE.into()));
+                    }
+                };
+                let text = String::from_utf8_lossy(&self.buf[..end]).into_owned();
+                self.buf.drain(..end + 4);
+                let mut lines = text.split("\r\n");
+                let status_line = lines.next().unwrap_or("");
+                let mut parts = status_line.splitn(3, ' ');
+                let version = parts.next().unwrap_or("");
+                let status: u32 = parts.next().and_then(|s| s.parse().ok()).ok_or_else(|| {
+                    HttpError::Transport(format!("Received an invalid status line: '{status_line}'."))
+                })?;
+                let reason = parts.next().unwrap_or("").to_string();
+                let headers: Vec<(String, String)> = lines
+                    .filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_string(), v.trim().to_string())))
+                    .collect();
+                if (100..200).contains(&status) && status != 101 {
+                    continue;
+                }
+                return Ok(RawHead { status, reason, headers, http10: version == "HTTP/1.0" });
+            }
+        }
+    }
+
+    struct RawHead {
+        status: u32,
+        reason: String,
+        headers: Vec<(String, String)>,
+        http10: bool,
+    }
+
+    impl RawHead {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        }
+        fn all(&self, name: &str) -> Vec<&str> {
+            self.headers.iter().filter(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str()).collect()
+        }
+        fn content_length(&self) -> Option<u64> {
+            self.header("Content-Length").and_then(|v| v.trim().parse().ok())
+        }
+        fn chunked(&self) -> bool {
+            self.header("Transfer-Encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
+        }
+        fn closes(&self) -> bool {
+            self.http10 || self.header("Connection").is_some_and(|v| v.to_ascii_lowercase().contains("close"))
+        }
+    }
+
+    enum Framing {
+        Length(u64),
+        Chunked { remaining: u64, done: bool },
+        UntilClose,
+    }
+
+    /// A response being read through the raw connection.
+    pub struct Response {
+        conn: Conn,
+        framing: Framing,
+    }
+
+    impl Response {
+        fn new(conn: Conn, head: &RawHead, no_body: bool) -> Response {
+            let framing = if no_body {
+                Framing::Length(0)
+            } else if head.chunked() {
+                Framing::Chunked { remaining: 0, done: false }
+            } else if let Some(n) = head.content_length() {
+                Framing::Length(n)
+            } else {
+                Framing::UntilClose
+            };
+            Response { conn, framing }
+        }
+
+        /// The next body bytes; `Ok(0)` at the end.
+        pub fn read(&mut self, out: &mut [u8]) -> Result<usize, HttpError> {
+            loop {
+                match &mut self.framing {
+                    Framing::Length(0) => return Ok(0),
+                    Framing::Length(n) => {
+                        if self.conn.buf.is_empty() && !self.conn.fill(Phase::Body)? {
+                            return Err(HttpError::Transport(format!(
+                                "The response ended prematurely, with at least {n} additional bytes expected."
+                            )));
+                        }
+                        let take = (*n as usize).min(self.conn.buf.len()).min(out.len());
+                        out[..take].copy_from_slice(&self.conn.buf[..take]);
+                        self.conn.buf.drain(..take);
+                        *n -= take as u64;
+                        return Ok(take);
+                    }
+                    Framing::UntilClose => {
+                        if self.conn.buf.is_empty() && !self.conn.fill(Phase::Body)? {
+                            return Ok(0);
+                        }
+                        let take = self.conn.buf.len().min(out.len());
+                        out[..take].copy_from_slice(&self.conn.buf[..take]);
+                        self.conn.buf.drain(..take);
+                        return Ok(take);
+                    }
+                    Framing::Chunked { done: true, .. } => return Ok(0),
+                    Framing::Chunked { remaining, done } => {
+                        if *remaining == 0 {
+                            // Chunk-size line (extensions ignored).
+                            let line_end = loop {
+                                if let Some(i) = self.conn.buf.windows(2).position(|w| w == b"\r\n") {
+                                    break i;
+                                }
+                                if !self.conn.fill(Phase::Body)? {
+                                    return Err(HttpError::Transport(PREMATURE.into()));
+                                }
+                            };
+                            let line = String::from_utf8_lossy(&self.conn.buf[..line_end]).into_owned();
+                            self.conn.buf.drain(..line_end + 2);
+                            let size = line.split(';').next().unwrap_or("").trim();
+                            let size = u64::from_str_radix(size, 16)
+                                .map_err(|_| HttpError::Transport(format!("Received chunk header length could not be parsed: '{line}'.")))?;
+                            if size == 0 {
+                                // Trailers up to the blank line.
+                                loop {
+                                    if let Some(i) = self.conn.buf.windows(2).position(|w| w == b"\r\n") {
+                                        let blank = i == 0;
+                                        self.conn.buf.drain(..i + 2);
+                                        if blank {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    if !self.conn.fill(Phase::Body)? {
+                                        break;
+                                    }
+                                }
+                                *done = true;
+                                return Ok(0);
+                            }
+                            *remaining = size;
+                        }
+                        if self.conn.buf.is_empty() && !self.conn.fill(Phase::Body)? {
+                            return Err(HttpError::Transport(PREMATURE.into()));
+                        }
+                        let take = (*remaining as usize).min(self.conn.buf.len()).min(out.len());
+                        out[..take].copy_from_slice(&self.conn.buf[..take]);
+                        self.conn.buf.drain(..take);
+                        *remaining -= take as u64;
+                        if *remaining == 0 {
+                            while self.conn.buf.len() < 2 {
+                                if !self.conn.fill(Phase::Body)? {
+                                    return Err(HttpError::Transport(PREMATURE.into()));
+                                }
+                            }
+                            self.conn.buf.drain(..2);
+                        }
+                        return Ok(take);
+                    }
+                }
+            }
+        }
+
+        /// Reads and discards the rest of the body (for a 407 retry).
+        fn drain(&mut self) -> Result<(), HttpError> {
+            let mut sink = [0u8; 16 * 1024];
+            while self.read(&mut sink)? > 0 {}
+            Ok(())
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Proxy authentication
+    // -----------------------------------------------------------------------
+
+    /// The challenge data for `scheme` among the `Proxy-Authenticate` values
+    /// (`TryGetChallengeDataForScheme`).
+    fn challenge<'a>(head: &'a RawHead, scheme: &str) -> Option<&'a str> {
+        head.all("Proxy-Authenticate").into_iter().find_map(|v| {
+            let (s, rest) = match v.split_once([' ', '\t']) {
+                Some((s, r)) => (s, r.trim()),
+                None => (v, ""),
+            };
+            s.eq_ignore_ascii_case(scheme).then_some(rest)
+        })
+    }
+
+    fn base64(data: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for c in data.chunks(3) {
+            let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+            out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+        }
+        out
+    }
+
+    fn unbase64(s: &str) -> Vec<u8> {
+        let val = |c: u8| match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        };
+        let v: Vec<u8> = s.bytes().filter_map(val).collect();
+        let mut out = Vec::new();
+        for c in v.chunks(4) {
+            let n = c.iter().enumerate().fold(0u32, |a, (i, &x)| a | (u32::from(x) << (18 - 6 * i)));
+            out.push((n >> 16) as u8);
+            if c.len() > 2 {
+                out.push((n >> 8) as u8);
+            }
+            if c.len() > 3 {
+                out.push(n as u8);
+            }
+        }
+        out
+    }
+
+    /// RFC 1321 MD5 (Digest's default algorithm).
+    pub fn md5(data: &[u8]) -> [u8; 16] {
+        const S: [u32; 64] = [
+            7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 7, 12, 17, 22, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 5, 9, 14, 20, 4, 11,
+            16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 4, 11, 16, 23, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21, 6, 10, 15, 21,
+        ];
+        let k: Vec<u32> = (0..64).map(|i| ((i as f64 + 1.0).sin().abs() * 4_294_967_296.0) as u32).collect();
+        let (mut a0, mut b0, mut c0, mut d0) = (0x6745_2301u32, 0xefcd_ab89u32, 0x98ba_dcfeu32, 0x1032_5476u32);
+        let mut msg = data.to_vec();
+        msg.push(0x80);
+        while msg.len() % 64 != 56 {
+            msg.push(0);
+        }
+        msg.extend_from_slice(&((data.len() as u64).wrapping_mul(8)).to_le_bytes());
+        for block in msg.chunks(64) {
+            let m: Vec<u32> = block.chunks(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect();
+            let (mut a, mut b, mut c, mut d) = (a0, b0, c0, d0);
+            for i in 0..64 {
+                let (f, g) = match i / 16 {
+                    0 => ((b & c) | (!b & d), i),
+                    1 => ((d & b) | (!d & c), (5 * i + 1) % 16),
+                    2 => (b ^ c ^ d, (3 * i + 5) % 16),
+                    _ => (c ^ (b | !d), (7 * i) % 16),
+                };
+                let f = f.wrapping_add(a).wrapping_add(k[i]).wrapping_add(m[g]);
+                a = d;
+                d = c;
+                c = b;
+                b = b.wrapping_add(f.rotate_left(S[i]));
+            }
+            a0 = a0.wrapping_add(a);
+            b0 = b0.wrapping_add(b);
+            c0 = c0.wrapping_add(c);
+            d0 = d0.wrapping_add(d);
+        }
+        let mut out = [0u8; 16];
+        for (i, v) in [a0, b0, c0, d0].iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        out
+    }
+
+    fn hex_lower(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
+
+    /// `ComputeHash`: SHA-256 for `SHA-256*`, else MD5; lowercase hex.
+    fn digest_hash(data: &str, algorithm: &str) -> String {
+        if algorithm.len() >= 7 && algorithm[..7].eq_ignore_ascii_case("SHA-256") {
+            hex_lower(&carx_il2cpp::sha256::digest(data.as_bytes()))
+        } else {
+            hex_lower(&md5(data.as_bytes()))
+        }
+    }
+
+    /// `DigestResponse.Parse`: parameters, keys case-insensitive, first wins
+    /// as `Dictionary.Add` would throw (the parse then stops).
+    pub fn digest_params(challenge: &str) -> Vec<(String, String)> {
+        let d: Vec<char> = challenge.chars().collect();
+        let sp = |c: char| c == ' ' || c == '\t';
+        let mut out: Vec<(String, String)> = Vec::new();
+        let mut i = 0usize;
+        while i < d.len() {
+            // GetNextKey
+            while i < d.len() && sp(d[i]) {
+                i += 1;
+            }
+            let start = i;
+            while i < d.len() && d[i] != '=' && !sp(d[i]) {
+                i += 1;
+            }
+            if i == d.len() {
+                break;
+            }
+            let key: String = d[start..i].iter().collect();
+            if sp(d[i]) {
+                while i < d.len() && sp(d[i]) {
+                    i += 1;
+                }
+                if i == d.len() || d[i] != '=' {
+                    break;
+                }
+            }
+            while i < d.len() && (sp(d[i]) || d[i] == '=') {
+                i += 1;
+            }
+            if key.is_empty() || i >= d.len() {
+                break;
+            }
+            // GetNextValue
+            let must_quote = ["realm", "nonce", "opaque", "qop"].iter().any(|k| k.eq_ignore_ascii_case(&key));
+            let quoted = d[i] == '"';
+            if quoted {
+                i += 1;
+            }
+            if must_quote && !quoted {
+                break;
+            }
+            let mut value = String::new();
+            let mut ok = true;
+            while i < d.len() && ((quoted && d[i] != '"') || (!quoted && d[i] != ',')) {
+                value.push(d[i]);
+                i += 1;
+                if i == d.len() {
+                    break;
+                }
+                if !quoted && sp(d[i]) {
+                    break;
+                }
+                if quoted && d[i] == '"' && d[i - 1] == '\\' {
+                    value.push(d[i]);
+                    i += 1;
+                }
+            }
+            if quoted {
+                i += 1;
+            }
+            while i < d.len() && sp(d[i]) {
+                i += 1;
+            }
+            if i < d.len() {
+                if d[i] != ',' {
+                    ok = false;
+                }
+                i += 1;
+                while i < d.len() && sp(d[i]) {
+                    i += 1;
+                }
+            }
+            if !ok {
+                break;
+            }
+            if value.is_empty() && !["opaque", "domain", "realm"].iter().any(|k| k.eq_ignore_ascii_case(&key)) {
+                break;
+            }
+            if out.iter().any(|(k, _)| k.eq_ignore_ascii_case(&key)) {
+                break;
+            }
+            out.push((key, value));
+        }
+        out
+    }
+
+    fn append_kv(sb: &mut String, key: &str, value: &str, quotes: bool, comma: bool) {
+        sb.push_str(key);
+        sb.push('=');
+        if quotes {
+            sb.push('"');
+            for c in value.chars() {
+                if c == '"' || c == '\\' {
+                    sb.push('\\');
+                }
+                sb.push(c);
+            }
+            sb.push('"');
+        } else {
+            sb.push_str(value);
+        }
+        if comma {
+            sb.push_str(", ");
+        }
+    }
+
+    fn random_alnum() -> String {
+        let mut r = [0u8; 32];
+        // SAFETY: `r` is writable for 32 bytes; the system-preferred RNG.
+        unsafe { BCryptGenRandom(ptr::null_mut(), r.as_mut_ptr(), 32, 2) };
+        let mut s = String::new();
+        for p in r.chunks(2) {
+            let range = p[0] % 3;
+            let v = p[1] % if range == 0 { 10 } else { 26 };
+            s.push((([48u8, 65, 97][range as usize]) + v) as char);
+        }
+        s
+    }
+
+    /// `GetDigestTokenForCredential` for a request with `method` and `uri`
+    /// (`PathAndQuery`; for CONNECT the proxy URI's).
+    pub fn digest_token(cred: &Credential, method: &str, uri: &str, params: &[(String, String)], cnonce: &str) -> Option<String> {
+        let get = |k: &str| params.iter().find(|(x, _)| x.eq_ignore_ascii_case(k)).map(|(_, v)| v.as_str());
+        let algorithm_given = get("algorithm");
+        let algorithm = match algorithm_given {
+            Some(a) => {
+                if !["SHA-256", "MD5", "SHA-256-sess", "MD5-sess"].iter().any(|x| x.eq_ignore_ascii_case(a)) {
+                    return None;
+                }
+                a
+            }
+            None => "MD5",
+        };
+        let nonce = get("nonce")?;
+        let opaque = get("opaque");
+        let realm = get("realm")?;
+        let mut sb = String::new();
+        if get("userhash") == Some("true") {
+            append_kv(&mut sb, "username", &digest_hash(&format!("{}:{realm}", cred.user), algorithm), true, true);
+            append_kv(&mut sb, "userhash", "true", false, true);
+        } else if !cred.user.is_ascii() {
+            let enc: String = cred
+                .user
+                .bytes()
+                .map(|b| if b.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
+                .collect();
+            append_kv(&mut sb, "username*", &format!("utf-8''{enc}"), false, true);
+        } else {
+            append_kv(&mut sb, "username", &cred.user, true, true);
+        }
+        append_kv(&mut sb, "realm", realm, true, true);
+        append_kv(&mut sb, "nonce", nonce, true, true);
+        append_kv(&mut sb, "uri", uri, true, true);
+        let qop_given = get("qop");
+        let mut qop = "auth";
+        if let Some(q) = qop_given {
+            if let Some(i1) = q.find("auth-int") {
+                let i2 = q.find("auth");
+                if i2 == Some(i1) && q[i1 + 8..].find("auth").is_none() {
+                    qop = "auth-int";
+                }
+            }
+        }
+        let mut a1 = format!("{}:{realm}:{}", cred.user, cred.password);
+        if algorithm.len() >= 4 && algorithm[algorithm.len() - 4..].eq_ignore_ascii_case("sess") {
+            a1 = format!("{}:{nonce}:{cnonce}", digest_hash(&a1, algorithm));
+        }
+        let mut a2 = format!("{method}:{uri}");
+        if qop == "auth-int" {
+            a2 = format!("{a2}:{}", digest_hash("", algorithm));
+        }
+        let response = if qop_given.is_some() {
+            digest_hash(&format!("{}:{nonce}:00000001:{cnonce}:{qop}:{}", digest_hash(&a1, algorithm), digest_hash(&a2, algorithm)), algorithm)
+        } else {
+            digest_hash(&format!("{}:{nonce}:{}", digest_hash(&a1, algorithm), digest_hash(&a2, algorithm)), algorithm)
+        };
+        append_kv(&mut sb, "response", &response, true, opaque.is_some() || algorithm_given.is_some() || qop_given.is_some());
+        if let Some(o) = opaque {
+            append_kv(&mut sb, "opaque", o, true, algorithm_given.is_some() || qop_given.is_some());
+        }
+        if algorithm_given.is_some() {
+            append_kv(&mut sb, "algorithm", algorithm, false, qop_given.is_some());
+        }
+        if qop_given.is_some() {
+            append_kv(&mut sb, "qop", qop, false, true);
+            append_kv(&mut sb, "nc", "00000001", false, true);
+            append_kv(&mut sb, "cnonce", cnonce, true, false);
+        }
+        Some(sb)
+    }
+
+    /// An SSPI client context for NTLM or Negotiate proxy authentication.
+    struct NtAuth {
+        cred: SecHandle,
+        ctx: SecHandle,
+        started: bool,
+        spn: Vec<u16>,
+    }
+
+    impl Drop for NtAuth {
+        fn drop(&mut self) {
+            // SAFETY: handles created by this context, released once.
+            unsafe {
+                if self.started {
+                    DeleteSecurityContext(&mut self.ctx);
+                }
+                FreeCredentialsHandle(&mut self.cred);
+            }
+        }
+    }
+
+    impl NtAuth {
+        fn new(package: &str, cred: &Credential, proxy_host: &str) -> Option<NtAuth> {
+            let user: Vec<u16> = cred.user.encode_utf16().collect();
+            let pass: Vec<u16> = cred.password.encode_utf16().collect();
+            let dom: Vec<u16> = cred.domain.clone().unwrap_or_default().encode_utf16().collect();
+            let mut id = AuthIdentity {
+                user: user.as_ptr(),
+                user_length: user.len() as u32,
+                domain: dom.as_ptr(),
+                domain_length: dom.len() as u32,
+                password: pass.as_ptr(),
+                password_length: pass.len() as u32,
+                flags: SEC_WINNT_AUTH_IDENTITY_UNICODE,
+            };
+            let pkg = wide(package);
+            let mut handle = SecHandle { lower: 0, upper: 0 };
+            let mut expiry = 0i64;
+            // SAFETY: the identity strings outlive the call (SSPI copies them).
+            let r = unsafe {
+                AcquireCredentialsHandleW(
+                    ptr::null(),
+                    pkg.as_ptr(),
+                    SECPKG_CRED_OUTBOUND,
+                    ptr::null_mut(),
+                    (&mut id as *mut AuthIdentity).cast(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut handle,
+                    &mut expiry,
+                )
+            };
+            (r == SEC_E_OK).then(|| NtAuth { cred: handle, ctx: SecHandle { lower: 0, upper: 0 }, started: false, spn: wide(&format!("HTTP/{proxy_host}")) })
+        }
+
+        /// The next token for `input` (the server's challenge, empty first).
+        fn step(&mut self, input: &[u8]) -> Option<Vec<u8>> {
+            let mut inp = input.to_vec();
+            let mut in_bufs = [SecBuffer { cb: inp.len() as u32, kind: SECBUFFER_TOKEN, pv: inp.as_mut_ptr().cast() }];
+            let mut in_desc = SecBufferDesc { version: 0, count: 1, buffers: in_bufs.as_mut_ptr() };
+            let mut out_bufs = [SecBuffer { cb: 0, kind: SECBUFFER_TOKEN, pv: ptr::null_mut() }];
+            let mut out_desc = SecBufferDesc { version: 0, count: 1, buffers: out_bufs.as_mut_ptr() };
+            let (mut attrs, mut expiry) = (0u32, 0i64);
+            let ctx_in: *mut SecHandle = if self.started { &mut self.ctx } else { ptr::null_mut() };
+            // SAFETY: handles and buffers are valid for the call.
+            let r = unsafe {
+                InitializeSecurityContextW(
+                    &mut self.cred,
+                    ctx_in,
+                    self.spn.as_ptr(),
+                    ISC_REQ_ALLOCATE_MEMORY | ISC_REQ_CONNECTION,
+                    0,
+                    0,
+                    if self.started { &mut in_desc } else { ptr::null_mut() },
+                    0,
+                    &mut self.ctx,
+                    &mut out_desc,
+                    &mut attrs,
+                    &mut expiry,
+                )
+            };
+            self.started = true;
+            let token = take_token(&mut out_bufs[0]);
+            matches!(r, SEC_E_OK | SEC_I_CONTINUE_NEEDED | SEC_I_COMPLETE_NEEDED | SEC_I_COMPLETE_AND_CONTINUE).then_some(token)
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // One hop
+    // -----------------------------------------------------------------------
+
+    fn authority(target: &Target) -> String {
+        let default = if target.secure { 443 } else { 80 };
+        if target.port == default { target.host.clone() } else { format!("{}:{}", target.host, target.port) }
+    }
+
+    /// Sends `head_text` (without the final blank line) plus an optional
+    /// `Proxy-Authorization`, and reads the response head.
+    fn exchange(conn: &mut Conn, head_text: &str, auth: Option<&str>) -> Result<RawHead, HttpError> {
+        let mut req = String::from(head_text);
+        if let Some(a) = auth {
+            req.push_str(&format!("Proxy-Authorization: {a}\r\n"));
+        }
+        req.push_str("\r\n");
+        conn.send(req.as_bytes(), Phase::Connecting)?;
+        conn.read_head(Phase::Waiting)
+    }
+
+    /// Sends one proxied request (`GET` absolute-form, or `CONNECT`) and
+    /// answers a 407 as `SendWithProxyAuthAsync` does. Returns the final
+    /// head and the connection it arrived on.
+    fn proxied(
+        proxy: &ProxyUri,
+        head_text: &str,
+        method: &str,
+        auth_uri: &str,
+        is_connect: bool,
+        credential: Option<Credential>,
+        deadline: Instant,
+    ) -> Result<(Conn, RawHead), HopError> {
+        let mut conn = Conn::open(&proxy.idn_host, proxy.port, deadline)?;
+        let map_phase = |e: HttpError, connect: bool| -> HttpError {
+            // A CONNECT not yet answered is still the connect phase.
+            match e {
+                HttpError::Timeout if connect => HttpError::ConnectTimeout,
+                other => other,
+            }
+        };
+        let mut head = exchange(&mut conn, head_text, None).map_err(|e| fail(map_phase(e, is_connect)))?;
+        if head.status != 407 {
+            return Ok((conn, head));
+        }
+        let Some(cred) = credential else { return Ok((conn, head)) };
+        // Drains the 407 body; reconnects when the proxy closes.
+        let reuse = |conn: Conn, head: &RawHead| -> Result<Conn, HopError> {
+            let keep = !head.closes() && (head.content_length().is_some() || head.chunked());
+            let mut r = Response::new(conn, head, false);
+            if keep && r.drain().is_ok() && !r.conn.closed {
+                return Ok(r.conn);
+            }
+            Conn::open(&proxy.idn_host, proxy.port, deadline)
+        };
+        for scheme in ["Negotiate", "NTLM", "Digest", "Basic"] {
+            let Some(data) = challenge(&head, scheme).map(str::to_string) else { continue };
+            match scheme {
+                "Basic" => {
+                    let token = format!("Basic {}", base64(format!("{}:{}", cred.qualified_user(), cred.password).as_bytes()));
+                    conn = reuse(conn, &head)?;
+                    head = exchange(&mut conn, head_text, Some(&token)).map_err(|e| fail(map_phase(e, is_connect)))?;
+                }
+                "Digest" => {
+                    let cnonce = random_alnum();
+                    let Some(token) = digest_token(&cred, method, auth_uri, &digest_params(&data), &cnonce) else { break };
+                    conn = reuse(conn, &head)?;
+                    head = exchange(&mut conn, head_text, Some(&format!("Digest {token}"))).map_err(|e| fail(map_phase(e, is_connect)))?;
+                    if head.status == 407 {
+                        if let Some(again) = challenge(&head, "Digest").map(digest_params) {
+                            if again.iter().any(|(k, v)| k.eq_ignore_ascii_case("stale") && v == "true") {
+                                let cnonce = random_alnum();
+                                if let Some(token) = digest_token(&cred, method, auth_uri, &again, &cnonce) {
+                                    conn = reuse(conn, &head)?;
+                                    head = exchange(&mut conn, head_text, Some(&format!("Digest {token}"))).map_err(|e| fail(map_phase(e, is_connect)))?;
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {
+                    let Some(mut nt) = NtAuth::new(scheme, &cred, &proxy.idn_host) else { continue };
+                    let mut input = Vec::new();
+                    loop {
+                        let Some(token) = nt.step(&input) else { break };
+                        if token.is_empty() {
+                            break;
+                        }
+                        conn = reuse(conn, &head)?;
+                        head = exchange(&mut conn, head_text, Some(&format!("{scheme} {}", base64(&token)))).map_err(|e| fail(map_phase(e, is_connect)))?;
+                        match challenge(&head, scheme) {
+                            Some(c) if head.status == 407 && !c.is_empty() => input = unbase64(c),
+                            _ => break,
+                        }
+                    }
+                }
+            }
+            break;
+        }
+        Ok((conn, head))
+    }
+
+    /// One request for a loopback `target` through `proxy`.
+    pub fn send_hop(
+        target: &Target,
+        proxy: &ProxyUri,
+        credential: Option<Credential>,
+        deadline: Instant,
+    ) -> Result<(Response, u32, String, Option<String>, Option<u64>), HopError> {
+        let auth = authority(target);
+        if !target.secure {
+            let absolute = format!("http://{auth}{}", target.path);
+            let head_text = format!("GET {absolute} HTTP/1.1\r\nHost: {auth}\r\n");
+            let (conn, head) = proxied(proxy, &head_text, "GET", &target.path, false, credential, deadline)?;
+            let (status, reason) = (head.status, head.reason.clone());
+            let location = head.header("Location").map(str::to_string);
+            let length = head.content_length();
+            return Ok((Response::new(conn, &head, false), status, reason, location, length));
+        }
+        let connect_auth = format!("{}:{}", target.idn_host, target.port);
+        let head_text = format!("CONNECT {connect_auth} HTTP/1.1\r\nHost: {connect_auth}\r\n");
+        let (mut conn, head) = proxied(proxy, &head_text, "CONNECT", &proxy.path, true, credential, deadline)?;
+        if head.status != 200 {
+            return Err(fail(HttpError::Transport(format!(
+                "The proxy tunnel request to proxy '{}' failed with status code '{}'.\"",
+                proxy.display(),
+                head.status
+            ))));
+        }
+        // Nothing can follow the 200 before our ClientHello.
+        conn.buf.clear();
+        let tls = Tls::handshake(&mut conn.sock, &target.idn_host, deadline).map_err(fail)?;
+        conn.tls = Some(tls);
+        let request = format!("GET {} HTTP/1.1\r\nHost: {auth}\r\n\r\n", target.path);
+        conn.send(request.as_bytes(), Phase::Connecting).map_err(fail)?;
+        let head = conn.read_head(Phase::Waiting).map_err(fail)?;
+        let (status, reason) = (head.status, head.reason.clone());
+        let location = head.header("Location").map(str::to_string);
+        let length = head.content_length();
+        Ok((Response::new(conn, &head, false), status, reason, location, length))
+    }
+}
+
 /// Resolves a `Location` value against the current URL (absolute,
 /// scheme-relative, rooted or relative). `None` for an unsupported scheme.
 fn resolve_location(current: &str, location: &str) -> Option<String> {
@@ -1387,6 +3228,68 @@ mod tests {
         assert_eq!(pick(&cfg, "https://a.corp/x", Some(Some((Some("pac:3128".into()), None)))), "pac:3128");
         assert_eq!(pick(&cfg, "https://h.example/x", Some(None)), "direct");
         assert_eq!(pick(&cfg, "https://a.corp/x", Some(Some((Some("x".into()), Some("b".into()))))), "direct");
+        // Without <local>, a loopback target is proxied like any other (and
+        // `http_get` sends it through `raw`, since WinHTTP would go direct).
+        let no_local = IeConfig { proxy: Some("p:8080".into()), ..IeConfig::default() };
+        assert_eq!(pick(&no_local, "https://127.0.0.1/x", None), "p:8080");
+        assert_eq!(pick(&no_local, "http://localhost/x", None), "p:8080");
+    }
+
+    #[test]
+    fn md5_matches_rfc1321_vectors() {
+        let h = |s: &str| super::raw::md5(s.as_bytes()).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        assert_eq!(h(""), "d41d8cd98f00b204e9800998ecf8427e");
+        assert_eq!(h("abc"), "900150983cd24fb0d6963f7d28e17f72");
+        assert_eq!(h("12345678901234567890123456789012345678901234567890123456789012345678901234567890"), "57edf4a22be3c955ac49da2e2107b67a");
+    }
+
+    #[test]
+    fn digest_parse_and_token_follow_dotnet6() {
+        use super::raw::{digest_params, digest_token};
+        let p = digest_params(r#"realm="carx", qop="auth", nonce="abc", opaque="5ccc""#);
+        assert_eq!(p.len(), 4);
+        assert_eq!(p[1], ("qop".to_string(), "auth".to_string()));
+        // An unquoted realm stops the parse (MustValueBeQuoted).
+        assert!(digest_params("realm=carx, nonce=\"n\"").is_empty());
+        let cred = super::proxy::Credential { user: "user".into(), password: "pw".into(), domain: None };
+        let t = digest_token(&cred, "GET", "/x", &p, "CN0nce").unwrap();
+        assert_eq!(
+            t,
+            "username=\"user\", realm=\"carx\", nonce=\"abc\", uri=\"/x\", response=\"f7465a2ef8de4e3c0f88abd5f40c38df\", opaque=\"5ccc\", qop=auth, nc=00000001, cnonce=\"CN0nce\""
+        );
+        let p = digest_params(r#"realm="carx", nonce="abc", algorithm=SHA-256"#);
+        let t = digest_token(&cred, "CONNECT", "/", &p, "x").unwrap();
+        assert_eq!(t, "username=\"user\", realm=\"carx\", nonce=\"abc\", uri=\"/\", response=\"5195d3bc84af5a527f6dcf59531ac30e1b1637e3a939415c184a8d6639b6ab26\", algorithm=SHA-256");
+        assert!(digest_token(&cred, "GET", "/", &digest_params(r#"realm="r", nonce="n", algorithm=SHA-512"#), "x").is_none());
+    }
+
+    /// Schannel path through a CONNECT tunnel against a real server
+    /// (`CARX_RAW_URL` through the proxy `CARX_RAW_PROXY`). Run with
+    /// `--ignored`.
+    #[test]
+    #[ignore]
+    fn raw_tls_probe() {
+        let (Ok(url), Ok(px)) = (std::env::var("CARX_RAW_URL"), std::env::var("CARX_RAW_PROXY")) else { return };
+        let t = super::proxy::target(&url).unwrap();
+        let p = super::proxy::parse_http_uri(&format!("http://{px}")).unwrap();
+        match super::raw::send_hop(&t, &p, None, Instant::now() + Duration::from_secs(15)) {
+            Ok((mut r, status, reason, _, len)) => {
+                let mut total = 0usize;
+                let mut buf = vec![0u8; 65536];
+                loop {
+                    match r.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => total += n,
+                        Err(e) => {
+                            println!("RAW body error {}", super::super::boot_platform::download_error_message(e));
+                            return;
+                        }
+                    }
+                }
+                println!("RAW status {status} {reason} content-length {len:?} body {total}");
+            }
+            Err(e) => println!("RAW error {}", super::super::boot_platform::download_error_message(e.error)),
+        }
     }
 
     /// End-to-end probe for the proxy differential: downloads
@@ -1578,15 +3481,16 @@ mod tests {
 /// Limits of doing this with WinHTTP (no third-party code):
 ///
 /// * WinHTTP always goes direct to loopback hosts (127.0.0.0/8, `localhost`,
-///   `[::1]`) even with a named proxy and the `<-loopback>` bypass token;
-///   .NET 6 would send them to an environment proxy. The download URLs are
-///   never loopback.
+///   `[::1]`), whatever the bypass list (`<-loopback>` included) or option
+///   (all of 1..199 tried on the wire). A loopback target with a proxy is
+///   therefore sent by `raw` (sockets + Schannel), which reproduces .NET's
+///   requests byte for byte.
 /// * When an HTTPS request through a proxy fails after the TCP connection
 ///   to the proxy, WinHTTP reports the same error whether the TLS handshake
 ///   failed or the proxy dropped the CONNECT without an answer; both give
 ///   the TLS message here, while .NET reports the second as a tunnel I/O
-///   error. WinHTTP also retries a failed handshake once, so the proxy sees
-///   two CONNECTs where .NET sends one.
+///   error. (WinHTTP's second, reduced ClientHello after a failed handshake
+///   is switched off with `WINHTTP_OPTION_DISABLE_SECURE_PROTOCOL_FALLBACK`.)
 /// * Basic credentials are encoded by WinHTTP; for non-ASCII user names or
 ///   passwords that may differ from .NET's UTF-8 (not tested).
 /// * A non-ASCII proxy host ending in `-` makes .NET's `Uri.IdnHost` throw
