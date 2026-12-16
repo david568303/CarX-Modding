@@ -6,7 +6,7 @@
 //! Every failure is an `InvalidDataException` in .NET; it is reported here
 //! as `Err(message)` with the .NET message text.
 
-use carx_inflate::inflate;
+use carx_inflate::{inflate, inflate64};
 
 pub struct ZipEntry {
     /// `ZipArchiveEntry.FullName`: the name decoded as UTF-8.
@@ -15,7 +15,6 @@ pub struct ZipEntry {
     pub length: u64,
     compressed_size: u64,
     method: u16,
-    flags: u16,
     local_header_offset: u64,
 }
 
@@ -53,6 +52,9 @@ impl<'a> ZipArchive<'a> {
     /// `new ZipArchive(stream, ZipArchiveMode.Read)`.
     pub fn read(data: &'a [u8]) -> Result<ZipArchive<'a>, String> {
         // Search backwards for the EOCD signature (comment up to 64 KiB).
+        if data.len() < 18 {
+            return Err(CD_CORRUPT.into());
+        }
         if data.len() < 22 {
             return Err(EOCD_NOT_FOUND.into());
         }
@@ -76,48 +78,59 @@ impl<'a> ZipArchive<'a> {
         let entries_total = u16_at(data, eocd + 10).unwrap();
         let cd_size = u32_at(data, eocd + 12).unwrap();
         let cd_offset = u32_at(data, eocd + 16).unwrap();
+        // `ReadEndOfCentralDirectory`: the 32-bit record's own checks first.
         if disk != cd_disk {
             return Err(SPANNED.into());
         }
-        let mut expected = u64::from(entries_total);
-        let mut cd_start = u64::from(cd_offset);
-        let mut disk_entries = u64::from(entries_disk);
-        let _ = cd_size;
-
-        // Zip64: the locator sits immediately before the EOCD record.
-        if (entries_total == 0xFFFF || cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF)
-            && eocd >= 20
-            && u32_at(data, eocd - 20) == Some(ZIP64_LOCATOR_SIG)
-        {
-            let rec = u64_at(data, eocd - 20 + 8).unwrap() as usize;
-            if u32_at(data, rec) != Some(ZIP64_EOCD_SIG) {
-                return Err("Zip 64 End of Central Directory Record not where indicated.".into());
-            }
-            let e_disk = u64_at(data, rec + 24).ok_or(CD_CORRUPT)?;
-            let e_total = u64_at(data, rec + 32).ok_or(CD_CORRUPT)?;
-            let e_off = u64_at(data, rec + 48).ok_or(CD_CORRUPT)?;
-            disk_entries = e_disk;
-            expected = e_total;
-            cd_start = e_off;
-        }
-        if disk_entries != expected {
+        if entries_disk != entries_total {
             return Err(SPANNED.into());
         }
+        let mut this_disk = u32::from(disk);
+        let mut expected = u64::from(entries_total);
+        let mut cd_start = u64::from(cd_offset);
+
+        // `TryReadZip64EndOfCentralDirectory`: tried when any field that has a
+        // Zip64 counterpart is saturated.
+        if disk == 0xFFFF || cd_disk == 0xFFFF || entries_disk == 0xFFFF || entries_total == 0xFFFF
+            || cd_offset == 0xFFFF_FFFF || cd_size == 0xFFFF_FFFF
+        {
+            if eocd >= 20 && u32_at(data, eocd - 20) == Some(ZIP64_LOCATOR_SIG) {
+                let rec = usize::try_from(u64_at(data, eocd - 20 + 8).unwrap()).unwrap_or(usize::MAX);
+                if u32_at(data, rec) != Some(ZIP64_EOCD_SIG) {
+                    return Err("Zip 64 End of Central Directory Record not where indicated.".into());
+                }
+                let z_disk = u32_at(data, rec + 16).ok_or(CD_CORRUPT)?;
+                let z_cd_disk = u32_at(data, rec + 20).ok_or(CD_CORRUPT)?;
+                let z_entries_disk = u64_at(data, rec + 24).ok_or(CD_CORRUPT)?;
+                let z_total = u64_at(data, rec + 32).ok_or(CD_CORRUPT)?;
+                let z_off = u64_at(data, rec + 48).ok_or(CD_CORRUPT)?;
+                if z_disk != z_cd_disk || z_entries_disk != z_total {
+                    return Err(SPANNED.into());
+                }
+                this_disk = z_disk;
+                expected = z_total;
+                cd_start = z_off;
+            }
+            if this_disk == 0xFFFF || expected == 0xFFFF {
+                // No Zip64 record supplied the real values.
+                return Err(SPANNED.into());
+            }
+        }
         if cd_start > data.len() as u64 {
-            return Err("Central Directory corrupt or offset out of range.".into());
+            return Err("Offset to Central Directory cannot be held in an Int64.".into());
         }
 
         // Central directory: read records until the signature stops matching.
         let mut entries = Vec::new();
         let mut p = cd_start as usize;
         while u32_at(data, p) == Some(CENTRAL_SIG) {
-            let flags = u16_at(data, p + 8).ok_or(CD_CORRUPT)?;
             let method = u16_at(data, p + 10).ok_or(CD_CORRUPT)?;
             let mut compressed = u64::from(u32_at(data, p + 20).ok_or(CD_CORRUPT)?);
             let mut uncompressed = u64::from(u32_at(data, p + 24).ok_or(CD_CORRUPT)?);
             let name_len = u16_at(data, p + 28).ok_or(CD_CORRUPT)? as usize;
             let extra_len = u16_at(data, p + 30).ok_or(CD_CORRUPT)? as usize;
             let comment_len = u16_at(data, p + 32).ok_or(CD_CORRUPT)? as usize;
+            let mut disk_start = u32::from(u16_at(data, p + 34).ok_or(CD_CORRUPT)?);
             let mut local = u64::from(u32_at(data, p + 42).ok_or(CD_CORRUPT)?);
             let name_start = p + 46;
             let name = data.get(name_start..name_start + name_len).ok_or(CD_CORRUPT)?;
@@ -151,18 +164,26 @@ impl<'a> ZipArchive<'a> {
                         if local == 0xFFFF_FFFF {
                             if let Some(v) = u64_at(body, q) {
                                 local = v;
+                                q += 8;
+                            }
+                        }
+                        if disk_start == 0xFFFF {
+                            if let Some(v) = u32_at(body, q) {
+                                disk_start = v;
                             }
                         }
                     }
                 }
                 x += 4 + size;
             }
+            if disk_start != this_disk {
+                return Err(SPANNED.into());
+            }
             entries.push(ZipEntry {
                 full_name: String::from_utf8_lossy(name).into_owned(),
                 length: uncompressed,
                 compressed_size: compressed,
                 method,
-                flags,
                 local_header_offset: local,
             });
             p = name_start + name_len + extra_len + comment_len;
@@ -176,13 +197,13 @@ impl<'a> ZipArchive<'a> {
     /// `entry.Open()` then `CopyTo`: the member's bytes. Deflate output is
     /// bounded by the declared `Length`, as .NET's decompressor is given it.
     pub fn open(&self, entry: &ZipEntry) -> Result<Vec<u8>, String> {
+        // .NET ignores the encryption flag and supports stored, deflate and
+        // Deflate64; others are reported by name where .NET knows it.
         match entry.method {
-            0 | 8 => {}
-            9 => return Err("The archive entry was compressed using Deflate64, which is not supported here.".into()),
+            0 | 8 | 9 => {}
+            12 => return Err("The archive entry was compressed using BZip2 and is not supported.".into()),
+            14 => return Err("The archive entry was compressed using LZMA and is not supported.".into()),
             _ => return Err("The archive entry was compressed using an unsupported compression method.".into()),
-        }
-        if entry.flags & 1 != 0 {
-            return Err("The archive entry is encrypted.".into());
         }
         let off = usize::try_from(entry.local_header_offset).map_err(|_| LOCAL_CORRUPT.to_string())?;
         if u32_at(self.data, off) != Some(LOCAL_SIG) {
@@ -200,7 +221,8 @@ impl<'a> ZipArchive<'a> {
             return Ok(body.to_vec());
         }
         let limit = usize::try_from(entry.length).unwrap_or(usize::MAX);
-        inflate(body, limit).map_err(|e| format!("The archive entry was compressed using an unsupported compression method or is corrupt ({e})."))
+        let decoded = if entry.method == 9 { inflate64(body, limit) } else { inflate(body, limit) };
+        decoded.map_err(|e| format!("The archive entry was compressed using an unsupported compression method or is corrupt ({e})."))
     }
 }
 
@@ -264,6 +286,13 @@ pub(crate) mod tests {
         let n = z.len();
         z[n - 12] = 2; // total entries = 2, disk entries = 1
         assert_eq!(ZipArchive::read(&z).err().unwrap(), SPANNED);
+        let mut d = zip_stored(&[("a.dll", b"x")]);
+        let m = d.len();
+        d[m - 22 + 4] = 0xFF;
+        d[m - 22 + 5] = 0xFF;
+        d[m - 22 + 6] = 0xFF;
+        d[m - 22 + 7] = 0xFF;
+        assert_eq!(ZipArchive::read(&d).err().unwrap(), SPANNED);
         z[n - 14] = 2; // both = 2, but only one record
         assert_eq!(ZipArchive::read(&z).err().unwrap(), NUM_ENTRIES_WRONG);
     }

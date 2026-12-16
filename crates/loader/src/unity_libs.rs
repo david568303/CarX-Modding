@@ -29,6 +29,20 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DownloadError(pub String);
 
+impl DownloadError {
+    /// The .NET exception type the C# `catch` saw for this failure.
+    fn kind(&self) -> &'static str {
+        let m = self.0.as_str();
+        if m.starts_with("The request was canceled") || m == "A task was canceled." {
+            "System.Threading.Tasks.TaskCanceledException"
+        } else if m.starts_with("Unity library") {
+            "System.IO.InvalidDataException"
+        } else {
+            "System.Net.Http.HttpRequestException"
+        }
+    }
+}
+
 /// What the bootstrap needs from its environment.
 pub trait Host {
     /// `Download`: `Ok(None)` for HTTP 404, `Ok(Some(bytes))` for a success
@@ -50,17 +64,41 @@ pub trait Host {
 pub struct BootError {
     pub kind: &'static str,
     pub message: String,
+    /// `FileNotFoundException.FileName`, printed as a `File name: '...'` line.
+    pub file_name: Option<String>,
+    /// `Exception.InnerException`.
+    pub inner: Option<Box<BootError>>,
 }
 
 impl BootError {
     pub fn new(kind: &'static str, message: impl Into<String>) -> Self {
-        BootError { kind, message: message.into() }
+        BootError { kind, message: message.into(), file_name: None, inner: None }
+    }
+
+    pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
+        self.file_name = Some(file_name.into());
+        self
+    }
+
+    pub fn with_inner(mut self, inner: BootError) -> Self {
+        self.inner = Some(Box::new(inner));
+        self
     }
 }
 
 impl core::fmt::Display for BootError {
+    /// `Exception.ToString()` without stack traces (native code has none):
+    /// `Type: Message`, ` ---> inner`, the end-of-inner marker, and
+    /// `File name: '...'` for a FileNotFoundException with a file name.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        write!(f, "{}: {}", self.kind, self.message)
+        write!(f, "{}: {}", self.kind, self.message)?;
+        if let Some(name) = &self.file_name {
+            write!(f, "\r\nFile name: '{name}'")?;
+        }
+        if let Some(inner) = &self.inner {
+            write!(f, "\r\n ---> {inner}\r\n   --- End of inner exception stack trace ---")?;
+        }
+        Ok(())
     }
 }
 
@@ -145,6 +183,20 @@ impl Selection {
         }
         Ok(Some(sel))
     }
+}
+
+/// The exception type behind a `validate` message: ZIP and the C# checks
+/// throw `InvalidDataException`; System.Reflection.Metadata throws
+/// `BadImageFormatException`.
+fn validation_kind(message: &str) -> &'static str {
+    let invalid_data = message.starts_with("Unity library")
+        || message.starts_with("Unexpected number")
+        || message.contains("Central Directory")
+        || message.contains("archive")
+        || message.contains("Split or spanned")
+        || message.contains("local file header")
+        || message.contains("Zip 64");
+    if invalid_data { "System.IO.InvalidDataException" } else { "System.BadImageFormatException" }
 }
 
 /// `Utf8JsonReader.TryGetInt32`: an integer literal with no fraction or
@@ -337,7 +389,7 @@ pub fn prepare(
     let target_build = target.build.unwrap_or(0);
     let deadline = host.elapsed() + DEADLINE;
     let mut selected: Option<(PathBuf, Version)> = None;
-    let mut download_error: Option<String> = None;
+    let mut download_error: Option<BootError> = None;
 
     let lowest = 0.max(target_build - 63);
     let mut patch = target_build;
@@ -352,17 +404,17 @@ pub fn prepare(
             break;
         }
         let url = DEFAULT_SOURCE.replace("{VERSION}", &candidate.to_string());
-        let outcome: Result<bool, String> = match host.fetch(&url) {
+        let outcome: Result<bool, BootError> = match host.fetch(&url) {
             Ok(None) => Ok(false),
             Ok(Some(bytes)) => match validate(&bytes) {
-                Err(message) => Err(message),
+                Err(message) => Err(BootError::new(validation_kind(&message), message)),
                 Ok(()) => match write_archive(&path, &bytes) {
                     Ok(()) => Ok(true),
                     Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(io_error(&e, &path)),
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(io_error(&e, &path)),
                 },
             },
-            Err(DownloadError(message)) => Err(message),
+            Err(e) => Err(BootError::new(e.kind(), e.0)),
         };
         match outcome {
             Ok(true) => {
@@ -370,9 +422,9 @@ pub fn prepare(
                 break;
             }
             Ok(false) => {}
-            Err(message) => {
-                log(host, log_path, &format!("Could not obtain validated Unity libraries {candidate}: {message}"))?;
-                download_error = Some(message);
+            Err(error) => {
+                log(host, log_path, &format!("Could not obtain validated Unity libraries {candidate}: {}", error.message))?;
+                download_error = Some(error);
                 // An unavailable service should not cause dozens of timed-out requests.
                 break;
             }
@@ -407,13 +459,16 @@ pub fn prepare(
     }
 
     let Some((selected_path, selected_version)) = selected else {
-        let _ = download_error;
-        return Err(BootError::new(
+        let error = BootError::new(
             "System.IO.IOException",
             format!(
                 "No validated Unity base libraries are available for {target} or an earlier patch in the same Unity branch. Existing interop files were preserved."
             ),
-        ));
+        );
+        return Err(match download_error {
+            Some(inner) => error.with_inner(inner),
+            None => error,
+        });
     };
 
     let archive = selected_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
