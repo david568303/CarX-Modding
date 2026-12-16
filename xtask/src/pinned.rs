@@ -45,23 +45,33 @@ pub const IL2CPP_ORIGINAL_COMMON_SHA256: &str = "070e04f2276a8963a6d2a7eb52d43b6
 /// Notices dropped from the package (package.ps1, `$legacyNotices`).
 pub const LEGACY_NOTICES: [&str; 3] = ["Capstone-Python-BSD.txt", "Python-LICENSE.txt", "pefile-MIT.txt"];
 
-/// Required entries of the installable runtime (package.ps1, `$required`).
-pub const REQUIRED_RUNTIME_FILES: [&str; 8] = [
+/// Notices for the native Capstone DLL (`CarX.Capstone.dll`), which only the C
+/// loader used. The Rust loader decodes x86 with `carx-disasm`, so that DLL is
+/// no longer built or shipped and these notices leave the runtime LICENSES the
+/// same way package.ps1 dropped `$legacyNotices`.
+pub const CAPSTONE_NATIVE_NOTICES: [&str; 2] = ["Capstone-BSD-3-Clause.txt", "Capstone-LLVM.txt"];
+
+/// Required entries of the installable runtime (package.ps1 `$required`,
+/// without `CarX.Capstone.dll` and `BepInEx.MetadataBootstrap.dll`, which the
+/// Rust loader replaces).
+pub const REQUIRED_RUNTIME_FILES: [&str; 6] = [
     "LICENSES",
     "doorstop_config.ini",
     "winhttp.dll",
-    "BepInEx/core/CarX.Capstone.dll",
-    "BepInEx/core/BepInEx.MetadataBootstrap.dll",
     "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
     "BepInEx/core/Iced.dll",
     "dotnet/coreclr.dll",
 ];
 
 pub const MANIFEST_PATH: &str = "BepInEx/core/package-manifest.json";
-pub const DOORSTOP_CONFIG: &str = "\
-[General]\n\
+
+/// doorstop_config.ini exactly as package.ps1 writes it: the here-string keeps
+/// the script's LF line breaks and `Set-Content` appends CRLF. Only
+/// `target_assembly` changes: the native Rust bootstrap in winhttp.dll does the
+/// metadata step, so CoreCLR starts the stock BepInEx IL2CPP loader directly.
+pub const DOORSTOP_CONFIG: &str = "[General]\n\
 enabled=true\n\
-target_assembly=BepInEx\\core\\BepInEx.MetadataBootstrap.dll\n\
+target_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n\
 redirect_output_log=false\n\
 ignore_disable_switch=true\n\
 \n\
@@ -70,4 +80,10 @@ coreclr_path=dotnet\\coreclr.dll\n\
 corlib_dir=dotnet\n\
 \n\
 [Compatibility]\n\
-auto_refresh=true\n";
+auto_refresh=true\r\n";
+
+/// build-msvc.ps1: `Set-Content .doorstop_version -Value '4.6.0-binary-api-compatibility' -Encoding ascii`.
+pub const DOORSTOP_VERSION: &str = "4.6.0-binary-api-compatibility";
+
+/// Il2CppInterop source archive URL used by build-release.ps1.
+pub const IL2CPP_SOURCE_URL: &str = "https://codeload.github.com/BepInEx/Il2CppInterop/zip/dbda1cb353b0f4253345dc45136d170b9e50a5a0";

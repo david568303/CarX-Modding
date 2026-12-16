@@ -279,6 +279,7 @@ pub fn check_loader_bytes(bytes: &[u8], expected: &[String]) -> Res<ExportReport
 }
 
 /// Gate used by the package step. Returns the file bytes when the DLL passes.
+#[allow(dead_code)]
 pub fn verify_loader_file_for_package(path: &Path) -> Res<Vec<u8>> {
     let bytes = read_regular_file(path)?;
     let expected = load_expected_names()?;

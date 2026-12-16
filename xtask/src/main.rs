@@ -1,25 +1,33 @@
-//! `xtask`: build, package, and test orchestration for the CarX-Modding
-//! runtime. Ported from the PowerShell scripts in `CarX-Modding/tools/`.
+//! `xtask`: build, package, test and offline-analysis commands for the
+//! CarX-Modding runtime, ported from the PowerShell scripts in
+//! `CarX-Modding/tools/` and the Python command-line tools in
+//! `CarX-Modding/src/{ApiResolver,MetadataNormalizer}/`.
 //!
-//! Standard library only. No network access: every download in the original
-//! scripts is replaced by a local archive path that is checked against a
-//! pinned SHA-256 value implemented in `sha256.rs`.
-//!
-//! Steps that need third-party native or .NET toolchains (Dobby, Capstone,
-//! Il2CppInterop.Common, the Doorstop MSVC build, the MetadataBootstrap
-//! dotnet build, and the Windows game launch) are reported as
-//! `not ported:` and are never silently skipped.
+//! Standard library only (plus the workspace's own crates). External tools
+//! are invoked exactly where the scripts invoked them: git, cargo (for the
+//! Rust loader that replaces the C build), the installed MSVC/CMake and
+//! dotnet SDK for the pinned third-party Dobby and Il2CppInterop.Common
+//! builds, and Windows PowerShell's `Invoke-WebRequest` for pinned,
+//! SHA-256-checked downloads.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
+mod builds;
 mod commands;
 mod crc32;
+mod culture;
+mod deflate;
 mod json;
-mod normalize;
 mod loader_dll;
+#[allow(unsafe_code)]
+mod localtime;
 mod package;
+#[allow(dead_code)] // keeps the Capstone pins of the original scripts on record
 mod pinned;
+mod pyclis;
+mod release_test;
 mod sha256;
+mod util;
 mod zip;
 
 use std::process::ExitCode;
@@ -28,42 +36,41 @@ fn usage() -> &'static str {
     "\
 usage: cargo xtask <subcommand> [options]
 
-Subcommands:
-  help                     Show this message
-  list                     List subcommands and their port status
-  prepare-bepinex          Verify the pinned official BepInEx archive
-                           (--archive <path>)
-  package-licenses         Check and list license files for the runtime
-                           (--project-root <dir>)
-  verify-loader-dll        Check a Rust-built winhttp.dll's exports against
-                           PROXY_NAMES (+ DllMain only) (--dll <path>)
-  package                  Assemble the runtime ZIP (--version, --destination,
-                           --project-root <dir>, --archive <path>,
-                           --doorstop-dir <dir>, --loader-dll <path>,
-                           --il2cpp-common-dll <path>, --dobby-dll <path>,
-                           --capstone-dll <path>, --metadata-bootstrap-dll <path>)
-  export-source            Write the source ZIP (--version, --project-root,
-                           --submodule-root)
-  normalize-metadata       Normalize an encrypted global-metadata.dat offline
-                           (--metadata <file> --output <file> [--version 38|39]).
-                           Native-json input is NOT supported. Writes <output>.evidence.txt
-  verify-zip               Check a release ZIP against its package manifest
-                           and SHA-256 sidecar (--zip <path>)
-  build-release            Orchestrate the release; reports unported steps
-                           (--version, --reviewed-runtime-zip, --capstone-include-dir)
-  build                    Not ported (needs MSVC/dotnet): reports and exits
-  build-doorstop           Not ported (needs MSVC): reports and exits
-  build-dobby              Not ported (third-party C++ via MSVC): reports and exits
-  build-capstone           Not ported (third-party C via MSVC): reports and exits
-  build-il2cpp-common      Not ported (third-party .NET build): reports and exits
-  test-release             Not ported (launches the Windows game): reports and exits
+PowerShell ports (CarX-Modding/tools/*.ps1; --project-root defaults to
+$CARX_MODDING_ROOT, else ../CarX-Modding beside this workspace):
+  prepare-bepinex       [--archive-only]
+  package-licenses
+  build                 [--debug-native]
+  build-doorstop        [--release]
+  build-capstone        (no port: the Rust loader does not use Capstone)
+  build-dobby           --build-root <dir> [--source-archive <zip>] [--cmake-path <exe>]
+  build-il2cpp-common   --source-zip <zip> | --runtime-zip <zip>  [--build-root <dir>]
+  package               --version <v> --dobby-dll <dll> --il2cpp-common-dll <dll>
+                        [--destination <zip>] [--loader-repository <owner/repo>]
+  export-source         --version <v>
+  build-release         --version <v> [--destination <zip>] [--reviewed-runtime-zip <zip>]
+                        [--loader-repository <owner/repo>]
+  test-release          --zip-path <zip> [--game-directory <dir>] [--run-base <dir>]
+                        [--reuse-game-copy-from <result.json>] [--timeout-seconds <1-300>]
+                        [--strip-debug-directories]
+
+Python CLI ports (same arguments as the scripts):
+  normalize-metadata    --game <GameAssembly.dll> --metadata <file> --output <file> [--api-map <file>]
+  infer-native-decoder  --game <dll> [--api-map <file>] [--output <json>] [--metadata <file>] [--decoded-dir <dir>]
+  discover-api-bindings --unity <UnityPlayer.dll> --game <GameAssembly.dll> [--output <json>]
+  prepare-api-map       [--unity <dll>] [--game <dll>] [--output <ini>] [--json <json>]
+  recover-api-map       (alias of prepare-api-map, as recover_api_map.py)
+
+Checks:
+  verify-zip            --zip <zip>   (manifest and sidecar part of test-release)
+  verify-loader-dll     --dll <dll>   (export table of the built loader)
 "
 }
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match commands::dispatch(&args) {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(code) => ExitCode::from(code),
         Err(e) => {
             eprintln!("xtask: error: {e}");
             ExitCode::FAILURE
