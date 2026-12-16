@@ -5,6 +5,13 @@
 //! the INI file, then the command line. The environment switch is applied last
 //! and can disable Doorstop unless `ignore_disable_switch` is set in the INI.
 //!
+//! On Windows the INI is read with `GetPrivateProfileStringW`, paths go
+//! through `GetFullPathNameW`, argv comes from `CommandLineToArgvW` and names
+//! and booleans are compared with `lstrcmpiW`, exactly as in C (see
+//! [`Config::load_process`] and [`Config::load_bytes`]). The pure path
+//! ([`Config::load_bytes_pure`], [`Config::load`]) models those APIs for
+//! other hosts and tests.
+//!
 //! The `[UnityMono]` keys and `--doorstop-mono-*` arguments are parsed so that
 //! existing configs keep loading. The Rust loader has no Mono path and does not
 //! act on them (see README.md).
@@ -16,6 +23,8 @@ use crate::winpath::{eq_ci, full_path};
 pub const DEFAULT_TARGET_ASSEMBLY: &str = "Doorstop.dll";
 /// Default Mono debugger address (parsed only).
 pub const DEFAULT_MONO_DEBUG_ADDRESS: &str = "127.0.0.1:10000";
+/// `CONFIG_NAME` in `config.c`.
+pub const CONFIG_NAME: &str = "doorstop_config.ini";
 
 /// Loader configuration. Optional values are `None` when unset, as the C
 /// `NULL` pointers are.
@@ -34,8 +43,38 @@ pub struct Config {
     pub clr_corlib_dir: Option<String>,
 }
 
-/// Parses a boolean. `true` and `false` in any ASCII case are accepted. Any
-/// other value keeps the current setting, as `load_bool_file` does.
+/// Where the INI values come from.
+enum Source<'a> {
+    /// The pure model of `GetPrivateProfileStringW`.
+    Parsed(&'a Ini),
+    /// `GetPrivateProfileStringW` on this full path.
+    #[cfg(windows)]
+    Win32(&'a str),
+}
+
+impl Source<'_> {
+    /// `load_bool_file`'s read (256-unit buffer). In the pure model a value
+    /// longer than 255 units would be truncated by Win32, but such a value can
+    /// never equal `true` or `false`, so no truncation is needed.
+    fn bool_value(&self, section: &str, key: &str, def: &str) -> String {
+        match self {
+            Source::Parsed(ini) => ini.get(section, key).unwrap_or(def).to_string(),
+            #[cfg(windows)]
+            Source::Win32(path) => crate::ffi::winconfig::profile_bool_value(path, section, key, def),
+        }
+    }
+
+    /// `get_ini_entry`'s read. A `None` default is the C `NULL` (empty).
+    fn str_value(&self, section: &str, key: &str, def: Option<&str>) -> String {
+        match self {
+            Source::Parsed(ini) => ini.get(section, key).or(def).unwrap_or("").to_string(),
+            #[cfg(windows)]
+            Source::Win32(path) => crate::ffi::winconfig::profile_entry(path, section, key, def),
+        }
+    }
+}
+
+/// `STR_EQUAL(value, "true")` / `"false"`: other values keep the setting.
 fn parse_bool(value: &str, current: bool) -> bool {
     if eq_ci(value, "true") {
         true
@@ -46,51 +85,93 @@ fn parse_bool(value: &str, current: bool) -> bool {
     }
 }
 
-/// A boolean argument's value. A missing value keeps the current setting.
-fn bool_arg(value: Option<&str>, current: bool) -> bool {
-    value.map_or(current, |v| parse_bool(v, current))
+/// How a flag's value is stored (`load_bool_argv`, `load_str_argv`,
+/// `load_path_argv`).
+#[derive(Clone, Copy)]
+enum Kind {
+    Bool,
+    Str,
+    Path,
 }
 
-/// A path argument, resolved against `cwd`. Empty or missing values leave the
-/// previous setting in place.
-fn path_arg(value: Option<&str>, cwd: &str, previous: Option<String>) -> Option<String> {
-    match value.filter(|v| !v.is_empty()) {
-        Some(v) => Some(full_path(cwd, v)),
-        None => previous,
-    }
-}
-
-/// Every `--doorstop-*` name the C loader recognises (`init_cmd_args`).
-const KNOWN_FLAGS: &[&str] = &[
-    "--doorstop-enabled",
-    "--doorstop-redirect-output-log",
-    "--doorstop-target-assembly",
-    "--doorstop-boot-config-override",
-    "--doorstop-mono-dll-search-path-override",
-    "--doorstop-mono-debug-enabled",
-    "--doorstop-mono-debug-suspend",
-    "--doorstop-mono-debug-address",
-    "--doorstop-clr-corlib-dir",
-    "--doorstop-clr-runtime-coreclr-path",
+/// The `PARSE_ARG` chain of `init_cmd_args`, in C order.
+const FLAGS: &[(&str, Kind)] = &[
+    ("--doorstop-enabled", Kind::Bool),
+    ("--doorstop-redirect-output-log", Kind::Bool),
+    ("--doorstop-target-assembly", Kind::Path),
+    ("--doorstop-boot-config-override", Kind::Path),
+    ("--doorstop-mono-dll-search-path-override", Kind::Path),
+    ("--doorstop-mono-debug-enabled", Kind::Bool),
+    ("--doorstop-mono-debug-suspend", Kind::Bool),
+    ("--doorstop-mono-debug-address", Kind::Str),
+    ("--doorstop-clr-corlib-dir", Kind::Path),
+    ("--doorstop-clr-runtime-coreclr-path", Kind::Path),
 ];
 
 impl Config {
-    /// Builds the configuration in the order the C loader applies it.
+    /// `load_config()` on the live process, exactly as C: defaults; then, if
+    /// `doorstop_config.ini` exists in the working directory, the INI through
+    /// `GetPrivateProfileStringW` on `GetFullPathNameW("doorstop_config.ini")`;
+    /// then `CommandLineToArgvW(GetCommandLineW())`; then `DOORSTOP_DISABLE`
+    /// read as `getenv_wide` does (an empty variable counts as set).
+    #[cfg(windows)]
+    pub fn load_process() -> Self {
+        let args = crate::cmdline::process_args();
+        let disable = crate::ffi::winconfig::getenv("DOORSTOP_DISABLE");
+        Self::load_live(&args, disable.as_deref())
+    }
+
+    /// `load_config()` with the INI and paths from the OS and the given argv
+    /// and `DOORSTOP_DISABLE` value. Every path resolves with
+    /// `GetFullPathNameW` against the process's working directory.
+    #[cfg(windows)]
+    fn load_live(args: &[String], disable_env: Option<&str>) -> Self {
+        use crate::ffi::winconfig;
+        let resolve = |p: &str| winconfig::get_full_path(p);
+        let mut config = Self::default();
+        if winconfig::file_exists(CONFIG_NAME) {
+            let path = winconfig::get_full_path(CONFIG_NAME);
+            config.apply_source(&Source::Win32(&path), &resolve);
+        }
+        config.apply_args_with(args, &resolve);
+        config.apply_disable_env(disable_env);
+        config
+    }
+
+    /// Builds the configuration from decoded INI text (pure profile model,
+    /// see [`Ini::parse_profile`]).
     ///
     /// * `ini_text` is `doorstop_config.ini` if it exists. A missing file
     ///   leaves `enabled` false, as in C.
     /// * `args` is the full argv, including the executable name.
     /// * `disable_env` is the value of `DOORSTOP_DISABLE`, if set.
     pub fn load(cwd: &str, ini_text: Option<&str>, args: &[String], disable_env: Option<&str>) -> Self {
-        Self::load_parsed(cwd, ini_text.map(Ini::parse), args, disable_env)
+        Self::load_parsed(cwd, ini_text.map(Ini::parse_profile), args, disable_env)
     }
 
-    /// Same as [`Config::load`], but takes the raw bytes of `doorstop_config.ini`.
-    /// The encoding (UTF-16 LE with BOM, UTF-8 with BOM, or plain UTF-8) is
-    /// detected by [`Ini::parse_bytes`]. Use this for the file-read path, so a
-    /// UTF-16 config is not mangled by a lossy UTF-8 read.
+    /// Same as [`Config::load`], but takes the raw bytes of
+    /// `doorstop_config.ini`.
+    ///
+    /// On Windows, when `cwd` is the process's current directory (the
+    /// run-time case), `ini_bytes` is not parsed: the file
+    /// `doorstop_config.ini` in that directory is read with
+    /// `GetPrivateProfileStringW` exactly as C reads it, after C's own
+    /// `file_exists` check. `args` and `disable_env` are used as given.
+    /// Any other `cwd` uses [`Config::load_bytes_pure`].
     pub fn load_bytes(cwd: &str, ini_bytes: Option<&[u8]>, args: &[String], disable_env: Option<&str>) -> Self {
-        Self::load_parsed(cwd, ini_bytes.map(Ini::parse_bytes), args, disable_env)
+        #[cfg(windows)]
+        {
+            if crate::winpath::is_process_cwd(cwd) {
+                return Self::load_live(args, disable_env);
+            }
+        }
+        Self::load_bytes_pure(cwd, ini_bytes, args, disable_env)
+    }
+
+    /// The pure model: `ini_bytes` decoded by [`Ini::parse_profile_bytes`],
+    /// paths resolved by `full_path(cwd, ..)`.
+    pub fn load_bytes_pure(cwd: &str, ini_bytes: Option<&[u8]>, args: &[String], disable_env: Option<&str>) -> Self {
+        Self::load_parsed(cwd, ini_bytes.map(Ini::parse_profile_bytes), args, disable_env)
     }
 
     fn load_parsed(cwd: &str, ini: Option<Ini>, args: &[String], disable_env: Option<&str>) -> Self {
@@ -103,106 +184,122 @@ impl Config {
         config
     }
 
-    /// Applies `doorstop_config.ini` text. Relative paths resolve against `cwd`.
+    /// Applies `doorstop_config.ini` text (profile model). Relative paths
+    /// resolve against `cwd`.
     pub fn apply_ini(&mut self, text: &str, cwd: &str) {
-        self.apply_parsed(&Ini::parse(text), cwd);
+        self.apply_parsed(&Ini::parse_profile(text), cwd);
     }
 
     fn apply_parsed(&mut self, ini: &Ini, cwd: &str) {
-        let bool_key = |section: &str, key: &str, def: &str, current: bool| {
-            parse_bool(ini.get(section, key).unwrap_or(def), current)
-        };
-        let raw_key = |section: &str, key: &str| -> Option<String> {
-            ini.get(section, key).filter(|v| !v.is_empty()).map(str::to_owned)
-        };
-        let path_key = |section: &str, key: &str, def: Option<&str>| -> Option<String> {
-            let value = ini.get(section, key).or(def).filter(|v| !v.is_empty())?;
-            Some(full_path(cwd, value))
-        };
-
-        self.enabled = bool_key("General", "enabled", "true", self.enabled);
-        self.ignore_disabled_env = bool_key("General", "ignore_disable_switch", "false", self.ignore_disabled_env);
-        self.redirect_output_log = bool_key("General", "redirect_output_log", "false", self.redirect_output_log);
-        if let Some(p) = path_key("General", "target_assembly", Some(DEFAULT_TARGET_ASSEMBLY)) {
-            self.target_assembly = Some(p);
-        }
-        if let Some(p) = path_key("General", "boot_config_override", None) {
-            self.boot_config_override = Some(p);
-        }
-
-        if let Some(v) = raw_key("UnityMono", "dll_search_path_override") {
-            self.mono_dll_search_path_override = Some(v);
-        }
-        self.mono_debug_enabled = bool_key("UnityMono", "debug_enabled", "false", self.mono_debug_enabled);
-        self.mono_debug_suspend = bool_key("UnityMono", "debug_suspend", "false", self.mono_debug_suspend);
-        if let Some(v) = raw_key("UnityMono", "debug_address") {
-            self.mono_debug_address = Some(v);
-        } else if self.mono_debug_address.is_none() {
-            self.mono_debug_address = Some(DEFAULT_MONO_DEBUG_ADDRESS.to_string());
-        }
-
-        if let Some(p) = path_key("Il2Cpp", "coreclr_path", None) {
-            self.clr_runtime_coreclr_path = Some(p);
-        }
-        if let Some(p) = path_key("Il2Cpp", "corlib_dir", None) {
-            self.clr_corlib_dir = Some(p);
-        }
+        self.apply_source(&Source::Parsed(ini), &|p| full_path(cwd, p));
     }
 
-    /// Applies `--doorstop-*` arguments. Names are case-insensitive. A flag
-    /// takes the next argument as its value even if that value is itself a
-    /// flag, as the C parser does.
-    ///
-    /// A flag with no following value is ignored. The C code reads past the end
-    /// of argv in that case, so this is a deliberate fix.
+    /// `init_config_file` after the existence check, key for key.
+    fn apply_source(&mut self, src: &Source<'_>, resolve: &dyn Fn(&str) -> String) {
+        // load_bool_file: unrecognised values keep the current setting.
+        let load_bool = |section: &str, key: &str, def: &str, value: &mut bool| {
+            *value = parse_bool(&src.bool_value(section, key, def), *value);
+        };
+        // load_str_file: an empty result (key present but empty, or absent
+        // with an empty default) leaves the value as it was.
+        let load_str = |section: &str, key: &str, def: Option<&str>, value: &mut Option<String>| -> bool {
+            let v = src.str_value(section, key, def);
+            if v.is_empty() {
+                return false;
+            }
+            *value = Some(v);
+            true
+        };
+        // load_path_file: load_str_file, then get_full_path.
+        let load_path = |section: &str, key: &str, def: Option<&str>, value: &mut Option<String>| {
+            if load_str(section, key, def, value) {
+                *value = value.as_deref().map(resolve);
+            }
+        };
+
+        load_bool("General", "enabled", "true", &mut self.enabled);
+        load_bool("General", "ignore_disable_switch", "false", &mut self.ignore_disabled_env);
+        load_bool("General", "redirect_output_log", "false", &mut self.redirect_output_log);
+        load_path("General", "target_assembly", Some(DEFAULT_TARGET_ASSEMBLY), &mut self.target_assembly);
+        load_path("General", "boot_config_override", None, &mut self.boot_config_override);
+
+        load_str("UnityMono", "dll_search_path_override", Some(""), &mut self.mono_dll_search_path_override);
+        load_bool("UnityMono", "debug_enabled", "false", &mut self.mono_debug_enabled);
+        load_bool("UnityMono", "debug_suspend", "false", &mut self.mono_debug_suspend);
+        // The default applies only when the key is absent; `debug_address=`
+        // leaves the address unset, as in C.
+        load_str("UnityMono", "debug_address", Some(DEFAULT_MONO_DEBUG_ADDRESS), &mut self.mono_debug_address);
+
+        load_path("Il2Cpp", "coreclr_path", None, &mut self.clr_runtime_coreclr_path);
+        load_path("Il2Cpp", "corlib_dir", None, &mut self.clr_corlib_dir);
+    }
+
+    /// Applies `--doorstop-*` arguments (`init_cmd_args`). Path values resolve
+    /// with `full_path(cwd, ..)`.
     pub fn apply_args(&mut self, args: &[String], cwd: &str) {
+        self.apply_args_with(args, &|p| full_path(cwd, p));
+    }
+
+    /// The `init_cmd_args` loop. Every argv entry, argv[0] included, is
+    /// compared with the flag names (`lstrcmpi`). A recognised flag takes the
+    /// next entry as its value, whatever it contains, and the scan continues
+    /// after it. An unknown entry advances by one.
+    ///
+    /// Values, as in C:
+    /// * bool: `true`/`false` in any case; other values keep the setting.
+    /// * string: stored as given, the empty string included.
+    /// * path: `get_full_path(value)`. For `""` the C reads an unwritten heap
+    ///   block (undefined); here the value becomes `""`.
+    ///
+    /// A flag that is the last argument has no value. For a bool flag C
+    /// compares argv[argc] (NULL) and changes nothing, as here. For a string
+    /// or path flag C calls `strlen(NULL)` and crashes the process; here the
+    /// flag is ignored and the previous value is kept, the safe choice.
+    fn apply_args_with(&mut self, args: &[String], resolve: &dyn Fn(&str) -> String) {
         let mut i = 0;
         while i < args.len() {
-            let flag = args[i].as_str();
-            let value = args.get(i + 1).map(String::as_str);
-            // Only a recognised flag consumes a value. An unknown flag is
-            // skipped by itself, as the C PARSE_ARG chain does.
-            let takes_value = value.is_some() && KNOWN_FLAGS.iter().any(|name| eq_ci(flag, name));
-            if takes_value {
-                self.apply_one(flag, value, cwd);
+            let found = FLAGS.iter().find(|(name, _)| eq_ci(&args[i], name));
+            if let Some(&(name, kind)) = found {
+                i += 1;
+                if let Some(value) = args.get(i) {
+                    self.set_flag(name, kind, value, resolve);
+                }
             }
-            i += if takes_value { 2 } else { 1 };
+            i += 1;
         }
     }
 
-    fn apply_one(&mut self, flag: &str, value: Option<&str>, cwd: &str) {
-        let is = |name: &str| eq_ci(flag, name);
-        if is("--doorstop-enabled") {
-            self.enabled = bool_arg(value, self.enabled);
-        } else if is("--doorstop-redirect-output-log") {
-            self.redirect_output_log = bool_arg(value, self.redirect_output_log);
-        } else if is("--doorstop-target-assembly") {
-            self.target_assembly = path_arg(value, cwd, self.target_assembly.take());
-        } else if is("--doorstop-boot-config-override") {
-            self.boot_config_override = path_arg(value, cwd, self.boot_config_override.take());
-        } else if is("--doorstop-mono-dll-search-path-override") {
-            self.mono_dll_search_path_override = path_arg(value, cwd, self.mono_dll_search_path_override.take());
-        } else if is("--doorstop-mono-debug-enabled") {
-            self.mono_debug_enabled = bool_arg(value, self.mono_debug_enabled);
-        } else if is("--doorstop-mono-debug-suspend") {
-            self.mono_debug_suspend = bool_arg(value, self.mono_debug_suspend);
-        } else if is("--doorstop-mono-debug-address") {
-            if let Some(v) = value.filter(|v| !v.is_empty()) {
-                self.mono_debug_address = Some(v.to_string());
+    fn set_flag(&mut self, name: &str, kind: Kind, value: &str, resolve: &dyn Fn(&str) -> String) {
+        match kind {
+            Kind::Bool => {
+                let slot = match name {
+                    "--doorstop-enabled" => &mut self.enabled,
+                    "--doorstop-redirect-output-log" => &mut self.redirect_output_log,
+                    "--doorstop-mono-debug-enabled" => &mut self.mono_debug_enabled,
+                    _ => &mut self.mono_debug_suspend,
+                };
+                *slot = parse_bool(value, *slot);
             }
-        } else if is("--doorstop-clr-corlib-dir") {
-            self.clr_corlib_dir = path_arg(value, cwd, self.clr_corlib_dir.take());
-        } else if is("--doorstop-clr-runtime-coreclr-path") {
-            self.clr_runtime_coreclr_path = path_arg(value, cwd, self.clr_runtime_coreclr_path.take());
+            Kind::Str | Kind::Path => {
+                let slot = match name {
+                    "--doorstop-target-assembly" => &mut self.target_assembly,
+                    "--doorstop-boot-config-override" => &mut self.boot_config_override,
+                    "--doorstop-mono-dll-search-path-override" => &mut self.mono_dll_search_path_override,
+                    "--doorstop-mono-debug-address" => &mut self.mono_debug_address,
+                    "--doorstop-clr-corlib-dir" => &mut self.clr_corlib_dir,
+                    _ => &mut self.clr_runtime_coreclr_path,
+                };
+                *slot = Some(if matches!(kind, Kind::Path) { resolve(value) } else { value.to_string() });
+            }
         }
     }
 
-    /// Applies the `DOORSTOP_DISABLE` value. An empty value counts as unset, as
-    /// `GetEnvironmentVariable` reports an empty variable the same as a missing
-    /// one. `ignore_disabled_env` makes the switch a no-op.
+    /// Applies the `DOORSTOP_DISABLE` value (`init_env_vars`). Any value,
+    /// the empty string included, disables Doorstop unless
+    /// `ignore_disabled_env` is set: C tests `getenv(...) != NULL`, and
+    /// `getenv_wide` returns non-NULL for a variable set to `""`.
     pub fn apply_disable_env(&mut self, disable_value: Option<&str>) {
-        let set = disable_value.is_some_and(|v| !v.is_empty());
-        if set && !self.ignore_disabled_env {
+        if disable_value.is_some() && !self.ignore_disabled_env {
             self.enabled = false;
         }
     }
@@ -235,7 +332,7 @@ mod tests {
         for unit in text.encode_utf16() {
             bytes.extend_from_slice(&unit.to_le_bytes());
         }
-        let from_bytes = Config::load_bytes(CWD, Some(&bytes), &args(&["Game.exe"]), None);
+        let from_bytes = Config::load_bytes_pure(CWD, Some(&bytes), &args(&["Game.exe"]), None);
         let from_text = Config::load(CWD, Some(text), &args(&["Game.exe"]), None);
         assert_eq!(from_bytes, from_text);
         assert!(!from_bytes.enabled);
@@ -319,6 +416,44 @@ mod tests {
         let mut c = Config::default();
         c.apply_args(&args(&["Game.exe", "--doorstop-enabled"]), CWD);
         assert!(!c.enabled);
+        // C crashes on a trailing string flag (strlen(NULL)); we keep the value.
+        let mut c = Config { mono_debug_address: Some("a".into()), ..Config::default() };
+        c.apply_args(&args(&["Game.exe", "--doorstop-mono-debug-address"]), CWD);
+        assert_eq!(c.mono_debug_address.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn empty_string_args_are_set() {
+        let mut c = Config { target_assembly: Some("x".into()), ..Config::default() };
+        c.apply_args(&args(&["G.exe", "--doorstop-target-assembly", "", "--doorstop-mono-debug-address", ""]), CWD);
+        assert_eq!(c.target_assembly.as_deref(), Some(""));
+        assert_eq!(c.mono_debug_address.as_deref(), Some(""));
+    }
+
+    #[test]
+    fn argv0_is_scanned_too() {
+        let mut c = Config::default();
+        c.apply_args(&args(&["--doorstop-enabled", "true"]), CWD);
+        assert!(c.enabled);
+    }
+
+    #[test]
+    fn empty_debug_address_key_leaves_it_unset() {
+        let mut c = Config::default();
+        c.apply_ini("[UnityMono]\ndebug_address=\n", CWD);
+        assert_eq!(c.mono_debug_address, None);
+        c.apply_ini("[UnityMono]\n", CWD);
+        assert_eq!(c.mono_debug_address.as_deref(), Some(DEFAULT_MONO_DEBUG_ADDRESS));
+    }
+
+    #[test]
+    fn mono_search_path_from_ini_is_not_resolved() {
+        // load_str_file in the INI, load_path_argv on the command line.
+        let mut c = Config::default();
+        c.apply_ini("[UnityMono]\ndll_search_path_override=rel\n", CWD);
+        assert_eq!(c.mono_dll_search_path_override.as_deref(), Some("rel"));
+        c.apply_args(&args(&["G.exe", "--doorstop-mono-dll-search-path-override", "rel"]), CWD);
+        assert_eq!(c.mono_dll_search_path_override.as_deref(), Some("C:\\Game\\rel"));
     }
 
     #[test]
@@ -375,12 +510,13 @@ mod tests {
     }
 
     #[test]
-    fn empty_disable_env_is_unset() {
+    fn empty_disable_env_counts_as_set() {
+        // getenv_wide returns "" (non-NULL) for a variable set to empty.
         let mut c = Config { enabled: true, ..Config::default() };
-        c.apply_disable_env(Some(""));
-        assert!(c.enabled);
         c.apply_disable_env(None);
         assert!(c.enabled);
+        c.apply_disable_env(Some(""));
+        assert!(!c.enabled);
     }
 
     #[test]
