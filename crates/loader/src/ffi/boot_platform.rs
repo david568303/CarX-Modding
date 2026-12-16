@@ -1,10 +1,8 @@
 //! Windows services for the managed bootstrap port (`managed_boot`,
 //! `unity_libs`): what the C# `Entrypoint.Start` took from .NET.
 //!
-//! * `fetch`: `HttpClient.GetAsync` + `ReadAsync` with the 15 s token and the
-//!   64 MiB cap, through `sysapi::http_get`, with the .NET exception messages
-//!   (a timeout before the headers is the `HttpClient.Timeout` text, one
-//!   during the body the token's "The operation was canceled.").
+//! * `fetch`: the original `Download(client, uri)` IL on .NET's `HttpClient`,
+//!   run by the generated shim (`DownloadForLoader` / `CopyForLoader`).
 //! * `log`: `Bootstrap.Log` to `<BepInEx>\metadata-bootstrap.log`.
 //! * `command_line_args`: `Environment.GetCommandLineArgs()`, the process
 //!   command line split by `CommandLineToArgvW`.
@@ -16,10 +14,10 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use super::sysapi::{self, HttpError};
+use super::sysapi;
 use super::win;
 use crate::managed_boot::{self, Platform};
-use crate::unity_libs::{DownloadError, Host, MAXIMUM_ARCHIVE_BYTES, REQUEST_TIMEOUT};
+use crate::unity_libs::{DownloadError, Host};
 
 /// The platform for one bootstrap run.
 pub struct NativePlatform {
@@ -286,30 +284,16 @@ fn managed_download(m: &Managed, url: &str) -> Result<Option<Vec<u8>>, DownloadE
     }
 }
 
-/// The message of the .NET exception for a failed download.
-pub fn download_error_message(e: HttpError) -> String {
-    match e {
-        HttpError::Status(code, reason) => format!("Response status code does not indicate success: {code} ({reason})."),
-        HttpError::TooLarge => "Unity library archive exceeds the download limit.".to_string(),
-        // Measured on .NET 6.0.7 with the original Download: a stall in the TCP
-        // connect, the proxy CONNECT or the TLS handshake.
-        HttpError::ConnectTimeout => "A task was canceled.".to_string(),
-        HttpError::Timeout => {
-            // The per-download token and HttpClient.Timeout are both 15 s; .NET
-            // reports the token's cancellation.
-            "The operation was canceled.".to_string()
-        }
-        HttpError::Canceled => "The operation was canceled.".to_string(),
-        HttpError::Transport(m) => m,
-    }
-}
-
 impl Host for NativePlatform {
     fn fetch(&mut self, url: &str) -> Result<Option<Vec<u8>>, DownloadError> {
         if self.managed.download != 0 && self.managed.copy != 0 {
             return managed_download(&self.managed, url);
         }
-        sysapi::http_get(url, REQUEST_TIMEOUT, MAXIMUM_ARCHIVE_BYTES).map_err(|e| DownloadError::Message(download_error_message(e)))
+        // The shipped shim always passes both services; without them there
+        // is no downloader (the native one was removed).
+        Err(DownloadError::Message(
+            "The CarX bootstrap shim did not supply its downloader (DownloadForLoader/CopyForLoader).".into(),
+        ))
     }
 
     fn describe(&mut self, error: &mut crate::unity_libs::BootError) {
@@ -386,19 +370,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn download_errors_use_the_dotnet_messages() {
-        assert_eq!(
-            download_error_message(HttpError::Status(503, "Service Unavailable".into())),
-            "Response status code does not indicate success: 503 (Service Unavailable)."
-        );
-        assert_eq!(download_error_message(HttpError::TooLarge), "Unity library archive exceeds the download limit.");
-        assert_eq!(
-            download_error_message(HttpError::Timeout),
-            "The operation was canceled."
-        );
-        assert_eq!(download_error_message(HttpError::Canceled), "The operation was canceled.");
-        assert_eq!(download_error_message(HttpError::ConnectTimeout), "A task was canceled.");
-        assert_eq!(download_error_message(HttpError::Transport("x".into())), "x");
+    fn fetch_without_the_shim_downloader_is_a_download_error() {
+        let mut p = NativePlatform::new(Path::new("C:\\G\\BepInEx\\core"));
+        match p.fetch("https://unity.bepinex.dev/libraries/2022.3.21.zip") {
+            Err(DownloadError::Message(m)) => assert!(m.contains("DownloadForLoader")),
+            _ => panic!("expected a download error"),
+        }
     }
 
     unsafe extern "system" fn fake_load_from(
