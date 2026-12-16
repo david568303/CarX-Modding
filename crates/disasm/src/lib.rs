@@ -25,6 +25,8 @@
 #![forbid(unsafe_code)]
 
 pub mod anchors;
+pub mod capstone;
+mod capstone_valid;
 pub mod canonical;
 pub mod discover;
 pub mod evidence;
@@ -39,6 +41,7 @@ pub mod publish;
 pub mod schema;
 pub mod sha256;
 pub mod x86;
+mod x86_vex;
 
 #[cfg(test)]
 mod testkit;

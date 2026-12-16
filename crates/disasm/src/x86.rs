@@ -354,7 +354,7 @@ pub fn decode(bytes: &[u8], address: u64) -> Result<Insn, DecodeError> {
 
     let op = cur.take()?;
     let (map, opcode) = match op {
-        0xC4 | 0xC5 => return Err(DecodeError::Unsupported("VEX (C4/C5)")),
+        0xC4 | 0xC5 => return decode_vex(bytes, address, cur, p, prefix_len, op),
         0x62 => return Err(DecodeError::Unsupported("EVEX (62)")),
         0x0F => {
             let o2 = cur.take()?;
@@ -398,8 +398,14 @@ pub fn decode(bytes: &[u8], address: u64) -> Result<Insn, DecodeError> {
     let rex_r = (rex >> 2) & 1;
     let rex_b = rex & 1;
     let mut modrm = None;
+    // mov to/from CR/DR (0F 20-23) always use the register form of ModRM.
+    let force_reg = matches!(map, OpcodeMap::TwoByte) && (0x20..=0x23).contains(&opcode);
+    // PadLock (0F A6 C0/C8/D0, 0F A7 C0-E8): register ModRM only.
+    if matches!(map, OpcodeMap::TwoByte) && matches!(opcode, 0xA6 | 0xA7) && modrm_raw.is_some_and(|m| m >> 6 != 3) {
+        return Err(DecodeError::Unsupported("PadLock"));
+    }
     if let Some(raw) = modrm_raw {
-        let md = raw >> 6;
+        let md = if force_reg { 3 } else { raw >> 6 };
         let rm3 = raw & 7;
         let mut sib = None;
         let mut disp_len = 0usize;
@@ -472,6 +478,128 @@ pub fn decode(bytes: &[u8], address: u64) -> Result<Insn, DecodeError> {
     })
 }
 
+/// VEX (`C4`/`C5`) instructions. The opcode table (`x86_vex`) gives the
+/// immediate length and which encodings Capstone 5 accepts; undefined
+/// encodings are [`DecodeError::InvalidOpcode`]. The result has class
+/// [`Class::Other`], mnemonic `"(vex)"` and, for a memory ModRM, the memory
+/// operand (access read+write, width 0). A REX or `F0` prefix before VEX is
+/// invalid.
+fn decode_vex(
+    bytes: &[u8],
+    address: u64,
+    mut cur: Cursor,
+    mut p: Prefixes,
+    prefix_len: usize,
+    first: u8,
+) -> Result<Insn, DecodeError> {
+    let bad = || inv(OpcodeMap::OneByte, first);
+    if p.rex != 0 || p.lock {
+        return Err(bad());
+    }
+    let (map, w, r, x, b, vvvv, l, pp);
+    let b1 = cur.take()?;
+    if first == 0xC5 {
+        map = 1u8;
+        w = 0u8;
+        r = (!b1 >> 7) & 1;
+        x = 0u8;
+        b = 0u8;
+        vvvv = (!b1 >> 3) & 15;
+        l = (b1 >> 2) & 1;
+        pp = b1 & 3;
+    } else {
+        let b2 = cur.take()?;
+        map = b1 & 0x1F;
+        r = (!b1 >> 7) & 1;
+        x = (!b1 >> 6) & 1;
+        b = (!b1 >> 5) & 1;
+        w = b2 >> 7;
+        vvvv = (!b2 >> 3) & 15;
+        l = (b2 >> 2) & 1;
+        pp = b2 & 3;
+    }
+    let opcode = cur.take()?;
+    let (imm, _writes, valid) = crate::x86_vex::lookup(map, pp, opcode).ok_or_else(bad)?;
+    let v = usize::from(vvvv != 0);
+    let combo = (usize::from(l) * 2 + usize::from(w)) * 2 + v;
+    p.rex = 0x40 | (w << 3) | (r << 2) | (x << 1) | b;
+    let mut modrm = None;
+    if map == 1 && opcode == 0x77 {
+        if !crate::x86_vex::valid(&valid, combo * 24) {
+            return Err(bad());
+        }
+    } else {
+        let raw = cur.take()?;
+        let md = raw >> 6;
+        let rm3 = raw & 7;
+        let mut sib = None;
+        let mut disp_len = 0usize;
+        let mut rip = false;
+        if md != 3 {
+            disp_len = match md {
+                1 => 1,
+                2 => 4,
+                _ => 0,
+            };
+            if rm3 == 4 {
+                let s = cur.take()?;
+                sib = Some(s);
+                if md == 0 && s & 7 == 5 {
+                    disp_len = 4;
+                }
+            } else if md == 0 && rm3 == 5 {
+                rip = true;
+                disp_len = 4;
+            }
+        }
+        let form = if md == 3 { 0 } else if sib.is_some() { 2 } else { 1 };
+        if !crate::x86_vex::valid(&valid, (combo * 3 + form) * 8 + usize::from((raw >> 3) & 7)) {
+            return Err(bad());
+        }
+        let disp_pos = cur.pos;
+        cur.skip(disp_len)?;
+        let disp = match disp_len {
+            1 => i64::from(bytes[disp_pos] as i8),
+            4 => i64::from(i32::from_le_bytes([
+                bytes[disp_pos],
+                bytes[disp_pos + 1],
+                bytes[disp_pos + 2],
+                bytes[disp_pos + 3],
+            ])),
+            _ => 0,
+        };
+        modrm = Some(Modrm {
+            raw,
+            md,
+            reg: ((raw >> 3) & 7) | (r << 3),
+            rm: rm3 | (b << 3),
+            sib,
+            disp,
+            rip,
+        });
+    }
+    let imm_start = cur.pos;
+    cur.skip(usize::from(imm))?;
+    let len = cur.pos;
+    let ctx = Ctx { address, len, p, modrm, imm_kind: Imm::Empty, imm: &bytes[imm_start..len] };
+    let mut ops = Vec::new();
+    if let Some(m) = modrm {
+        if m.md != 3 {
+            ops.push(ctx.mem_op(m, 0, Access::READ_WRITE));
+        }
+    }
+    Ok(Insn {
+        address,
+        len,
+        class: Class::Other,
+        mnemonic: "(vex)",
+        operands: ops,
+        implicit_writes: Vec::new(),
+        lock: false,
+        prefix_len,
+    })
+}
+
 /// Decodes one instruction and converts it to the analysis record.
 pub fn decode_instruction(bytes: &[u8], address: u64) -> Result<Instruction, DecodeError> {
     decode(bytes, address).map(|i| i.to_instruction())
@@ -531,6 +659,16 @@ enum Imm {
     Rel8,
     /// rel32
     Rel32,
+    /// rel16 with 66, otherwise rel32 (`0F 80`-`8F` jcc and `C7 F8` xbegin;
+    /// Capstone 5 honours 66 here but not for `E8`/`E9`).
+    RelZ,
+    /// `C2` ret imm16; Capstone 5 reads imm32 when both 66 and REX.W are set.
+    RetW,
+    /// `0F 78` register form: two imm8 bytes with 66 or F2 (extrq/insertq),
+    /// none otherwise.
+    Sse4a,
+    /// `0F 78` memory form: as [`Imm::Sse4a`], but none with REX.W.
+    Sse4aMem,
 }
 
 struct Cursor<'a> {
@@ -660,7 +798,7 @@ fn one_byte_shape(op: u8) -> Result<Shape, DecodeError> {
         0xB0..=0xB7 => plain(false, Imm::B),
         0xB8..=0xBF => plain(false, Imm::Iv),
         0xC0 | 0xC1 => plain(true, Imm::B),
-        0xC2 => plain(false, Imm::W),
+        0xC2 => plain(false, Imm::RetW),
         0xC3 => plain(false, Imm::Empty),
         0xC4 | 0xC5 => return Err(DecodeError::Unsupported("VEX (C4/C5)")),
         0xC6 | 0xC7 => group(),
@@ -705,21 +843,27 @@ fn two_byte_shape(op: u8) -> Result<Shape, DecodeError> {
         0x70..=0x73 => plain(true, Imm::B),
         0x74..=0x76 => plain(true, Imm::Empty),
         0x77 => plain(false, Imm::Empty),
-        0x78 | 0x79 => plain(true, Imm::Empty),
+        // 66/F2 0F 78: SSE4a extrq/insertq with two imm8 bytes.
+        0x78 => group(),
+        0x79 => plain(true, Imm::Empty),
         0x7A | 0x7B => return Err(bad()),
         0x7C..=0x7F => plain(true, Imm::Empty),
-        0x80..=0x8F => plain(false, Imm::Rel32),
+        0x80 | 0x81 => plain(false, Imm::RelZ),
+        0x82..=0x8F => plain(false, Imm::Rel32),
         0x90..=0x9F => plain(true, Imm::Empty),
         0xA0..=0xA2 => plain(false, Imm::Empty),
         0xA3 => plain(true, Imm::Empty),
         0xA4 => plain(true, Imm::B),
         0xA5 => plain(true, Imm::Empty),
         // PadLock (VIA xstore/xcrypt/xsha*/montmul), not decoded.
-        0xA6 | 0xA7 => return Err(DecodeError::Unsupported("PadLock")),
+        // register-form ModRM selects the instruction (3 bytes in all).
+        0xA6 | 0xA7 => plain(true, Imm::Empty),
         0xA8..=0xAA => plain(false, Imm::Empty),
         0xAB => plain(true, Imm::Empty),
         0xAC => plain(true, Imm::B),
-        0xAD..=0xB9 => plain(true, Imm::Empty),
+        0xAD..=0xB8 => plain(true, Imm::Empty),
+        // ud1 and ud0 decode without a ModRM byte (Capstone 5).
+        0xB9 | 0xFF => plain(false, Imm::Empty),
         0xBA => group(),
         0xBB..=0xC1 => plain(true, Imm::Empty),
         0xC2 => plain(true, Imm::B),
@@ -727,7 +871,7 @@ fn two_byte_shape(op: u8) -> Result<Shape, DecodeError> {
         0xC4..=0xC6 => plain(true, Imm::B),
         0xC7 => plain(true, Imm::Empty),
         0xC8..=0xCF => plain(false, Imm::Empty),
-        0xD0..=0xFF => plain(true, Imm::Empty),
+        0xD0..=0xFE => plain(true, Imm::Empty),
     };
     Ok(s)
 }
@@ -759,7 +903,7 @@ fn group_imm(map: OpcodeMap, op: u8, m: u8) -> Result<Imm, DecodeError> {
             if reg == 0 {
                 Ok(Imm::Z)
             } else if m == 0xF8 {
-                Ok(Imm::Rel32)
+                Ok(Imm::RelZ)
             } else {
                 Err(bad())
             }
@@ -780,6 +924,9 @@ fn group_imm(map: OpcodeMap, op: u8, m: u8) -> Result<Imm, DecodeError> {
                 Err(bad())
             }
         }
+        // 0F 78 with 66 or F2: extrq/insertq imm8, imm8. Capstone 5 drops the
+        // immediates for a REX.W memory form.
+        (OpcodeMap::TwoByte, 0x78) => Ok(if m >> 6 == 3 { Imm::Sse4a } else { Imm::Sse4aMem }),
         // 0F BA /4-/7: bt, bts, btr, btc with imm8.
         (OpcodeMap::TwoByte, 0xBA) => {
             if reg >= 4 {
@@ -826,6 +973,7 @@ fn valid_0f38(o: u8) -> bool {
             | 0xDB..=0xDF
             | 0xF0
             | 0xF1
+            | 0xF5
             | 0xF6
             | 0xF8
             | 0xF9
@@ -853,8 +1001,9 @@ fn imm_len(kind: Imm, p: &Prefixes) -> Result<usize, DecodeError> {
         Imm::Empty => 0,
         Imm::B | Imm::Rel8 => 1,
         Imm::W => 2,
+        // REX.W takes precedence over 66: imm32 (sign-extended to 64 bits).
         Imm::Z => {
-            if p.opsize {
+            if p.opsize && p.rex & 8 == 0 {
                 2
             } else {
                 4
@@ -877,11 +1026,36 @@ fn imm_len(kind: Imm, p: &Prefixes) -> Result<usize, DecodeError> {
             }
         }
         Imm::Enter => 3,
-        Imm::Rel32 => {
-            if p.opsize {
-                return Err(DecodeError::Unsupported("66-prefixed relative branch"));
+        // A 66 prefix does not shorten `E8`/`E9` rel32 in 64-bit mode
+        // (Intel behaviour, which Capstone follows).
+        Imm::Rel32 => 4,
+        Imm::RelZ => {
+            if p.opsize && p.rex & 8 == 0 {
+                2
+            } else {
+                4
             }
-            4
+        }
+        Imm::Sse4a => {
+            if p.opsize || p.rep == 0xF2 {
+                2
+            } else {
+                0
+            }
+        }
+        Imm::Sse4aMem => {
+            if (p.opsize || p.rep == 0xF2) && p.rex & 8 == 0 {
+                2
+            } else {
+                0
+            }
+        }
+        Imm::RetW => {
+            if p.opsize && p.rex & 8 != 0 {
+                4
+            } else {
+                2
+            }
         }
     })
 }
@@ -1342,7 +1516,7 @@ fn unmodelled(c: &Ctx) -> Built {
             ops.push(c.mem_op(m, 0, Access::READ_WRITE));
         }
     }
-    if !c.imm.is_empty() && !matches!(c.imm_kind, Imm::Rel8 | Imm::Rel32) {
+    if !c.imm.is_empty() && !matches!(c.imm_kind, Imm::Rel8 | Imm::Rel32 | Imm::RelZ) {
         ops.push(c.imm_op(false));
     }
     Built::new(Class::Other, "(unmodelled)", ops)
@@ -2072,6 +2246,8 @@ fn sse(c: &Ctx, op: u8) -> Option<Built> {
         (0xF2, 0x2A) => sse_cvt_to_xmm(c, m, "cvtsi2sd"),
         (0xF3, 0x2C) => sse_cvt_to_gpr(c, m, "cvttss2si", 4),
         (0xF2, 0x2C) => sse_cvt_to_gpr(c, m, "cvttsd2si", 8),
+        (0xF3, 0x2D) => sse_cvt_to_gpr(c, m, "cvtss2si", 4),
+        (0xF2, 0x2D) => sse_cvt_to_gpr(c, m, "cvtsd2si", 8),
         _ => return None,
     };
     Some(built)
@@ -2638,9 +2814,7 @@ mod tests {
     #[test]
     fn unsupported_encodings_return_err() {
         for bytes in [
-            &[0xC5u8, 0xF8, 0x77][..],
-            &[0xC4, 0xE2, 0x79, 0x18, 0xC0][..],
-            &[0x62, 0xF1, 0x7C, 0x48, 0x10, 0xC1][..],
+            &[0x62u8, 0xF1, 0x7C, 0x48, 0x10, 0xC1][..],
             &[0x8F, 0xE8, 0x00, 0x00][..],
         ] {
             assert!(
@@ -2820,9 +2994,10 @@ mod tests {
     }
 
     #[test]
-    fn padlock_is_explicitly_unsupported() {
+    fn padlock_register_forms_decode_memory_forms_do_not() {
         // xstore-rng (0F A7 C0), xcrypt-ecb (0F A7 C8), xsha1 (0F A6 C8),
-        // and the F3-prefixed forms (repz xsha1 F3 0F A6 C8).
+        // and the F3-prefixed forms (repz xsha1 F3 0F A6 C8): 3 bytes plus
+        // prefixes, as Capstone 5 decodes them.
         for bytes in [
             &[0x0Fu8, 0xA7, 0xC0][..],
             &[0x0F, 0xA7, 0xC8][..],
@@ -2830,12 +3005,9 @@ mod tests {
             &[0xF3, 0x0F, 0xA6, 0xC8][..],
             &[0xF3, 0x0F, 0xA7, 0xC8][..],
         ] {
-            assert_eq!(
-                decode(bytes, 0),
-                Err(DecodeError::Unsupported("PadLock")),
-                "{bytes:02X?}"
-            );
+            assert_eq!(decode(bytes, 0).map(|i| i.len), Ok(bytes.len()), "{bytes:02X?}");
         }
+        assert_eq!(decode(&[0x0F, 0xA7, 0x00], 0), Err(DecodeError::Unsupported("PadLock")));
         assert!(DecodeError::Unsupported("PadLock").to_string().contains("PadLock"));
     }
 

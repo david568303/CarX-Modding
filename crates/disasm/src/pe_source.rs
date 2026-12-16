@@ -776,15 +776,15 @@ mod tests {
     }
 
     #[test]
-    fn vex_prefix_is_an_explicit_decode_error() {
-        // push rbp; vzeroupper (C5 F8 77); ret
-        let bytes = code_pe(&[(0x1300, vec![0x55, 0xC5, 0xF8, 0x77, 0xC3])], &[], &[]);
+    fn evex_prefix_is_an_explicit_decode_error() {
+        // push rbp; vmovups zmm0, zmm1 (EVEX 62 F1 7C 48 10 C1); ret
+        let bytes = code_pe(&[(0x1300, vec![0x55, 0x62, 0xF1, 0x7C, 0x48, 0x10, 0xC1, 0xC3])], &[], &[]);
         let src = PeSource::new(&bytes).unwrap();
         match src.decode_checked(0x1300) {
             Err(PeSourceError::Decode { function_rva, insn_rva, error }) => {
                 assert_eq!(function_rva, 0x1300);
-                assert_eq!(insn_rva, 0x1301, "VEX starts after push");
-                assert_eq!(error, DecodeError::Unsupported("VEX (C4/C5)"));
+                assert_eq!(insn_rva, 0x1301, "EVEX starts after push");
+                assert_eq!(error, DecodeError::Unsupported("EVEX (62)"));
             }
             other => panic!("expected Decode error, got {other:?}"),
         }
@@ -812,11 +812,11 @@ mod tests {
 
     #[test]
     fn decode_error_inside_a_later_range_keeps_earlier_ranges() {
-        // C (0x1000..0x1002) is fine. R (0x1100..0x1102) starts with VEX.
+        // C (0x1000..0x1002) is fine. R (0x1100..0x1102) starts with EVEX.
         let mut c_info = uw(true, 0);
         c_info.extend(rf(0x1100, 0x1102, 0x2100));
         let bytes = code_pe(
-            &[(0x1000, vec![0x90, 0x90]), (0x1100, vec![0xC5, 0xF8])],
+            &[(0x1000, vec![0x90, 0x90]), (0x1100, vec![0x62, 0xF1])],
             &[(0x1100, 0x1102, 0x2100), (0x1000, 0x1002, 0x2120)],
             &[(0x2100, uw(false, 0)), (0x2120, c_info)],
         );
@@ -826,7 +826,7 @@ mod tests {
             other => panic!("expected decode error at 0x1100, got {other:?}"),
         }
         let partial = src.decode_function(0x1100);
-        assert_eq!(partial.len(), 2, "C's two nops survive; R's VEX is dropped");
+        assert_eq!(partial.len(), 2, "C's two nops survive; R's EVEX is dropped");
         assert!(partial.iter().all(|i| i.mnemonic == "nop"));
     }
 
