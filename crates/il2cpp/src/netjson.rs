@@ -24,6 +24,9 @@ pub enum Value {
     /// A number as written in the source text (reader only).
     Number(String),
     Str(String),
+    /// A string whose escapes form invalid UTF-16 (a lone surrogate). The
+    /// reader skips it; reading it as a `string` fails.
+    InvalidStr,
     Arr(Vec<Value>),
     Obj(Vec<(String, Value)>),
 }
@@ -81,6 +84,7 @@ fn write(value: &Value, depth: usize, newline: &str, out: &mut String) {
         Value::Int(n) => out.push_str(&n.to_string()),
         Value::Number(n) => out.push_str(n),
         Value::Str(s) => out.push_str(&string_literal(s)),
+        Value::InvalidStr => out.push_str("\"\\uFFFD\""),
         Value::Arr(items) if items.is_empty() => out.push_str("[]"),
         Value::Arr(items) => {
             out.push('[');
@@ -169,7 +173,7 @@ impl Reader<'_> {
         match *self.b.get(self.i)? {
             b'{' => self.object(depth + 1),
             b'[' => self.array(depth + 1),
-            b'"' => self.string().map(Value::Str),
+            b'"' => self.string().map(|s| s.map_or(Value::InvalidStr, Value::Str)),
             b't' => self.literal(b"true", Value::Bool(true)),
             b'f' => self.literal(b"false", Value::Bool(false)),
             b'n' => self.literal(b"null", Value::Null),
@@ -194,7 +198,7 @@ impl Reader<'_> {
             if self.b.get(self.i) != Some(&b'"') {
                 return None;
             }
-            let key = self.string()?;
+            let key = self.string()?.unwrap_or_else(|| "\u{FFFD}".to_string());
             self.ws();
             if self.b.get(self.i) != Some(&b':') {
                 return None;
@@ -251,7 +255,8 @@ impl Reader<'_> {
         Some(v)
     }
 
-    fn string(&mut self) -> Option<String> {
+    /// `Some(None)` for a well-formed literal that unescapes to invalid UTF-16.
+    fn string(&mut self) -> Option<Option<String>> {
         self.i += 1;
         let mut units: Vec<u16> = Vec::new();
         loop {
@@ -259,8 +264,7 @@ impl Reader<'_> {
             match c {
                 b'"' => {
                     self.i += 1;
-                    // Unescaping an invalid UTF-16 sequence fails the read.
-                    return String::from_utf16(&units).ok();
+                    return Some(String::from_utf16(&units).ok());
                 }
                 b'\\' => {
                     self.i += 1;
@@ -382,11 +386,12 @@ mod tests {
         assert!(parse(" {\"a\" : [1, -0, 2.5e+3, true, false, null, \"\\u0041\\/\"]}\r\n").is_some());
         for bad in [
             "", "{", "{,}", "{\"a\":1,}", "[1,]", "01", "1.", "-", "+1", "1e", "{'a':1}", "/*c*/{}", "{} x",
-            "\"\\x\"", "\"\u{1}\"", "\"\\uD800\"", "\u{feff}{}", "tru", "{\"a\" 1}", "1x",
+            "\"\\x\"", "\"\u{1}\"", "\u{feff}{}", "tru", "{\"a\" 1}", "1x",
         ] {
             assert!(parse(bad).is_none(), "{bad:?}");
         }
         assert_eq!(parse("\"\\uD83D\\uDE00\""), Some(Value::Str("\u{1F600}".into())));
+        assert_eq!(parse("\"\\uD800\""), Some(Value::InvalidStr));
         let deep = "[".repeat(64) + &"]".repeat(64);
         assert!(parse(&deep).is_some());
         let deeper = "[".repeat(65) + &"]".repeat(65);

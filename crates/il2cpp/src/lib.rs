@@ -1,15 +1,18 @@
-//! Standard-library port of the offline IL2CPP metadata normalizer
-//! (`src/MetadataNormalizer/normalize_metadata.py` in CarX-Modding).
+//! IL2CPP metadata preparation, in two forms:
 //!
-//! The crate recognizes MFuscator-style metadata (schemas 38 and 39), rebuilds
-//! an ordinary IL2CPP metadata file, and validates every table it can check.
-//! It does no I/O: callers pass bytes in and write the returned bytes.
+//! * The runtime path the loader runs at game start, ported from the shipped
+//!   C# bootstrap (`MetadataBootstrap/*.cs`): [`normalizer`]
+//!   (`MetadataNormalizer.cs`), [`native_decoder`] (`NativeMetadataDecoder.cs`,
+//!   decoding GameAssembly with `carx_disasm`), [`netjson`] (the
+//!   `System.Text.Json` output and reader rules) and [`net`] (.NET exception
+//!   kinds). `carx_loader::metadata` drives them as `Bootstrap.Prepare` does.
+//! * The offline Python tool (`src/MetadataNormalizer/normalize_metadata.py`)
+//!   at the crate root and in [`native`] and [`unity`], used by `xtask`.
 //!
-//! Not ported: the native half (`infer_native_decoder.py`), which needs an
-//! x86-64 disassembler. A [`NativeDecoder`] from another source can still be
-//! passed to [`normalize`] to cross-check the header and section ranges.
+//! The crate does no I/O except the thin file helpers in [`cache`]; callers
+//! pass bytes in and write the returned bytes.
 //!
-//! No `unsafe` code, no dependencies outside `std`.
+//! No `unsafe` code, no dependencies outside `std` and the workspace.
 
 #![forbid(unsafe_code)]
 
