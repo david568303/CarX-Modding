@@ -54,10 +54,20 @@ impl Value {
         Value::Number(n as f64)
     }
 
+    #[allow(dead_code)]
     pub fn to_pretty(&self) -> String {
         let mut out = String::new();
-        write_value(self, 0, &mut out);
+        write_value(self, 0, &mut out, "\n", false);
         out.push('\n');
+        out
+    }
+
+    /// PowerShell 7 `ConvertTo-Json` (Newtonsoft.Json, `Formatting.Indented`)
+    /// on Windows: two-space indent, `\r\n` line breaks, no trailing newline,
+    /// Newtonsoft's default string escaping.
+    pub fn to_dotnet(&self) -> String {
+        let mut out = String::new();
+        write_value(self, 0, &mut out, "\r\n", true);
         out
     }
 }
@@ -68,7 +78,7 @@ fn indent(out: &mut String, depth: usize) {
     }
 }
 
-fn write_value(v: &Value, depth: usize, out: &mut String) {
+fn write_value(v: &Value, depth: usize, out: &mut String, nl: &str, dotnet: bool) {
     match v {
         Value::Null => out.push_str("null"),
         Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -79,20 +89,21 @@ fn write_value(v: &Value, depth: usize, out: &mut String) {
                 let _ = write!(out, "{n}");
             }
         }
-        Value::String(s) => write_string(s, out),
+        Value::String(s) => write_string(s, out, dotnet),
         Value::Array(items) => {
             if items.is_empty() {
                 out.push_str("[]");
                 return;
             }
-            out.push_str("[\n");
+            out.push('[');
+            out.push_str(nl);
             for (i, item) in items.iter().enumerate() {
                 indent(out, depth + 1);
-                write_value(item, depth + 1, out);
+                write_value(item, depth + 1, out, nl, dotnet);
                 if i + 1 < items.len() {
                     out.push(',');
                 }
-                out.push('\n');
+                out.push_str(nl);
             }
             indent(out, depth);
             out.push(']');
@@ -102,16 +113,17 @@ fn write_value(v: &Value, depth: usize, out: &mut String) {
                 out.push_str("{}");
                 return;
             }
-            out.push_str("{\n");
+            out.push('{');
+            out.push_str(nl);
             for (i, (k, item)) in items.iter().enumerate() {
                 indent(out, depth + 1);
-                write_string(k, out);
+                write_string(k, out, dotnet);
                 out.push_str(": ");
-                write_value(item, depth + 1, out);
+                write_value(item, depth + 1, out, nl, dotnet);
                 if i + 1 < items.len() {
                     out.push(',');
                 }
-                out.push('\n');
+                out.push_str(nl);
             }
             indent(out, depth);
             out.push('}');
@@ -119,7 +131,7 @@ fn write_value(v: &Value, depth: usize, out: &mut String) {
     }
 }
 
-fn write_string(s: &str, out: &mut String) {
+fn write_string(s: &str, out: &mut String, dotnet: bool) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -128,6 +140,11 @@ fn write_string(s: &str, out: &mut String) {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
+            '\u{8}' if dotnet => out.push_str("\\b"),
+            '\u{c}' if dotnet => out.push_str("\\f"),
+            '\u{85}' | '\u{2028}' | '\u{2029}' if dotnet => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
             c if (c as u32) < 0x20 => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }

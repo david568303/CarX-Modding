@@ -1,9 +1,21 @@
-//! Minimal ZIP reader (stored + deflate members) and writer (stored members).
-//! Standard library only. The reader enforces the path and size rules the
-//! PowerShell packager relied on: no absolute, traversing or backslash names,
-//! no duplicates, no symlinks, and bounded decompressed size.
+//! Minimal ZIP reader (stored + deflate members) and a writer that lays out
+//! members the way .NET's `System.IO.Compression.ZipArchive` does in
+//! `ZipArchiveMode.Create` on a seekable Windows stream, which is what the
+//! PowerShell packagers used (`CreateEntryFromFile(..., Optimal)` and
+//! `CreateEntry`). Standard library only.
+//!
+//! Writer layout, per member, as .NET writes it:
+//! * local header: version needed 20, flags 0 (0x0800 when the name is not
+//!   ASCII), method 8 (deflate) or 0 for empty files and directory entries,
+//!   DOS time/date, CRC-32, sizes, no extra field;
+//! * central header: version made by 20 / platform 0 (Windows), version
+//!   needed 20, same fields, no comment, internal and external attributes 0;
+//! * end of central directory with no comment.
+//!
+//! The deflate bytes come from `deflate.rs` and differ from zlib's.
 
 use crate::crc32::crc32;
+use crate::deflate::deflate;
 use carx_inflate::inflate;
 use std::collections::HashSet;
 use std::fmt;
@@ -28,6 +40,46 @@ fn zerr<T>(msg: impl Into<String>) -> Result<T> {
 /// Maximum decompressed size of one member (512 MiB).
 pub const MAX_MEMBER: usize = 512 * 1024 * 1024;
 
+/// MS-DOS date and time fields as stored in ZIP headers (local time).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DosTime {
+    pub date: u16,
+    pub time: u16,
+}
+
+impl DosTime {
+    /// 1980-01-01 00:00:00, the value .NET substitutes for unrepresentable times.
+    pub const MIN: DosTime = DosTime { date: (1 << 5) | 1, time: 0 };
+
+    /// .NET `ZipHelper.DateTimeToDosTime` for a local calendar time.
+    /// Years outside 1980..=2107 become [`DosTime::MIN`], as `CreateEntryFromFile` does.
+    pub fn from_parts(year: i32, month: u32, day: u32, hour: u32, minute: u32, second: u32) -> DosTime {
+        if !(1980..=2107).contains(&year) {
+            return DosTime::MIN;
+        }
+        let date = (((year - 1980) as u32 & 0x7f) << 9) | (month << 5) | day;
+        let time = (hour << 11) | (minute << 5) | (second / 2);
+        DosTime { date: date as u16, time: time as u16 }
+    }
+
+    /// Calendar fields, or `None` when the stored value is not a valid date
+    /// (.NET then reports 1980-01-01 00:00:00).
+    pub fn parts(self) -> Option<(i32, u32, u32, u32, u32, u32)> {
+        let year = 1980 + (self.date >> 9) as i32;
+        let month = ((self.date >> 5) & 0xf) as u32;
+        let day = (self.date & 0x1f) as u32;
+        let hour = (self.time >> 11) as u32;
+        let minute = ((self.time >> 5) & 0x3f) as u32;
+        let second = ((self.time & 0x1f) * 2) as u32;
+        let dim = crate::localtime::days_in_month(year, month);
+        if !(1..=12).contains(&month) || day == 0 || day > dim || hour > 23 || minute > 59 || second > 59 {
+            return None;
+        }
+        Some((year, month, day, hour, minute, second))
+    }
+
+}
+
 #[derive(Debug, Clone)]
 pub struct Entry {
     pub name: String,
@@ -36,6 +88,7 @@ pub struct Entry {
     pub compressed_size: u64,
     pub size: u64,
     pub external_attributes: u32,
+    pub modified: DosTime,
     local_header_offset: u64,
 }
 
@@ -92,6 +145,16 @@ pub fn check_member_name(name: &str) -> Result<()> {
 impl Archive {
     /// Parse a ZIP from memory and validate every central-directory entry.
     pub fn parse(data: Vec<u8>) -> Result<Archive> {
+        Self::parse_with(data, true)
+    }
+
+    /// Parse without the member-name safety rules (callers apply their own,
+    /// as the PowerShell scripts did before extracting).
+    pub fn parse_unchecked(data: Vec<u8>) -> Result<Archive> {
+        Self::parse_with(data, false)
+    }
+
+    fn parse_with(data: Vec<u8>, check_names: bool) -> Result<Archive> {
         // Locate the end-of-central-directory record, scanning backwards over
         // at most a 64 KiB comment.
         if data.len() < 22 {
@@ -136,6 +199,8 @@ impl Archive {
             }
             let flags = u16_at(&data, pos + 8)?;
             let method = u16_at(&data, pos + 10)?;
+            let time = u16_at(&data, pos + 12)?;
+            let date = u16_at(&data, pos + 14)?;
             let crc = u32_at(&data, pos + 16)?;
             let csize = u32_at(&data, pos + 20)? as u64;
             let usize_ = u32_at(&data, pos + 24)? as u64;
@@ -150,13 +215,15 @@ impl Archive {
             if flags & 0x0001 != 0 {
                 return zerr("encrypted members are not supported");
             }
-            if flags & 0x0800 == 0 && name_bytes.iter().any(|b| *b >= 0x80) {
+            if check_names && flags & 0x0800 == 0 && name_bytes.iter().any(|b| *b >= 0x80) {
                 return zerr("non-UTF-8 member name");
             }
             let name = String::from_utf8(name_bytes.to_vec()).map_err(|_| ZipError("invalid UTF-8 name".into()))?;
-            check_member_name(name.trim_end_matches('/'))?;
-            if !names.insert(name.to_ascii_lowercase()) {
-                return zerr(format!("duplicate member name: {name}"));
+            if check_names {
+                check_member_name(name.trim_end_matches('/'))?;
+                if !names.insert(name.to_ascii_lowercase()) {
+                    return zerr(format!("duplicate member name: {name}"));
+                }
             }
             if method != 0 && method != 8 {
                 return zerr(format!("unsupported compression method {method} for {name}"));
@@ -171,6 +238,7 @@ impl Archive {
                 compressed_size: csize,
                 size: usize_,
                 external_attributes: external,
+                modified: DosTime { date, time },
                 local_header_offset: local,
             });
             pos += 46 + name_len + extra_len + comment_len;
@@ -214,13 +282,11 @@ impl Archive {
     }
 }
 
-/// Writer that produces stored (uncompressed) members, which keeps output
-/// deterministic and free of any compressor dependency.
+/// Writer with .NET `ZipArchive` (Create mode, seekable stream) layout.
 pub struct Writer {
     out: Vec<u8>,
     central: Vec<u8>,
-    count: u16,
-    names: HashSet<String>,
+    count: usize,
 }
 
 impl Default for Writer {
@@ -229,9 +295,13 @@ impl Default for Writer {
     }
 }
 
+const VERSION_20: u16 = 20;
+/// Version made by: specification 2.0, platform 0 (Windows / FAT).
+const MADE_BY_WINDOWS_20: u16 = 20;
+
 impl Writer {
     pub fn new() -> Self {
-        Self { out: Vec::new(), central: Vec::new(), count: 0, names: HashSet::new() }
+        Self { out: Vec::new(), central: Vec::new(), count: 0 }
     }
 
     fn push_u16(v: &mut Vec<u8>, x: u16) {
@@ -241,71 +311,73 @@ impl Writer {
         v.extend_from_slice(&x.to_le_bytes());
     }
 
-    /// Add a directory entry (name must end with '/').
-    pub fn add_dir(&mut self, name: &str) -> Result<()> {
-        if !name.ends_with('/') {
-            return zerr("directory names must end with '/'");
-        }
-        self.add_raw(name, &[], true)
+    /// `ZipArchive.CreateEntry(name)` that is never opened: an empty stored entry.
+    pub fn add_dir(&mut self, name: &str, modified: DosTime) -> Result<()> {
+        self.add_raw(name, &[], modified)
     }
 
-    /// Add a file member with stored data. Names are validated.
-    pub fn add_file(&mut self, name: &str, data: &[u8]) -> Result<()> {
-        check_member_name(name)?;
+    /// `CreateEntryFromFile(..., Optimal)` or a written `CreateEntry` stream:
+    /// deflate, except that empty data is stored (.NET writes no deflate
+    /// stream for an entry that received no bytes).
+    pub fn add_file(&mut self, name: &str, data: &[u8], modified: DosTime) -> Result<()> {
         if data.len() > MAX_MEMBER {
             return zerr(format!("member too large: {name}"));
         }
-        self.add_raw(name, data, false)
+        self.add_raw(name, data, modified)
     }
 
-    fn add_raw(&mut self, name: &str, data: &[u8], dir: bool) -> Result<()> {
-        if !self.names.insert(name.to_ascii_lowercase()) {
-            return zerr(format!("duplicate member name: {name}"));
-        }
-        if self.count == u16::MAX {
+    fn add_raw(&mut self, name: &str, data: &[u8], modified: DosTime) -> Result<()> {
+        if self.count >= 0xffff {
             return zerr("too many entries");
         }
         let offset = self.out.len();
         if offset > u32::MAX as usize {
             return zerr("archive too large");
         }
-        let crc = crc32(data);
+        let (method, payload) = if data.is_empty() { (0u16, Vec::new()) } else { (8u16, deflate(data)) };
+        if payload.len() > u32::MAX as usize {
+            return zerr("member too large");
+        }
+        let crc = if data.is_empty() { 0 } else { crc32(data) };
+        let csize = payload.len() as u32;
         let size = data.len() as u32;
         let name_bytes = name.as_bytes();
-        // Local file header. Version 2.0, UTF-8 flag, stored, fixed DOS time.
+        if name_bytes.len() > 0xffff {
+            return zerr("member name too long");
+        }
+        let flags: u16 = if name.is_ascii() { 0 } else { 0x0800 };
+
         Self::push_u32(&mut self.out, 0x0403_4b50);
-        Self::push_u16(&mut self.out, 20);
-        Self::push_u16(&mut self.out, 0x0800);
-        Self::push_u16(&mut self.out, 0);
-        Self::push_u16(&mut self.out, DOS_TIME);
-        Self::push_u16(&mut self.out, DOS_DATE);
+        Self::push_u16(&mut self.out, VERSION_20);
+        Self::push_u16(&mut self.out, flags);
+        Self::push_u16(&mut self.out, method);
+        Self::push_u16(&mut self.out, modified.time);
+        Self::push_u16(&mut self.out, modified.date);
         Self::push_u32(&mut self.out, crc);
-        Self::push_u32(&mut self.out, size);
+        Self::push_u32(&mut self.out, csize);
         Self::push_u32(&mut self.out, size);
         Self::push_u16(&mut self.out, name_bytes.len() as u16);
         Self::push_u16(&mut self.out, 0);
         self.out.extend_from_slice(name_bytes);
-        self.out.extend_from_slice(data);
+        self.out.extend_from_slice(&payload);
 
-        // Central directory header.
-        let ext_attr: u32 = if dir { (0o40755u32 << 16) | 0x10 } else { 0o100644u32 << 16 };
         let c = &mut self.central;
         Self::push_u32(c, 0x0201_4b50);
-        Self::push_u16(c, 0x031e); // made by Unix, version 3.0
-        Self::push_u16(c, 20);
-        Self::push_u16(c, 0x0800);
-        Self::push_u16(c, 0);
-        Self::push_u16(c, DOS_TIME);
-        Self::push_u16(c, DOS_DATE);
+        Self::push_u16(c, MADE_BY_WINDOWS_20);
+        Self::push_u16(c, VERSION_20);
+        Self::push_u16(c, flags);
+        Self::push_u16(c, method);
+        Self::push_u16(c, modified.time);
+        Self::push_u16(c, modified.date);
         Self::push_u32(c, crc);
-        Self::push_u32(c, size);
+        Self::push_u32(c, csize);
         Self::push_u32(c, size);
         Self::push_u16(c, name_bytes.len() as u16);
-        Self::push_u16(c, 0);
-        Self::push_u16(c, 0);
-        Self::push_u16(c, 0);
-        Self::push_u16(c, 0);
-        Self::push_u32(c, ext_attr);
+        Self::push_u16(c, 0); // extra
+        Self::push_u16(c, 0); // comment
+        Self::push_u16(c, 0); // disk number start
+        Self::push_u16(c, 0); // internal attributes
+        Self::push_u32(c, 0); // external attributes
         Self::push_u32(c, offset as u32);
         c.extend_from_slice(name_bytes);
         self.count += 1;
@@ -323,8 +395,8 @@ impl Writer {
         Self::push_u32(&mut self.out, 0x0605_4b50);
         Self::push_u16(&mut self.out, 0);
         Self::push_u16(&mut self.out, 0);
-        Self::push_u16(&mut self.out, self.count);
-        Self::push_u16(&mut self.out, self.count);
+        Self::push_u16(&mut self.out, self.count as u16);
+        Self::push_u16(&mut self.out, self.count as u16);
         Self::push_u32(&mut self.out, cd_size);
         Self::push_u32(&mut self.out, cd_offset as u32);
         Self::push_u16(&mut self.out, 0);
@@ -332,33 +404,59 @@ impl Writer {
     }
 }
 
-/// Fixed timestamp (1980-01-01 00:00:00) so archives are reproducible.
-const DOS_DATE: u16 = (1 << 5) | 1;
-const DOS_TIME: u16 = 0;
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const T: DosTime = DosTime { date: 0x5b8f, time: 0x6a21 };
+
     #[test]
     fn roundtrip() {
         let mut w = Writer::new();
-        w.add_dir("BepInEx/").unwrap();
-        w.add_file("BepInEx/core/a.txt", b"alpha").unwrap();
-        w.add_file("LICENSES", b"").unwrap();
+        w.add_dir("BepInEx/", T).unwrap();
+        w.add_file("BepInEx/core/a.txt", &b"alpha ".repeat(100), T).unwrap();
+        w.add_file("LICENSES", b"", T).unwrap();
         let bytes = w.finish().unwrap();
         let a = Archive::parse(bytes).unwrap();
         assert_eq!(a.entries.len(), 3);
         let e = a.find("BepInEx/core/a.txt").unwrap();
-        assert_eq!(a.read(e).unwrap(), b"alpha");
+        assert_eq!(e.method, 8);
+        assert_eq!(e.modified, T);
+        assert_eq!(a.read(e).unwrap(), b"alpha ".repeat(100));
         assert!(a.find("BepInEx/").unwrap().is_dir());
-        assert_eq!(a.read(a.find("LICENSES").unwrap()).unwrap(), b"");
+        assert_eq!(a.find("BepInEx/").unwrap().method, 0);
+        let empty = a.find("LICENSES").unwrap();
+        assert_eq!((empty.method, empty.crc, empty.compressed_size), (0, 0, 0));
+        assert_eq!(a.read(empty).unwrap(), b"");
+    }
+
+    #[test]
+    fn header_fields_match_dotnet_layout() {
+        let mut w = Writer::new();
+        w.add_file("é.txt", b"x", T).unwrap();
+        let bytes = w.finish().unwrap();
+        // Local header: version 20, UTF-8 flag for the non-ASCII name, deflate.
+        assert_eq!(&bytes[4..10], &[20, 0, 0x00, 0x08, 8, 0]);
+        let cd = bytes.windows(4).position(|w| w == [0x50, 0x4b, 1, 2]).unwrap();
+        // Made by 2.0 / Windows, needed 2.0, flags, method.
+        assert_eq!(&bytes[cd + 4..cd + 12], &[20, 0, 20, 0, 0x00, 0x08, 8, 0]);
+        // External attributes are zero.
+        assert_eq!(&bytes[cd + 38..cd + 42], &[0, 0, 0, 0]);
+        // EOCD without comment ends the file.
+        assert_eq!(&bytes[bytes.len() - 2..], &[0, 0]);
+    }
+
+    #[test]
+    fn dos_time_rules() {
+        assert_eq!(DosTime::from_parts(1979, 12, 31, 23, 59, 59), DosTime::MIN);
+        let t = DosTime::from_parts(2026, 12, 16, 2, 20, 59);
+        assert_eq!(t.parts(), Some((2026, 12, 16, 2, 20, 58)));
+        assert_eq!(DosTime { date: 0, time: 0 }.parts(), None);
     }
 
     #[test]
     fn reads_deflate_member_produced_by_zip_tool() {
-        // Raw DEFLATE produced by zlib (level 9) for the same payload as
-        // inflate.rs's dynamic-block test, wrapped in a hand-built ZIP.
+        // Raw DEFLATE produced by zlib (level 9), wrapped in a hand-built ZIP.
         let payload: Vec<u8> = b"carx xtask deflate test ".repeat(20).into_iter().chain(0u8..64).collect();
         let deflated = hex_to_bytes("4b4e2caa50a828492cce5648494dcb492c495528492d2e51481e151f16e20c8c4ccc2cac6cec1c9c5cdc3cbc7cfc028242c222a262e2129252d232b272f20a8a4aca2aaa6aea1a9a5ada3aba7afa068646c626a666e6169656d636b676f600");
         let name = b"x.txt";
@@ -367,28 +465,26 @@ mod tests {
         zipb.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         zipb.extend_from_slice(&20u16.to_le_bytes());
         zipb.extend_from_slice(&0u16.to_le_bytes());
-        zipb.extend_from_slice(&8u16.to_le_bytes()); // method: deflate
-        zipb.extend_from_slice(&[0, 0, 0, 0]); // mod time, mod date
+        zipb.extend_from_slice(&8u16.to_le_bytes());
+        zipb.extend_from_slice(&[0, 0, 0, 0]);
         zipb.extend_from_slice(&crc.to_le_bytes());
         zipb.extend_from_slice(&(deflated.len() as u32).to_le_bytes());
         zipb.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         zipb.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        zipb.extend_from_slice(&0u16.to_le_bytes()); // extra length
+        zipb.extend_from_slice(&0u16.to_le_bytes());
         zipb.extend_from_slice(name);
         zipb.extend_from_slice(&deflated);
         let cd_off = zipb.len() as u32;
         let mut cd = Vec::new();
         cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
-        cd.extend_from_slice(&[20, 3, 20, 0]); // made by / needed version
-        cd.extend_from_slice(&0u16.to_le_bytes()); // flags
-        cd.extend_from_slice(&8u16.to_le_bytes()); // method: deflate
+        cd.extend_from_slice(&[20, 3, 20, 0]);
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&8u16.to_le_bytes());
         cd.extend_from_slice(&[0, 0, 0, 0]);
         cd.extend_from_slice(&crc.to_le_bytes());
         cd.extend_from_slice(&(deflated.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
         cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-        // extra len, comment len, disk start, internal attrs (8 bytes),
-        // external attrs (4 bytes), local header offset (4 bytes) = 16 bytes.
         cd.extend_from_slice(&[0; 8]);
         cd.extend_from_slice(&0u32.to_le_bytes());
         cd.extend_from_slice(&0u32.to_le_bytes());
@@ -412,19 +508,12 @@ mod tests {
     }
 
     #[test]
-    fn writer_rejects_duplicates_case_insensitively() {
-        let mut w = Writer::new();
-        w.add_file("A.txt", b"1").unwrap();
-        assert!(w.add_file("a.TXT", b"2").is_err());
-    }
-
-    #[test]
     fn detects_crc_corruption() {
         let mut w = Writer::new();
-        w.add_file("f", b"data").unwrap();
+        w.add_file("f", &b"data".repeat(50), T).unwrap();
         let mut bytes = w.finish().unwrap();
-        let off = 30 + 1; // data starts after 30-byte header + 1-byte name
-        bytes[off] ^= 0xff;
+        let off = 30 + 1;
+        bytes[off] ^= 0x01;
         let a = Archive::parse(bytes).unwrap();
         assert!(a.read(&a.entries[0]).is_err());
     }

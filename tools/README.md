@@ -1,9 +1,12 @@
-# carx-rs Windows verification kit
+# carx-rs Windows verification kit and release tooling
 
 This kit checks that the workspace builds on Windows and that the proxy DLL
 exports the expected names. It does **not** check runtime behaviour. A passing
 run means the build and export table are as expected. It does not mean the
 loader works in a game.
+
+Building, packaging and testing a release is done by `xtask` (section 7),
+the Rust port of the CarX-Modding PowerShell and Python tools.
 
 Files:
 
@@ -11,6 +14,7 @@ Files:
 |---|---|---|
 | `verify-windows.ps1` | Windows, PowerShell 7 | Prerequisites, tests, build, export check |
 | `check-pins.sh` | Linux (bash) | Checks SHA-256 pins against repo files. Does not download. |
+| `../xtask` | Windows | Build, package, release test and analysis commands (section 7) |
 | `README.md` | - | This file |
 
 The script downloads nothing. Cargo runs with `--locked --offline`, and it
@@ -71,6 +75,8 @@ Options:
 
 - `-SkipTests`: skip `cargo test --workspace` and only build and check exports.
 - `-Target <triple>`: use a different target (default `x86_64-pc-windows-msvc`).
+- `-PackageZip <zip>`: also check a release ZIP made by `xtask package`
+  (`xtask verify-zip`, and the Rust-loader layout described in section 7).
 
 The first build can take several minutes.
 
@@ -95,6 +101,10 @@ Checks:
 - **DLL machine**: the DLL is x86-64.
 - **DLL exports == PROXY_NAMES**: the DLL's named exports match `PROXY_NAMES`, plus the allowed extras listed in the next section. Missing names, unexpected extra names, unnamed (ordinal-only) exports, and duplicates all FAIL. Exports are read with `dumpbin /exports` if present (Visual Studio), otherwise with a built-in PE reader.
 - **export reader cross-check** (WARN): `dumpbin` and the built-in reader disagree.
+- **xtask verify-zip** / **package layout** (only with `-PackageZip`): the ZIP's
+  manifest, hashes and sidecar agree; `winhttp.dll` is present;
+  `BepInEx.MetadataBootstrap.dll` and `CarX.Capstone.dll` are absent; and
+  `doorstop_config.ini` targets `BepInEx\core\BepInEx.Unity.IL2CPP.dll`.
 
 ### Expected extra export: `DllMain`
 
@@ -152,14 +162,80 @@ The script verifies build and export table only. You must check these yourself:
    folder, load it in a small test program (for example a PowerShell
    `[System.Runtime.InteropServices.NativeLibrary]::Load(...)`) and confirm
    it loads without error. Do this outside the game.
-2. **Run the game with a mod.** Install the packaged runtime into a copy of
-   the game, start the game, and confirm the loader starts and your mod
-   loads. Check the BepInEx log for errors.
+2. **Run the game with a mod.** `cargo run -p xtask -- test-release --zip-path <zip>
+   --game-directory <game>` does this in an isolated copy (section 7). Or install
+   the packaged runtime into a copy of the game, start the game, and confirm the
+   loader starts and your mod loads. Check the BepInEx log for errors.
 3. **Confirm the forwarded WinHTTP calls still work.** The DLL forwards the
    real `winhttp.dll` exports. Only a runtime test can confirm this.
 
 Do this in a copy of the game folder, not the only installation.
 
+## 7. Release tooling (`xtask`)
+
+`xtask` reproduces the CarX-Modding scripts with the Rust loader in place of
+the C loader and the C# metadata bootstrap. It uses the standard library and
+this workspace's crates only. External programs are run where the scripts ran
+them: `git`, `cargo` (Rust loader), the installed MSVC/CMake (Dobby) and dotnet
+SDK (Il2CppInterop.Common), and Windows PowerShell's `Invoke-WebRequest` for the
+pinned downloads, which are SHA-256 checked before use.
+
+Run it as `cargo run -p xtask -- <subcommand> [options]`. Script parameters
+become `--kebab-case` options (`-Version` is `--version`, `-ArchiveOnly` is
+`--archive-only`). The CarX-Modding checkout is the project root, as
+`Split-Path $PSScriptRoot -Parent` was: `--project-root`, else
+`$CARX_MODDING_ROOT`, else `..\CarX-Modding` beside this workspace. All
+`.work\` and `release\` paths are under it, exactly as in the scripts.
+
+| Original | xtask | Notes |
+|---|---|---|
+| `prepare-bepinex.ps1 [-ArchiveOnly]` | `prepare-bepinex [--archive-only]` | Downloads when absent, checks the pin, `Expand-Archive -Force` into `.work\vendor\BepInEx`. |
+| `build-doorstop.ps1 [-Release]` | `build-doorstop [--release]` | `cargo build -p carx-loader --release` (`--features verbose` without `--release`, as `/DVERBOSE=1`); stages `winhttp.dll`, `.doorstop_version`, `build-result.json` in `.work\build\doorstop-x64`. |
+| `build.ps1 [-DebugNative]` | `build [--debug-native]` | prepare-bepinex, then build-doorstop. No MetadataBootstrap build. |
+| `build-capstone.ps1` | none | `CarX.Capstone.dll` was the C loader's decoder; the Rust loader uses `carx-disasm`. |
+| `build-dobby.ps1` | `build-dobby --build-root <dir> [--source-archive] [--cmake-path]` | Same pins, CMake arguments, MSVC environment (VsDevCmd `-arch=x64 -host_arch=x64`) and `build-provenance.json`. |
+| `build-il2cpp-common.ps1` | `build-il2cpp-common --source-zip <zip>` or `--runtime-zip <zip>` `[--build-root]` | Same pins, member checks, `global.json` change, dotnet arguments and `build-record.json`. |
+| `package.ps1` | `package --version --dobby-dll --il2cpp-common-dll [--destination] [--loader-repository]` | See the layout below. |
+| `package-licenses.ps1` | `package-licenses` | Lists the license files in package order. |
+| `export-source.ps1` | `export-source --version` | Also exports this workspace under `carx-rs/`. |
+| `build-release.ps1` | `build-release --version [--destination] [--reviewed-runtime-zip] [--loader-repository]` | `-CapstoneIncludeDir` is gone with Capstone. |
+| `test-release.ps1` | `test-release --zip-path [--game-directory] [--run-base] [--reuse-game-copy-from] [--timeout-seconds] [--strip-debug-directories]` | Needs the game and `.work\build\VerificationPlugin\...\CarX.BepInEx.Verification.dll`; fails with the script's messages without them. |
+| `normalize_metadata.py` | `normalize-metadata` | Same arguments, outputs and messages. |
+| `infer_native_decoder.py` | `infer-native-decoder` | |
+| `discover_api_bindings.py` | `discover-api-bindings` | |
+| `prepare_api_map.py`, `recover_api_map.py` | `prepare-api-map`, `recover-api-map` | `canonical_api_schema.py` has no CLI. |
+
+### Runtime package layout
+
+Everything the original package shipped, except:
+
+- `winhttp.dll` is `carx_loader.dll` from `crates\loader`.
+- `BepInEx\core\BepInEx.MetadataBootstrap.dll` is not shipped: the loader runs
+  the metadata step natively. `doorstop_config.ini` is byte-for-byte the
+  original except `target_assembly=BepInEx\core\BepInEx.Unity.IL2CPP.dll`.
+- `BepInEx\core\CarX.Capstone.dll` is not shipped, and the two Capstone native
+  notices (`Capstone-BSD-3-Clause.txt`, `Capstone-LLVM.txt`) leave `LICENSES`
+  and its manifest copy.
+- `LICENSES` and the package manifest list the Rust loader source (this
+  repository at its packaged commit) as a corresponding source. Its GitHub
+  `owner/repo` comes from `--loader-repository` or the `origin` remote. The
+  UnityDoorstop notices stay: the Rust loader is a port of that LGPL code.
+
+### Byte-level differences from the PowerShell output
+
+The ZIP header layout (.NET `ZipArchive`), member order (`Sort-Object
+FullName`, ICU culture order), timestamps (staged file times, `CreateEntry`
+uses the current time), CRLF line endings from `Set-Content`, and Newtonsoft
+JSON layout are reproduced. These remain different:
+
+- DEFLATE data: .NET uses zlib/zlib-ng at level 6. `xtask` has its own
+  encoder with the same strategy; the compressed bytes, and so the ZIP SHA-256,
+  differ. Members decompress to identical bytes. .NET also ends streams written
+  through `StreamWriter` (SOURCE-REVISION.json) with a sync-flush block.
+- Key order of objects built from unordered PowerShell hashtables
+  (`sourceRevision`, `doorstopRevision`, `correspondingSources` entries,
+  SOURCE-REVISION.json): .NET randomizes it per process, so the original has
+  no fixed order. `xtask` writes the order of the script source.
 ## Troubleshooting
 
 - `cargo not on PATH`: open a new terminal after rustup installs, or add
