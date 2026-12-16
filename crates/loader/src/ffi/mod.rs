@@ -17,11 +17,13 @@
 //!   (`managed_boot`), run from `il2cpp_doorstop_bootstrap`.
 //! * `clog`: the `VERBOSE` file logger (`verbose` feature).
 //! * `api_map`, `sysapi`: native API map preparation and system services.
+//! * `cng`: SHA-256 through Windows CNG for the bootstrap's hashes.
 //!
 //! Exports are listed in `dll.def`, which `build.rs` passes to the linker.
 
 mod api_map;
 mod boot_platform;
+mod cng;
 pub(crate) mod clog;
 // The pure import walkers in `iat`/`coreclr_iat` serve `tests/` and planning.
 #[allow(dead_code)]

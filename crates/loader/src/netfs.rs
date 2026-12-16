@@ -144,6 +144,25 @@ pub fn open_read_all(path: &Path) -> Result<Vec<u8>, BootError> {
     fs::read(path).map_err(|e| file_error(&e, path, frames::OPEN_READ))
 }
 
+/// `Bootstrap.HashFile`'s `SHA256.HashData(File.OpenRead(path))`: the file
+/// streamed through `carx_il2cpp::sha256::hasher()` (CNG in the loader),
+/// as uppercase hex.
+pub fn open_read_sha256_hex(path: &Path) -> Result<String, BootError> {
+    use std::io::Read;
+    let mut file = fs::File::open(path).map_err(|e| file_error(&e, path, frames::OPEN_READ))?;
+    let mut hasher = carx_il2cpp::sha256::hasher();
+    let mut buffer = vec![0u8; 1 << 20];
+    loop {
+        match file.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&buffer[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(file_error(&e, path, &[])),
+        }
+    }
+    Ok(carx_il2cpp::sha256::to_hex(&hasher.finish()).to_ascii_uppercase())
+}
+
 /// `File.ReadAllBytes(path)`.
 pub fn read_all_bytes(path: &Path) -> Result<Vec<u8>, BootError> {
     fs::read(path).map_err(|e| file_error(&e, path, frames::READ_ALL_BYTES))
@@ -262,6 +281,16 @@ mod tests {
         let e = win32_exception(2, "C:\\x", &none);
         assert_eq!((e.kind, e.message.as_str(), e.file_name.as_deref()), ("System.IO.FileNotFoundException", "Could not find file 'C:\\x'.", Some("C:\\x")));
         assert_eq!(win32_exception(2, "", &none).file_name, None);
+    }
+
+    #[test]
+    fn streamed_file_hash_is_hash_file() {
+        let path = std::env::temp_dir().join(format!("carx-hash-{}", dotnet::new_guid_n()));
+        let data: Vec<u8> = (0..(3u32 << 20) + 17).map(|i| (i % 251) as u8).collect();
+        fs::write(&path, &data).unwrap();
+        assert_eq!(open_read_sha256_hex(&path).unwrap(), carx_il2cpp::cache::hash_hex(&data));
+        fs::remove_file(&path).unwrap();
+        assert_eq!(open_read_sha256_hex(&path).unwrap_err().kind, "System.IO.FileNotFoundException");
     }
 
     #[test]

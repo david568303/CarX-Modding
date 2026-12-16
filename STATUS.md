@@ -124,9 +124,19 @@ is a change to the original algorithms, not part of the port.
   one).
 - The generated `BepInEx.MetadataBootstrap.dll` has the original's version
   resource and assembly attributes but not its other types and members, nor
-  its debug directory; the services above are extra members. The emptied
+  its debug directory; the services above are extra members (internal, in
+  `Bootstrap` and `UnityBaseLibraries`; `Download`, `Report` and the fields
+  are private, `Download` as in the original). The emptied
   `CARX_BOOTSTRAP_API` key stays in the AppContext store with a `null` value
   (only reflection over `AppContext` internals can see it).
+- File hashes stream through Windows CNG SHA-256 (`bcrypt.dll` from System32,
+  loaded at run time, as .NET's `SHA256` does); the portable SHA-256 is the
+  fallback and the digests are the same. Startup time matches the original
+  (cache hit about 0.35 s on both in the test tree).
+- While the bootstrap runs, the process panic hook is swapped for one that
+  silences panics on the bootstrap thread only (others go to the previous
+  hook); the previous hook's behaviour is restored when the window ends,
+  normally or by a caught panic.
 - Cache fingerprint "Decoder" hashes the loader's own DLL file, because the
   decoder code moved there from `BepInEx.MetadataBootstrap.dll` (the C# hashed
   its own assembly file). The file name plays no part: one cache rebuild after
