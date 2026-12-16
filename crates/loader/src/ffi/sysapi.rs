@@ -206,8 +206,13 @@ pub enum HttpError {
     Status(u32, String),
     /// The body or Content-Length is over the limit: `InvalidDataException`.
     TooLarge,
-    /// The 15 s budget elapsed before the response headers:
-    /// `TaskCanceledException` (`HttpClient.Timeout`).
+    /// The 15 s budget elapsed before the connection was ready to carry the
+    /// request: the TCP connect (to the origin or the proxy), the proxy
+    /// CONNECT, or the TLS handshake. .NET 6.0.7 reports "A task was
+    /// canceled." there (measured with the original `Download`).
+    ConnectTimeout,
+    /// The 15 s budget elapsed after the request started to be sent, before
+    /// the response headers: "The operation was canceled." on .NET 6.0.7.
     Timeout,
     /// The 15 s token was canceled while the body was read: the
     /// `OperationCanceledException` of `ReadAsync` ("The operation was
@@ -394,11 +399,22 @@ const WINHTTP_AUTH_SCHEME_NEGOTIATE: u32 = 0x10;
 const HTTP_STATUS_PROXY_AUTH_REQ: u32 = 407;
 const WINHTTP_OPTION_CONTEXT_VALUE: u32 = 45;
 const WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER: u32 = 0x8;
+const WINHTTP_CALLBACK_STATUS_SENDING_REQUEST: u32 = 0x10;
 const PROGRESS_CONNECTED: u32 = 1;
+const PROGRESS_SENDING: u32 = 2;
 
 /// Records which steps a request reached, so a failure can be classified
 /// as .NET's connection stages would (proxy unreachable, tunnel refused,
-/// TLS failed). `context` is the address of the request's progress flags.
+/// TLS failed, timeout before or after the connection was ready).
+/// `context` is the address of the request's progress flags.
+///
+/// Observed WinHTTP order (Windows 11, synchronous handles): CONNECTED_TO_SERVER
+/// when the TCP connection (to the origin or the proxy) is up; SENDING_REQUEST
+/// only once the connection can carry the request, i.e. after the proxy
+/// CONNECT and the TLS handshake for HTTPS. A TLS stall, a CONNECT stall and
+/// a TCP stall never reach SENDING_REQUEST; a server that never answers the
+/// headers does. The flags are set before the watchdog closes the handle, so
+/// they stay valid after a timeout.
 unsafe extern "system" fn progress_callback(_h: Handle, context: usize, status: u32, _info: *mut c_void, _len: u32) {
     if context == 0 {
         return;
@@ -408,6 +424,7 @@ unsafe extern "system" fn progress_callback(_h: Handle, context: usize, status: 
     let flags = unsafe { &*(context as *const core::sync::atomic::AtomicU32) };
     let bit = match status {
         WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER => PROGRESS_CONNECTED,
+        WINHTTP_CALLBACK_STATUS_SENDING_REQUEST => PROGRESS_SENDING,
         _ => 0,
     };
     flags.fetch_or(bit, core::sync::atomic::Ordering::SeqCst);
@@ -445,7 +462,8 @@ pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u
     let (_module, api) = winhttp_api().ok_or_else(|| HttpError::Transport("winhttp.dll could not be loaded.".into()))?;
     let mut handles = Handles { close: api.close, list: Vec::new() };
     let remaining_ms = || -> Result<i32, HttpError> {
-        let left = deadline.checked_duration_since(Instant::now()).ok_or(HttpError::Timeout)?;
+        // Out of time before a request is started: nothing is connected yet.
+        let left = deadline.checked_duration_since(Instant::now()).ok_or(HttpError::ConnectTimeout)?;
         Ok(left.as_millis().clamp(1, i32::MAX as u128) as i32)
     };
 
@@ -580,12 +598,20 @@ fn send_hop(
     // notification can never see freed memory.
     let progress: &'static core::sync::atomic::AtomicU32 = Box::leak(Box::new(core::sync::atomic::AtomicU32::new(0)));
     let live_request = core::cell::Cell::new(ptr::null_mut::<c_void>());
-    let fail = |what: &str| -> HopError {
-        if watchdog.fired() {
-            return HopError { error: HttpError::Timeout, connect_failure: false };
+    // A timeout before SENDING_REQUEST is .NET's connect-phase cancellation.
+    let timeout = || {
+        if progress.load(core::sync::atomic::Ordering::SeqCst) & PROGRESS_SENDING == 0 {
+            HttpError::ConnectTimeout
+        } else {
+            HttpError::Timeout
         }
+    };
+    let fail = |what: &str| -> HopError {
         // SAFETY: reads the calling thread's last-error value.
         let code = unsafe { GetLastError() };
+        if watchdog.fired() || code == ERROR_WINHTTP_TIMEOUT {
+            return HopError { error: timeout(), connect_failure: false };
+        }
         let reached = progress.load(core::sync::atomic::Ordering::SeqCst);
         let connected = reached & PROGRESS_CONNECTED != 0;
         let unreachable = matches!(code, ERROR_WINHTTP_CANNOT_CONNECT | ERROR_WINHTTP_NAME_NOT_RESOLVED);
@@ -636,12 +662,12 @@ fn send_hop(
     // SAFETY: `progress_callback` has the WINHTTP_STATUS_CALLBACK signature;
     // the context is the leaked progress flags, valid for the process.
     unsafe {
-        (api.set_status_callback)(request, Some(progress_callback), WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER, 0);
+        (api.set_status_callback)(request, Some(progress_callback), WINHTTP_CALLBACK_STATUS_CONNECTED_TO_SERVER | WINHTTP_CALLBACK_STATUS_SENDING_REQUEST, 0);
         let context = progress as *const core::sync::atomic::AtomicU32 as usize;
         (api.set_option)(request, WINHTTP_OPTION_CONTEXT_VALUE, (&context as *const usize).cast(), size_of::<usize>() as u32);
     }
     if !watchdog.watch(request, api.close) {
-        return Err(plain(HttpError::Timeout));
+        return Err(plain(HttpError::ConnectTimeout));
     }
     let result = (|| -> Result<Head, HopError> {
         let policy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
