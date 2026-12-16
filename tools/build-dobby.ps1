@@ -1,22 +1,15 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$BuildRoot,
-    [string]$SourceArchive,
     [string]$CMakePath
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
-$sourceCommit = '888d971214900374edbca6206fad6ded8a2c1311'
-$sourceUrl = "https://codeload.github.com/BepInEx/Dobby/zip/$sourceCommit"
-$expectedSourceHash = '00c0a582fc69efd52aa3a95449d27882384b653eb0e6524b79e796e8a8ef807d'
-$resourceRelative = 'patches/dobby/1.0.5-version.rc'
-$integrationRelative = 'patches/dobby/1.0.5-msvc-provenance.cmake'
-$expectedResourceHash = 'fd681551c72c1cbb19c4d09b3f3d6e193ab2c3fa1061ca1d212415edc893cb33'
-$expectedIntegrationHash = 'c2f7e62f87d4210c9fe55e01c442cf79bed66f6074b7cc30ff7da77b8f813c60'
-$resource = Join-Path $projectRoot $resourceRelative
-$integration = Join-Path $projectRoot $integrationRelative
+. (Join-Path $PSScriptRoot 'source-tree.ps1')
+$upstreamCommit = '888d971214900374edbca6206fad6ded8a2c1311'
+$sourceRelative = 'src/Dobby'
 $outputRoot = [IO.Path]::GetFullPath($BuildRoot)
-$longInclude = Join-Path $outputRoot "source/Dobby-$sourceCommit/source/InstructionRelocation/x86/x86_insn_decode/x86_opcode_modrm_reg_group.c"
+$longInclude = Join-Path $outputRoot 'source/Dobby/source/InstructionRelocation/x86/x86_insn_decode/x86_opcode_modrm_reg_group.c'
 if ($longInclude.Length -ge 260) { throw 'BuildRoot is too long for MSVC source includes; choose a shorter isolated directory.' }
 if (Test-Path -LiteralPath $outputRoot) {
     $existing = Get-Item -LiteralPath $outputRoot -Force
@@ -25,37 +18,13 @@ if (Test-Path -LiteralPath $outputRoot) {
         throw 'BuildRoot must be a new or empty ordinary directory; existing files are never overwritten.'
     }
 }
-foreach ($inputFile in @(@{ Path=$resource; Hash=$expectedResourceHash },@{ Path=$integration; Hash=$expectedIntegrationHash })) {
-    if (-not (Test-Path -LiteralPath $inputFile.Path -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $inputFile.Path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $inputFile.Hash) {
-        throw "A pinned Dobby build input is missing or changed: $($inputFile.Path)"
-    }
-}
-if (-not $SourceArchive) { $SourceArchive = Join-Path $projectRoot ".work/downloads/Dobby-$sourceCommit.zip" }
-$archivePath = [IO.Path]::GetFullPath($SourceArchive)
-if (-not (Test-Path -LiteralPath $archivePath)) {
-    New-Item -ItemType Directory -Path (Split-Path $archivePath -Parent) -Force | Out-Null
-    $partial = $archivePath + '.' + [Guid]::NewGuid().ToString('N') + '.partial'
-    Invoke-WebRequest -Uri $sourceUrl -OutFile $partial
-    if ((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedSourceHash) {
-        throw 'Downloaded Dobby archive checksum mismatch; the archive was not accepted.'
-    }
-    Move-Item -LiteralPath $partial -Destination $archivePath
-}
-if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf) -or
-    (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedSourceHash) {
-    throw 'Pinned Dobby source archive checksum mismatch.'
-}
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
-$sourceParent = Join-Path $outputRoot 'source'
-Expand-Archive -LiteralPath $archivePath -DestinationPath $sourceParent
-$sourceRoot = Join-Path $sourceParent "Dobby-$sourceCommit"
+# src/Dobby is upstream 1.0.5 with dobby-version.rc and msvc-provenance.cmake
+# committed beside it; the runtime source itself is unchanged.
+$sourceRoot = Join-Path $outputRoot 'source/Dobby'
+$source = Copy-CommittedSource $projectRoot $sourceRelative $sourceRoot
 if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot 'LICENSE') -PathType Leaf)) { throw 'Source license is missing.' }
-if (Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) { throw 'The pinned source archive must not contain Git metadata.' }
-Copy-Item -LiteralPath $resource -Destination (Join-Path $sourceRoot 'dobby-version.rc')
-Copy-Item -LiteralPath $integration -Destination (Join-Path $sourceRoot 'msvc-provenance.cmake')
-[IO.File]::AppendAllText((Join-Path $sourceRoot 'CMakeLists.txt'),
-    "`ninclude(`"`${CMAKE_CURRENT_LIST_DIR}/msvc-provenance.cmake`")`n", [Text.UTF8Encoding]::new($false))
+if (Test-Path -LiteralPath (Join-Path $sourceRoot '.git')) { throw 'The Dobby source copy must not contain Git metadata.' }
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'Existing Visual Studio C++ tools are required. No compiler will be installed.' }
@@ -109,9 +78,8 @@ $toolRecords = foreach ($tool in @('cl.exe','link.exe','nmake.exe','rc.exe',$cma
 }
 $report = [ordered]@{
     format=1; component='Dobby (BepInEx fork)'; version='1.0.5'
-    sourceCommit=$sourceCommit; sourceUrl=$sourceUrl; sourceArchiveSha256=$expectedSourceHash
-    sourceResource=$resourceRelative; sourceResourceSha256=$expectedResourceHash
-    sourceCMakeIntegration=$integrationRelative; sourceCMakeIntegrationSha256=$expectedIntegrationHash
+    upstreamCommit=$upstreamCommit; upstreamUrl="https://github.com/BepInEx/Dobby/tree/$upstreamCommit"
+    sourcePath=$sourceRelative; sourceCommit=$source.commit; sourceTree=$source.tree
     upstreamLicenseSha256=(Get-FileHash -LiteralPath (Join-Path $sourceRoot 'LICENSE') -Algorithm SHA256).Hash.ToLowerInvariant()
     modifiedCMakeListsSha256=(Get-FileHash -LiteralPath (Join-Path $sourceRoot 'CMakeLists.txt') -Algorithm SHA256).Hash.ToLowerInvariant()
     buildHelperSha256=(Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -123,7 +91,7 @@ $report = [ordered]@{
     tools=@($toolRecords); configureArguments=$configure
     compilerMitigations=@('/GS','/guard:cf')
     linkerMitigations=@('/guard:cf','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA')
-    cetCompatibilityClaimed=$false; archiveGitMetadataAbsent=$true; gitDiscoveryCeilingScopedAndRestored=$true
+    cetCompatibilityClaimed=$false; sourceGitMetadataAbsent=$true; gitDiscoveryCeilingScopedAndRestored=$true
     dll=$dll; dllBytes=(Get-Item -LiteralPath $dll).Length
     dllSha256=(Get-FileHash -LiteralPath $dll -Algorithm SHA256).Hash.ToLowerInvariant()
     byteIdenticalBuildsPromised=$false

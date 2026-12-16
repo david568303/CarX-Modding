@@ -81,9 +81,10 @@ the incorporated GNU GPL version 3 text.
 
 The installable ZIP on GitHub and Nexus includes SOURCE-DOWNLOADS.txt and
 [replacement instructions](licenses/SOURCE-COMPLIANCE.txt). These provide
-equivalent access to complete corresponding source, including the pinned
+equivalent access to complete corresponding source, including the
 UnityDoorstop fork, upstream dependencies and the maintained build changes.
-The explicit GitHub source release asset also expands the Doorstop submodule.
+The CarX-Modding repository contains all of these sources, with every
+modification, under src/.
 
 Replaceable shared DLLs are used. Users may modify/rebuild the LGPL components
 and replace them with interface-compatible versions. This project imposes no

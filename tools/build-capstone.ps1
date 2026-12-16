@@ -1,57 +1,19 @@
 param(
     [Parameter(Mandatory = $true)]
     [string]$BuildRoot,
-    [string]$SourceArchive,
     [string]$CMakePath
 )
 $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
-$sourceCommit = '022575848782a4801fd150fdbc927effcbca0864'
-$expectedSourceHash = 'eafc74835ab22d9745b29d4535c1723d6e0ddb79df840cf2f41125de9a441233'
-$expectedPatchHash = '7a286bb090bf07bf113f42b0abfc273eeed96a20e50b3a48ea2ec48179e90907'
-$expectedResourceHash = '14103cdb3967c5836dd0a9581a41122746afa71fea589e35a3637e8ccf5c7b74'
-$expectedIntegrationHash = '3c4fa7ee9e07d3ecc97c6f07d24a15c520633f53f273d2c8ca644069554b0dd9'
-$sourceUrl = "https://codeload.github.com/capstone-engine/capstone/zip/$sourceCommit"
-$patchRelative = 'patches/capstone/5.0.9-initialize-encoding-size.patch'
-$resourceRelative = 'patches/capstone/5.0.9-version.rc'
-$integrationRelative = 'patches/capstone/5.0.9-msvc-provenance.cmake'
-$patch = Join-Path $projectRoot $patchRelative
-$resource = Join-Path $projectRoot $resourceRelative
-$integration = Join-Path $projectRoot $integrationRelative
+. (Join-Path $PSScriptRoot 'source-tree.ps1')
+$upstreamCommit = '022575848782a4801fd150fdbc927effcbca0864'
+$sourceRelative = 'src/Capstone'
 
 # Capstone and its LLVM-derived source retain their upstream BSD/LLVM notices.
-# This build adds an output-initialization correctness fix, truthful Windows
-# version/provenance resources and ordinary compiler security protections.
-# No architecture, instruction metadata, syntax or allocator feature is removed.
-$inputs = @(
-    @{ Path = $patch; Hash = $expectedPatchHash },
-    @{ Path = $resource; Hash = $expectedResourceHash },
-    @{ Path = $integration; Hash = $expectedIntegrationHash }
-)
-foreach ($inputFile in $inputs) {
-    if (-not (Test-Path -LiteralPath $inputFile.Path -PathType Leaf) -or
-        (Get-FileHash -LiteralPath $inputFile.Path -Algorithm SHA256).Hash.ToLowerInvariant() -ne $inputFile.Hash) {
-        throw "A pinned Capstone build input is missing or has changed: $($inputFile.Path)"
-    }
-}
-if (-not $SourceArchive) {
-    $SourceArchive = Join-Path $projectRoot ".work/downloads/capstone-$sourceCommit.zip"
-}
-$archivePath = [IO.Path]::GetFullPath($SourceArchive)
-if (-not (Test-Path -LiteralPath $archivePath)) {
-    New-Item -ItemType Directory -Path (Split-Path $archivePath -Parent) -Force | Out-Null
-    $partial = $archivePath + '.' + [Guid]::NewGuid().ToString('N') + '.partial'
-    Invoke-WebRequest -Uri $sourceUrl -OutFile $partial
-    if ((Get-FileHash -LiteralPath $partial -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedSourceHash) {
-        throw 'Downloaded Capstone source checksum mismatch; the archive was not accepted.'
-    }
-    Move-Item -LiteralPath $partial -Destination $archivePath
-}
-if (-not (Test-Path -LiteralPath $archivePath -PathType Leaf) -or
-    (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedSourceHash) {
-    throw 'Pinned Capstone source archive checksum mismatch.'
-}
-
+# src/Capstone is upstream 5.0.9 with an output-initialization correctness fix,
+# truthful Windows version/provenance resources and ordinary compiler security
+# protections committed in place. No architecture, instruction metadata, syntax
+# or allocator feature is removed.
 $outputRoot = [IO.Path]::GetFullPath($BuildRoot)
 if (Test-Path -LiteralPath $outputRoot) {
     $existing = Get-Item -LiteralPath $outputRoot -Force
@@ -62,23 +24,13 @@ if (Test-Path -LiteralPath $outputRoot) {
     }
 }
 New-Item -ItemType Directory -Path $outputRoot -Force | Out-Null
-$sourceParent = Join-Path $outputRoot 'source'
-Expand-Archive -LiteralPath $archivePath -DestinationPath $sourceParent
-$sourceRoot = Join-Path $sourceParent "capstone-$sourceCommit"
+$sourceRoot = Join-Path $outputRoot 'source/capstone'
+$source = Copy-CommittedSource $projectRoot $sourceRelative $sourceRoot
 foreach ($license in @('LICENSE.TXT', 'LICENSE_LLVM.TXT', 'bindings/python/LICENSE.TXT')) {
     if (-not (Test-Path -LiteralPath (Join-Path $sourceRoot $license) -PathType Leaf)) {
-        throw "The pinned source archive is missing its license notice: $license"
+        throw "The Capstone source is missing its license notice: $license"
     }
 }
-$git = (Get-Command git.exe -ErrorAction Stop).Source
-& $git -C $sourceRoot apply --check $patch
-if ($LASTEXITCODE -ne 0) { throw 'Capstone correctness patch does not match the pinned source.' }
-& $git -C $sourceRoot apply $patch
-if ($LASTEXITCODE -ne 0) { throw 'Capstone correctness patch failed.' }
-Copy-Item -LiteralPath $resource -Destination (Join-Path $sourceRoot 'capstone-version.rc')
-Copy-Item -LiteralPath $integration -Destination (Join-Path $sourceRoot 'msvc-provenance.cmake')
-[IO.File]::AppendAllText((Join-Path $sourceRoot 'CMakeLists.txt'),
-    "`ninclude(`"`${CMAKE_CURRENT_LIST_DIR}/msvc-provenance.cmake`")`n", [Text.UTF8Encoding]::new($false))
 
 $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
 if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
@@ -119,15 +71,12 @@ $report = [ordered]@{
     format = 1
     component = 'Capstone'
     version = '5.0.9 + encoding-size initialization fix and Windows provenance/security integration'
-    sourceCommit = $sourceCommit
-    sourceUrl = $sourceUrl
-    sourceArchiveSha256 = $expectedSourceHash
-    sourcePatch = $patchRelative
-    sourcePatchSha256 = $expectedPatchHash
-    sourceResource = $resourceRelative
-    sourceResourceSha256 = $expectedResourceHash
-    sourceCMakeIntegration = $integrationRelative
-    sourceCMakeIntegrationSha256 = $expectedIntegrationHash
+    upstreamCommit = $upstreamCommit
+    upstreamUrl = "https://github.com/capstone-engine/capstone/tree/$upstreamCommit"
+    sourcePath = $sourceRelative
+    sourceCommit = $source.commit
+    sourceTree = $source.tree
+    sourceFileCount = $source.files
     buildHelperSha256 = (Get-FileHash -LiteralPath $PSCommandPath -Algorithm SHA256).Hash.ToLowerInvariant()
     modifiedSourceSha256 = (Get-FileHash -LiteralPath (Join-Path $sourceRoot 'arch/X86/X86Mapping.c') -Algorithm SHA256).Hash.ToLowerInvariant()
     modifiedCMakeListsSha256 = (Get-FileHash -LiteralPath (Join-Path $sourceRoot 'CMakeLists.txt') -Algorithm SHA256).Hash.ToLowerInvariant()

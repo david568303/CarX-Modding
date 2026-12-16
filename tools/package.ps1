@@ -42,9 +42,6 @@ function Assert-RuntimePath([string]$Name) {
 }
 
 $rootRevision = Get-Revision $projectRoot
-$nativeRevision = Get-Revision $doorstopRoot
-$pinnedNative = & git -C $projectRoot rev-parse 'HEAD:src/Doorstop'
-if ($LASTEXITCODE -or $pinnedNative -cne $nativeRevision) { throw 'Commit the matching Doorstop submodule revision first.' }
 
 if (-not $Destination) {
     $Destination = Join-Path $projectRoot "release/CarX-Drift-Racing-Online-2-BepInEx-Runtime-$Version.zip"
@@ -126,22 +123,28 @@ $licenseText = @(
     $complianceText.Replace('SOURCE-DOWNLOADS.txt at the root of the runtime ZIP', 'The exact corresponding source section below').Replace('SOURCE-DOWNLOADS.txt', 'the exact corresponding source section below')
 )
 
+# Every runtime source, with this project's modifications, is in one repository.
 $sources = @(
-    @{component='CarX compatibility and build scripts'; repository='david568303/CarX-Modding'; commit=$rootRevision},
-    @{component='Modified UnityDoorstop'; repository='david568303/UnityDoorstop'; commit=$nativeRevision},
-    @{component='BepInEx'; repository='BepInEx/BepInEx'; commit='b782da4ac54e1072d2857f4a2f77c80c3ef08005'},
-    @{component='Il2CppInterop'; repository='BepInEx/Il2CppInterop'; commit='dbda1cb353b0f4253345dc45136d170b9e50a5a0'},
-    @{component='Capstone'; repository='capstone-engine/capstone'; commit='022575848782a4801fd150fdbc927effcbca0864'},
-    @{component='Dobby'; repository='BepInEx/Dobby'; commit='888d971214900374edbca6206fad6ded8a2c1311'}
+    @{component='CarX compatibility, metadata bootstrap and build scripts'; path=''; upstream=''; commit=''},
+    @{component='UnityDoorstop 4.6.0, modified'; path='src/Doorstop'; upstream='NeighTools/UnityDoorstop'; commit='1c3ece1f1e6c20f4aa74d5402baabf8a0098d282'},
+    @{component='BepInEx 6.0.0-be.791'; path='src/BepInEx'; upstream='BepInEx/BepInEx'; commit='b782da4ac54e1072d2857f4a2f77c80c3ef08005'},
+    @{component='Il2CppInterop 1.5.3'; path='src/Il2CppInterop'; upstream='BepInEx/Il2CppInterop'; commit='dbda1cb353b0f4253345dc45136d170b9e50a5a0'},
+    @{component='Capstone 5.0.9, modified'; path='src/Capstone'; upstream='capstone-engine/capstone'; commit='022575848782a4801fd150fdbc927effcbca0864'},
+    @{component='Dobby 1.0.5'; path='src/Dobby'; upstream='BepInEx/Dobby'; commit='888d971214900374edbca6206fad6ded8a2c1311'}
 )
-$sourceText = @('', 'EXACT CORRESPONDING SOURCE FOR THE WINDOWS X64 RUNTIME', '')
+$sourceUrl = "https://codeload.github.com/david568303/CarX-Modding/zip/$rootRevision"
+$sourceText = @('', 'EXACT CORRESPONDING SOURCE FOR THE WINDOWS X64 RUNTIME', '',
+    'All runtime sources, including every modification, are in one archive:', $sourceUrl, '')
 foreach ($source in $sources) {
-    $source.url = "https://codeload.github.com/$($source.repository)/zip/$($source.commit)"
-    $sourceText += @($source.component, $source.url, '')
+    $source.repository = 'david568303/CarX-Modding'
+    $source.revision = $rootRevision
+    $source.url = $sourceUrl
+    if (-not $source.path) { continue }
+    $sourceText += @(
+        "$($source.component): $($source.path)",
+        "  based on https://github.com/$($source.upstream)/tree/$($source.commit)", '')
 }
 $sourceText += @(
-    'The CarX source and UnityDoorstop submodule are separate downloads.',
-    'The CarX repository contains the Capstone and Dobby patches, build scripts and notices.',
     "Build instructions: https://github.com/david568303/CarX-Modding/blob/$rootRevision/docs/SOURCE-BUILDS.md"
 )
 ($licenseText + $sourceText) | Set-Content -LiteralPath (Join-Path $stageRoot 'LICENSES') -Encoding utf8
@@ -163,7 +166,6 @@ foreach ($name in $required) {
 [ordered]@{
     format=1; version=$Version; profile='python-free-runtime'
     sourceRevision=@{commit=$rootRevision; dirty=$false}
-    doorstopRevision=@{commit=$nativeRevision; dirty=$false}
     correspondingSources=$sources
     initialApiMapIncluded=$false; testPluginsIncluded=$false; files=$files
 } | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath (Join-Path $stageRoot $manifestName) -Encoding utf8

@@ -2,9 +2,9 @@ CORRESPONDING SOURCE AND REPLACEMENT INSTRUCTIONS
 
 SOURCE-DOWNLOADS.txt at the root of the runtime ZIP identifies the complete,
 corresponding source revisions for the modified UnityDoorstop fork, BepInEx,
-Il2CppInterop, Capstone and Dobby. The CarX-Modding revision includes the
-compatibility source, build tools, and patches needed to rebuild the release.
-The explicit source asset on GitHub also expands the UnityDoorstop submodule.
+Il2CppInterop, Capstone and Dobby. That CarX-Modding revision contains all of
+them under src/, with every modification committed, plus the compatibility
+source and build tools needed to rebuild the release.
 The upstream components keep their original licenses.
 
 BUILDING REPLACEMENTS
@@ -12,8 +12,8 @@ BUILDING REPLACEMENTS
 Follow the pinned build instructions linked in SOURCE-DOWNLOADS.txt.
 Use an existing Visual Studio x64 toolchain, CMake and a .NET SDK. For
 BepInEx and Il2CppInterop, use the pinned upstream project files and feeds.
-For the Capstone and Dobby builds, use the patches and build scripts in
-the CarX-Modding source. ABI-compatible replacements need not be identical
+For the Capstone and Dobby builds, use src/Capstone, src/Dobby and the
+build scripts in the CarX-Modding source. ABI-compatible replacements need not be identical
 to the original builds byte for byte.
 
 INSTALLING REPLACEMENTS

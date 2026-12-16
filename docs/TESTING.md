@@ -1,6 +1,6 @@
 # Testing
 
-From the repository root with the Doorstop submodule initialized:
+From the repository root:
 
 ```powershell
 python -m pip install -r src/ApiResolver/requirements.txt

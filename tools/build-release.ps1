@@ -46,9 +46,7 @@ if ($ReviewedRuntimeZip) {
     & (Join-Path $PSScriptRoot 'build-dobby.ps1') -BuildRoot $dobbyRoot | Out-Host
     $capstone = Get-Content -LiteralPath (Join-Path $capstoneRoot 'build-provenance.json') -Raw | ConvertFrom-Json
     $dobby = Get-Content -LiteralPath (Join-Path $dobbyRoot 'build-provenance.json') -Raw | ConvertFrom-Json
-    $commonZip = Join-Path $scratch 'Il2CppInterop-source.zip'
-    Invoke-WebRequest -Uri 'https://codeload.github.com/BepInEx/Il2CppInterop/zip/dbda1cb353b0f4253345dc45136d170b9e50a5a0' -OutFile $commonZip
-    & (Join-Path $PSScriptRoot 'build-il2cpp-common.ps1') -SourceZip $commonZip -BuildRoot $commonRoot | Out-Host
+    & (Join-Path $PSScriptRoot 'build-il2cpp-common.ps1') -BuildRoot $commonRoot | Out-Host
     $common = Get-Content -LiteralPath (Join-Path $commonRoot 'build-record.json') -Raw | ConvertFrom-Json
     $CapstoneIncludeDir = Join-Path $capstone.sourceRoot 'include'
     $capstoneDll = $capstone.dll
