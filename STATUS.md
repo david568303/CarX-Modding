@@ -5,7 +5,7 @@ for behaviour: the CarX-Modding checkout beside this folder (C UnityDoorstop
 fork in `src/Doorstop`, C# `src/MetadataBootstrap`, Python reference tools,
 PowerShell `tools/`). No third-party crates: std and Windows system DLLs only.
 
-The full verification record is `.work/parity-report.md` (passes 1-7;
+The full verification record is `.work/parity-report.md` (passes 1-8;
 untracked).
 
 ## What replaces what
@@ -65,7 +65,7 @@ assembly name ≠ file name, missing type, missing method, missing dependency,
 corrupt DLL, missing DLL) are byte-identical including stack frames, and 5
 corrupt `Iced.dll` files give the original's failure entry byte for byte.
 
-## Verification (passes 1-7)
+## Verification (passes 1-8)
 
 - End to end (passes 6-7): the real release loader + generated shim against
   the original C `winhttp.dll` + C# `BepInEx.MetadataBootstrap.dll`, both
@@ -79,7 +79,7 @@ corrupt `Iced.dll` files give the original's failure entry byte for byte.
   shim's FileVersionInfo and assembly attributes, upgrade/downgrade, and an
   original install with only `winhttp.dll` swapped. Startup time: cache hit
   about 0.35 s on both.
-- `cargo test --workspace`: 681 tests, all passing (the `carx-hook`
+- `cargo test --workspace`: 687 tests, all passing (the `carx-hook`
   binary may need an antivirus exclusion for `target\`, see `tools/README.md`).
 - Differential evidence against the originals:
   - config/argv/paths against Win32 (450 + 3,000 + 65 cases);
@@ -100,7 +100,8 @@ corrupt `Iced.dll` files give the original's failure entry byte for byte.
     `BepInEx.cfg` and log lines;
   - Unity library selection offline matches (531/531 archive validations on
     .NET 6, .NET 8 and Rust).
-- Release DLL: 87 proxy exports + `DllMain`; imports KERNEL32 and SHELL32
+- Release DLL: the C build's `VS_VERSIONINFO` (4.6.0, byte-identical,
+  `src/version_resource.rs`); 87 proxy exports + `DllMain`; imports KERNEL32 and SHELL32
   like the original, plus Rust-std OS built-ins (`ntdll`, `bcryptprimitives`,
   `api-ms-win-core-synch`) that `UnityPlayer.dll` already loads. No Visual C++
   runtime (static CRT; `xtask verify-loader-dll` rejects it).
@@ -136,8 +137,21 @@ Result on copies of the 2026-12-05 binaries:
   Unity 6000.3.28f1 and is published (header key 0x4b, length 0x2c4, 7
   sections; `xtask infer-native-decoder` agrees).
 
-Not yet confirmed in a real game session (BepInEx, Il2CppInterop and plugins
-on this build).
+In the game, BepInEx then started and generated its interop assemblies, but
+loading a plugin that injects a class (WALL-E Studio) ended the process with
+"Internal CLR error (0x80131506)" in `GameObject.AddComponent`. The cause is
+in Il2CppInterop, not the loader: version 1.5.3 (shipped with BepInEx
+be.791) hooks the wrong native functions on this build:
+- `MetadataCache::GetTypeInfoFromTypeDefinitionIndex`: a pointer-to-index
+  helper (0xc775d0) instead of 0xc77610;
+- `Class::GetDefaultFieldValue`: the middle of an epilogue (0xc740cd) instead
+  of 0xc77940.
+
+The package now ships Il2CppInterop.Runtime and .Common 1.6.0 with CarX fixes,
+built from `main`'s `src/Il2CppInterop` (`xtask build-il2cppinterop` builds
+the same bytes as `tools/build-il2cppinterop.ps1`). Run against a copy of
+the game's GameAssembly, every injection hook now resolves to the true
+function (pass 8). Not yet confirmed in a real game session.
 
 ## Known differences (intended or unavoidable)
 

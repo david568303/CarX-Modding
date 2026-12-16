@@ -11,22 +11,43 @@ metadata bootstrap and the PowerShell/Python tools from the
 It uses only the Rust standard library and Windows system DLLs, no
 third-party crates.
 
-> **Status: experimental, not tested in a real game session yet.** The game
-> build of 2026-12-05 breaks the original loader (API discovery stops at
-> `il2cpp_method_get_flags`; metadata decoding stops at a section XOR loop).
-> This port handles both. On copies of that build's files the API map and the
-> metadata cache are now produced. See [STATUS.md](STATUS.md) for what has
-> been verified and the known differences.
+> **Status: experimental.** The game build of 2026-12-05 breaks the original
+> loader (API discovery stops at `il2cpp_method_get_flags`; metadata decoding
+> stops at a section XOR loop). This port handles both, and in the game it
+> starts BepInEx. Plugins that inject classes then crashed because
+> Il2CppInterop 1.5.3 hooks the wrong functions on this build; the package now
+> uses Il2CppInterop 1.6.0 with CarX fixes, which is not yet confirmed in a
+> game session. See [STATUS.md](STATUS.md) for what has been verified and the
+> known differences.
 
-## What replaces what
+## What each part rewrites
 
-| Original (`main`) | Rust |
-| --- | --- |
-| UnityDoorstop C loader (`winhttp.dll`) | `crates/loader`, built as `winhttp.dll` |
-| C# `BepInEx.MetadataBootstrap.dll` | a small generated managed shim (`xtask/src/shim.rs`) plus native code in the loader |
-| `CarX.Capstone.dll` (Capstone 5.0.9) | `crates/disasm`, built into the loader; no longer shipped |
-| Iced metadata decoding | `crates/il2cpp` |
-| PowerShell `tools/*.ps1` and Python tools | `xtask` subcommands |
+Every crate is version 0.1.0 of this workspace. The "Rewritten version"
+column is the version of the original whose behaviour the crate reproduces.
+"CarX-Modding v2.0.2" means the release tag
+[v2.0.2](https://github.com/david568303/CarX-Modding/tree/v2.0.2)
+(commit `0682acd80a48c72e556264daa4da6566bc2bb9ff`), the package the port was
+written and verified against.
+
+| Part | Rewrite of | Rewritten version | Based on (release and commit) |
+| --- | --- | --- | --- |
+| `crates/loader` (built as `winhttp.dll`) | UnityDoorstop C loader, CarX fork: proxy exports, `il2cpp_init` hook, CoreCLR start, config, API-map discovery | UnityDoorstop **4.6.0** (`4.6.0-CarX-compatibility`, same version resource as the C build) | Upstream [NeighTools/UnityDoorstop v4.6.0](https://github.com/NeighTools/UnityDoorstop/tree/v4.6.0) `1c3ece1f1e6c20f4aa74d5402baabf8a0098d282`; CarX fork [david568303/UnityDoorstop](https://github.com/david568303/UnityDoorstop) `26b780840019c2b36cee93158688ab423ffd8887` (shipped in CarX-Modding v2.0.2; later fork commits up to `774b6f8` change only the README) |
+| `crates/loader` (`managed_boot`, `metadata`, `unity_libs`) and the generated shim `xtask/src/shim.rs` (shipped as `BepInEx.MetadataBootstrap.dll`) | C# `BepInEx.MetadataBootstrap.dll` (`src/MetadataBootstrap`): `Entrypoint.Start`, `Bootstrap.Prepare`, `UnityBaseLibraries` | MetadataBootstrap **1.0.0** (`1.0.0+0682acd`), on the game's .NET 6.0.7 | CarX-Modding v2.0.2, `0682acd` |
+| `crates/il2cpp` | C# `MetadataNormalizer.cs` and `NativeMetadataDecoder.cs` (runtime path); Python `src/MetadataNormalizer` tools (`native.rs`, offline) | MetadataBootstrap **1.0.0**; Python tools of v2.0.2 (capstone 5.0.6, pefile 2024.8.26) | CarX-Modding v2.0.2, `0682acd` |
+| `crates/disasm` | Capstone x86-64 decoding as used through `CarX.Capstone.dll`; Python `src/ApiResolver` | Capstone **5.0.9** with the CarX `X86_immediate_size` fix | [capstone-engine/capstone 5.0.9](https://github.com/capstone-engine/capstone/tree/5.0.9) `022575848782a4801fd150fdbc927effcbca0864`; ApiResolver from CarX-Modding v2.0.2, `0682acd` |
+| `crates/pe` | PE reading with System.Reflection.Metadata `PEReader` semantics (used by the metadata decoder) | System.Reflection.Metadata **6.0** (.NET 6.0.7) | .NET 6.0.7 as shipped in the game's `dotnet` folder |
+| `crates/inflate` | DEFLATE decoding for Unity base-library archives and pinned archives | RFC 1951, checked against .NET 6.0.7 `ZipArchive` | Own implementation (no line-by-line source) |
+| `crates/hook` | Nothing; an in-house x86-64 hook planner, not used by the loader | — | Own implementation |
+| `xtask` | PowerShell `tools/*.ps1` and the Python command-line tools in `src/ApiResolver` and `src/MetadataNormalizer` | CarX-Modding **v2.0.2** tools, plus the Il2CppInterop 1.6.0 build of `main` [`8a1965d`](https://github.com/david568303/CarX-Modding/commit/8a1965d55af3d0e32cf21c6849310a8d827aabd6) | CarX-Modding v2.0.2, `0682acd`; `xtask/src/deflate.rs` is a line-by-line port of [zlib-ng 2.2.5](https://github.com/zlib-ng/zlib-ng/tree/2.2.5) (the compressor .NET 10 `ZipArchive` uses) |
+
+Not rewritten, shipped as built by the `main` pipeline:
+
+| Component | Version | Based on (release and commit) |
+| --- | --- | --- |
+| BepInEx | **6.0.0-be.791** (official bleeding-edge build) | [BepInEx/BepInEx](https://github.com/BepInEx/BepInEx/tree/b782da4ac54e1072d2857f4a2f77c80c3ef08005) `b782da4ac54e1072d2857f4a2f77c80c3ef08005` |
+| Il2CppInterop.Runtime and .Common | **1.6.0, modified** (`1.6.0+d4535df.carx`) | [BepInEx/Il2CppInterop v1.6.0](https://github.com/BepInEx/Il2CppInterop/tree/v1.6.0) `d4535df0840963916a6bd2df2d935453e035b9eb`, plus `06f1b3e` (#301) and `0d422e3` (#290) and the CarX hook fixes for Unity 6000.3; source in `main` `src/Il2CppInterop` |
+| Il2CppInterop.Generator and .HarmonySupport | **1.5.3** (from BepInEx be.791) | BepInEx/Il2CppInterop v1.5.3 `dbda1cb353b0f4253345dc45136d170b9e50a5a0` |
+| Dobby (`dobby.dll`) | **1.0.5** | [BepInEx/Dobby](https://github.com/BepInEx/Dobby/tree/888d971214900374edbca6206fad6ded8a2c1311) `888d971214900374edbca6206fad6ded8a2c1311` |
 
 ## Layout
 
