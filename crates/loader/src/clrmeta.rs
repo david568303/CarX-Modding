@@ -236,37 +236,244 @@ pub fn assembly_display_name(bytes: &[u8]) -> Option<String> {
     ))
 }
 
+/// A parsed metadata block with row access, for the entry-point lookups.
+struct MetaView<'a> {
+    block: &'a [u8],
+    t: MetadataTables,
+}
+
+impl<'a> MetaView<'a> {
+    fn open(bytes: &'a [u8]) -> Option<MetaView<'a>> {
+        let (start, size) = metadata_block(bytes).ok()??;
+        let block = &bytes[start..start + size];
+        let t = MetadataTables::read(block).ok()?;
+        Some(MetaView { block, t })
+    }
+
+    /// File offset of row `row` (1-based) of `table`, and the row's bytes.
+    fn row(&self, table: usize, row: usize) -> Option<&'a [u8]> {
+        if row == 0 || row > self.t.rows[table] as usize {
+            return None;
+        }
+        let size = self.t.row_size(table);
+        let at = self.t.tables_start
+            + (0..table).map(|i| self.t.rows[i] as usize * self.t.row_size(i)).sum::<usize>()
+            + (row - 1) * size;
+        self.block.get(at..at + size)
+    }
+
+    fn index(row: &[u8], at: usize, width: usize) -> Option<usize> {
+        let b = row.get(at..at + width)?;
+        Some(if width == 4 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize } else { usize::from(u16::from_le_bytes([b[0], b[1]])) })
+    }
+
+    fn string(&self, row: &[u8], at: usize) -> Option<String> {
+        self.t.string_at(self.block, Self::index(row, at, self.t.string_idx)?)
+    }
+
+    /// Rows of `NestedClass` naming `type_row` as the nested type.
+    fn is_nested(&self, type_row: usize) -> Option<bool> {
+        let w = self.t.reference_size(0x29, TYPE_DEF);
+        for r in 1..=self.t.rows[0x29] as usize {
+            if Self::index(self.row(0x29, r)?, 0, w)? == type_row {
+                return Some(true);
+            }
+        }
+        Some(false)
+    }
+
+    /// The 1-based TypeDef row of the top-level type `namespace.name`.
+    fn find_type(&self, namespace: &str, name: &str) -> Option<Option<usize>> {
+        let s = self.t.string_idx;
+        for r in 1..=self.t.rows[TYPE_DEF] as usize {
+            let row = self.row(TYPE_DEF, r)?;
+            if self.string(row, 4)? == name && self.string(row, 4 + s)? == namespace && !self.is_nested(r)? {
+                return Some(Some(r));
+            }
+        }
+        Some(None)
+    }
+
+    /// The MethodDef rows a TypeDef owns (its `MethodList` run, through
+    /// `MethodPtr` when present).
+    fn methods_of(&self, type_row: usize) -> Option<Vec<usize>> {
+        let s = self.t.string_idx;
+        let list_at = 4 + 2 * s + self.t.col_size(TYPE_DEF, TYPE_DEF_OR_REF) + self.t.col_size(TYPE_DEF, Col::List(0x03, FIELD));
+        let list_w = self.t.col_size(TYPE_DEF, Col::List(0x05, METHOD_DEF));
+        let first = Self::index(self.row(TYPE_DEF, type_row)?, list_at, list_w)?;
+        let ptr_rows = self.t.rows[0x05] as usize;
+        let limit = if ptr_rows > 0 { ptr_rows } else { self.t.rows[METHOD_DEF] as usize } + 1;
+        let end = match self.row(TYPE_DEF, type_row + 1) {
+            Some(next) => Self::index(next, list_at, list_w)?,
+            None => limit,
+        };
+        let mut out = Vec::new();
+        for i in first..end.min(limit) {
+            if ptr_rows > 0 {
+                out.push(Self::index(self.row(0x05, i)?, 0, self.t.reference_size(0x05, METHOD_DEF))?);
+            } else {
+                out.push(i);
+            }
+        }
+        Some(out)
+    }
+
+    /// The generic parameter names of MethodDef `method`, by number.
+    fn method_generic_names(&self, method: usize) -> Option<Vec<String>> {
+        let owner_w = self.t.col_size(0x2A, Col::Coded(1, &[TYPE_DEF, METHOD_DEF]));
+        let mut names = Vec::new();
+        for r in 1..=self.t.rows[0x2A] as usize {
+            let row = self.row(0x2A, r)?;
+            let owner = Self::index(row, 4, owner_w)?;
+            if owner & 1 == 1 && owner >> 1 == method {
+                names.push((u16::from_le_bytes([row[0], row[1]]), self.string(row, 4 + owner_w)?));
+            }
+        }
+        names.sort_by_key(|n| n.0);
+        Some(names.into_iter().map(|n| n.1).collect())
+    }
+
+    /// `FormatTypeName` of a TypeDefOrRef coded token: the simple name for a
+    /// nested type, otherwise `Namespace.Name`.
+    fn type_name(&self, coded: usize) -> Option<String> {
+        let (table, row) = match coded & 3 {
+            0 => (TYPE_DEF, coded >> 2),
+            1 => (TYPE_REF, coded >> 2),
+            _ => return Some("?".into()),
+        };
+        let r = self.row(table, row)?;
+        let s = self.t.string_idx;
+        let (name_at, nested) = if table == TYPE_DEF {
+            (4, self.is_nested(row)?)
+        } else {
+            let scope_w = self.t.col_size(TYPE_REF, RESOLUTION_SCOPE);
+            (scope_w, Self::index(r, 0, scope_w)? & 3 == 3)
+        };
+        let name = self.string(r, name_at)?;
+        let namespace = self.string(r, name_at + s)?;
+        Some(if nested || namespace.is_empty() { name } else { format!("{namespace}.{name}") })
+    }
+}
+
+/// Compressed unsigned integer (ECMA-335 II.23.2).
+fn compressed(sig: &[u8], at: &mut usize) -> Option<usize> {
+    let b0 = *sig.get(*at)?;
+    let (v, n) = if b0 & 0x80 == 0 {
+        (usize::from(b0), 1)
+    } else if b0 & 0xC0 == 0x80 {
+        ((usize::from(b0 & 0x3F) << 8) | usize::from(*sig.get(*at + 1)?), 2)
+    } else {
+        let b = sig.get(*at..*at + 4)?;
+        ((usize::from(b[0] & 0x1F) << 24) | (usize::from(b[1]) << 16) | (usize::from(b[2]) << 8) | usize::from(b[3]), 4)
+    };
+    *at += n;
+    Some(v)
+}
+
+/// A static, parameterless method named like the entry point.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryMethod {
+    /// A generic method definition (`Start<T>()`).
+    pub generic: bool,
+    /// `vararg` calling convention (`Start(__arglist)`).
+    pub vararg: bool,
+    /// Returns in a register (or nothing), so a native `void()` call is safe:
+    /// `void`, primitives, pointers and references. A value-type or typed
+    /// reference return needs a return buffer.
+    pub register_return: bool,
+    /// `MethodInfo.ToString()`, as `AmbiguousMatchException` quotes it.
+    pub display: String,
+}
+
+/// The methods `Type.GetMethod(method, Public | NonPublic | Static, null,
+/// Type.EmptyTypes, null)` chooses from on the top-level type
+/// `namespace.type_name`: those declared on the type itself (no
+/// `FlattenHierarchy`), static, named exactly `method`, with no parameters,
+/// generic definitions and `vararg` included, in declaration order. `None`
+/// when the metadata or the type cannot be read.
+pub fn static_parameterless_methods(bytes: &[u8], namespace: &str, type_name: &str, method: &str) -> Option<Vec<EntryMethod>> {
+    let v = MetaView::open(bytes)?;
+    let type_row = v.find_type(namespace, type_name)??;
+    let s = v.t.string_idx;
+    let mut out = Vec::new();
+    for m in v.methods_of(type_row)? {
+        let row = v.row(METHOD_DEF, m)?;
+        let flags = u16::from_le_bytes([row[6], row[7]]);
+        if flags & 0x0010 == 0 || v.string(row, 8)? != method {
+            continue;
+        }
+        let sig = v.t.blob_at(v.block, MetaView::index(row, 8 + s, v.t.blob_idx)?)?;
+        let mut at = 0;
+        let conv = *sig.first()?;
+        at += 1;
+        let generic = conv & 0x10 != 0;
+        if generic {
+            compressed(&sig, &mut at)?;
+        }
+        if compressed(&sig, &mut at)? != 0 {
+            continue;
+        }
+        // Return type, after any custom modifiers.
+        while matches!(sig.get(at), Some(0x1F | 0x20)) {
+            at += 1;
+            compressed(&sig, &mut at)?;
+        }
+        let element = *sig.get(at)?;
+        let register_return = match element {
+            0x01..=0x0E | 0x0F | 0x10 | 0x12 | 0x14 | 0x18 | 0x19 | 0x1B | 0x1C | 0x1D => true,
+            0x15 => sig.get(at + 1) == Some(&0x12),
+            _ => false,
+        };
+        let generic_names = if generic { v.method_generic_names(m)? } else { Vec::new() };
+        let ret = format_return(&v, &sig, at, &generic_names).unwrap_or_else(|| "?".into());
+        let mut display = format!("{ret} {method}");
+        if generic {
+            display.push_str(&format!("[{}]", generic_names.join(",")));
+        }
+        display.push_str(if conv & 0x0F == 5 { "(...)" } else { "()" });
+        out.push(EntryMethod { generic, vararg: conv & 0x0F == 5, register_return, display });
+    }
+    Some(out)
+}
+
+/// `Type.FormatTypeName()` of the type at `sig[at]`: primitives, `void`
+/// and nested types by `Name`, others by their full name.
+fn format_return(v: &MetaView<'_>, sig: &[u8], mut at: usize, generics: &[String]) -> Option<String> {
+    let element = *sig.get(at)?;
+    at += 1;
+    Some(match element {
+        0x01 => "Void".into(),
+        0x02 => "Boolean".into(),
+        0x03 => "Char".into(),
+        0x04 => "SByte".into(),
+        0x05 => "Byte".into(),
+        0x06 => "Int16".into(),
+        0x07 => "UInt16".into(),
+        0x08 => "Int32".into(),
+        0x09 => "UInt32".into(),
+        0x0A => "Int64".into(),
+        0x0B => "UInt64".into(),
+        0x0C => "Single".into(),
+        0x0D => "Double".into(),
+        0x0E => "System.String".into(),
+        0x16 => "TypedReference".into(),
+        0x18 => "IntPtr".into(),
+        0x19 => "UIntPtr".into(),
+        0x1C => "System.Object".into(),
+        0x0F => format!("{}*", format_return(v, sig, at, generics)?),
+        0x10 => format!("{}&", format_return(v, sig, at, generics)?),
+        0x1D => format!("{}[]", format_return(v, sig, at, generics)?),
+        0x11 | 0x12 => v.type_name(compressed(sig, &mut at)?)?,
+        0x1E => generics.get(compressed(sig, &mut at)?)?.clone(),
+        _ => return None,
+    })
+}
+
 /// Whether the assembly defines the top-level type `namespace.name`
 /// (`Assembly.GetType` without nested types), or `None` when the metadata
 /// cannot be read.
 pub fn defines_type(bytes: &[u8], namespace: &str, name: &str) -> Option<bool> {
-    let (start, size) = metadata_block(bytes).ok()??;
-    let block = &bytes[start..start + size];
-    let t = MetadataTables::read(block).ok()?;
-    let table_offset = |table: usize| -> usize {
-        t.tables_start + (0..table).map(|i| t.rows[i] as usize * t.row_size(i)).sum::<usize>()
-    };
-    let read = |at: usize, width: usize| -> Option<usize> {
-        let b = block.get(at..at + width)?;
-        Some(if width == 4 { u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize } else { usize::from(u16::from_le_bytes([b[0], b[1]])) })
-    };
-    // NestedClass rows: (NestedClass, EnclosingClass), both TypeDef references.
-    let nested_ref = t.reference_size(0x29, TYPE_DEF);
-    let nested_at = table_offset(0x29);
-    let mut nested = Vec::new();
-    for row in 0..t.rows[0x29] as usize {
-        nested.push(read(nested_at + row * t.row_size(0x29), nested_ref)?);
-    }
-    let type_at = table_offset(TYPE_DEF);
-    for row in 0..t.rows[TYPE_DEF] as usize {
-        let at = type_at + row * t.row_size(TYPE_DEF);
-        let type_name = t.string_at(block, read(at + 4, t.string_idx)?)?;
-        let type_namespace = t.string_at(block, read(at + 4 + t.string_idx, t.string_idx)?)?;
-        if type_name == name && type_namespace == namespace && !nested.contains(&(row + 1)) {
-            return Some(true);
-        }
-    }
-    Some(false)
+    Some(MetaView::open(bytes)?.find_type(namespace, name)?.is_some())
 }
 
 /// SHA-1 (FIPS 180-4), for the public key token.
@@ -979,37 +1186,7 @@ pub(crate) mod tests {
         md.extend_from_slice(&t);
         md.extend_from_slice(&strings);
 
-        // PE: headers at 0..0x200, one section at RVA 0x2000 / file 0x200.
-        let mut pe = vec![0u8; 0x200];
-        pe[0] = b'M';
-        pe[1] = b'Z';
-        pe[0x3C] = 0x80;
-        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
-        let coff = 0x84;
-        pe[coff..coff + 2].copy_from_slice(&0x14Cu16.to_le_bytes());
-        pe[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
-        pe[coff + 16..coff + 18].copy_from_slice(&224u16.to_le_bytes());
-        let opt = coff + 20;
-        pe[opt..opt + 2].copy_from_slice(&0x10Bu16.to_le_bytes());
-        pe[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
-        let cli_dir = opt + 96 + 14 * 8;
-        pe[cli_dir..cli_dir + 4].copy_from_slice(&0x2000u32.to_le_bytes());
-        pe[cli_dir + 4..cli_dir + 8].copy_from_slice(&72u32.to_le_bytes());
-        let sec = opt + 224;
-        let raw_size = 72 + md.len() as u32;
-        pe[sec..sec + 8].copy_from_slice(b".text\0\0\0");
-        pe[sec + 8..sec + 12].copy_from_slice(&raw_size.to_le_bytes());
-        pe[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
-        pe[sec + 16..sec + 20].copy_from_slice(&raw_size.to_le_bytes());
-        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
-        // CLI header at file 0x200.
-        let mut cor = vec![0u8; 72];
-        cor[0..4].copy_from_slice(&72u32.to_le_bytes());
-        cor[8..12].copy_from_slice(&(0x2000u32 + 72).to_le_bytes());
-        cor[12..16].copy_from_slice(&(md.len() as u32).to_le_bytes());
-        pe.extend_from_slice(&cor);
-        pe.extend_from_slice(&md);
-        pe
+        wrap_pe(&md)
     }
 
     #[test]
@@ -1082,5 +1259,152 @@ pub(crate) mod tests {
         let mut pe = managed_dll("X", 1);
         pe[0x86..0x88].copy_from_slice(&0x8000u16.to_le_bytes());
         assert_eq!(validate_managed_assembly(&pe), bad("Invalid number of sections declared in PE header."));
+    }
+
+    /// A PE32 DLL with one section holding a CLI header and `md`.
+    pub(crate) fn wrap_pe(md: &[u8]) -> Vec<u8> {
+        // PE: headers at 0..0x200, one section at RVA 0x2000 / file 0x200.
+        let mut pe = vec![0u8; 0x200];
+        pe[0] = b'M';
+        pe[1] = b'Z';
+        pe[0x3C] = 0x80;
+        pe[0x80..0x84].copy_from_slice(b"PE\0\0");
+        let coff = 0x84;
+        pe[coff..coff + 2].copy_from_slice(&0x14Cu16.to_le_bytes());
+        pe[coff + 2..coff + 4].copy_from_slice(&1u16.to_le_bytes());
+        pe[coff + 16..coff + 18].copy_from_slice(&224u16.to_le_bytes());
+        let opt = coff + 20;
+        pe[opt..opt + 2].copy_from_slice(&0x10Bu16.to_le_bytes());
+        pe[opt + 92..opt + 96].copy_from_slice(&16u32.to_le_bytes());
+        let cli_dir = opt + 96 + 14 * 8;
+        pe[cli_dir..cli_dir + 4].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[cli_dir + 4..cli_dir + 8].copy_from_slice(&72u32.to_le_bytes());
+        let sec = opt + 224;
+        let raw_size = 72 + md.len() as u32;
+        pe[sec..sec + 8].copy_from_slice(b".text\0\0\0");
+        pe[sec + 8..sec + 12].copy_from_slice(&raw_size.to_le_bytes());
+        pe[sec + 12..sec + 16].copy_from_slice(&0x2000u32.to_le_bytes());
+        pe[sec + 16..sec + 20].copy_from_slice(&raw_size.to_le_bytes());
+        pe[sec + 20..sec + 24].copy_from_slice(&0x200u32.to_le_bytes());
+        // CLI header at file 0x200.
+        let mut cor = vec![0u8; 72];
+        cor[0..4].copy_from_slice(&72u32.to_le_bytes());
+        cor[8..12].copy_from_slice(&(0x2000u32 + 72).to_le_bytes());
+        cor[12..16].copy_from_slice(&(md.len() as u32).to_le_bytes());
+        pe.extend_from_slice(&cor);
+        pe.extend_from_slice(md);
+        pe
+    }
+
+    /// An assembly "E" with the top-level type `Doorstop.Entrypoint` owning
+    /// `methods` as (name, flags, signature blob).
+    pub(crate) fn entry_dll(methods: &[(&str, u16, &[u8])]) -> Vec<u8> {
+        let mut strings = vec![0u8];
+        let mut add = |s: &str, strings: &mut Vec<u8>| {
+            let at = strings.len() as u16;
+            strings.extend_from_slice(s.as_bytes());
+            strings.push(0);
+            at
+        };
+        let (module, e, ns, ty) = (add("m.dll", &mut strings), add("E", &mut strings), add("Doorstop", &mut strings), add("Entrypoint", &mut strings));
+        let modname = add("<Module>", &mut strings);
+        let names: Vec<u16> = methods.iter().map(|m| add(m.0, &mut strings)).collect();
+        while strings.len() % 4 != 0 {
+            strings.push(0);
+        }
+        let mut blob = vec![0u8];
+        let sigs: Vec<u16> = methods
+            .iter()
+            .map(|m| {
+                let at = blob.len() as u16;
+                blob.push(m.2.len() as u8);
+                blob.extend_from_slice(m.2);
+                at
+            })
+            .collect();
+        while blob.len() % 4 != 0 {
+            blob.push(0);
+        }
+        let mut t = Vec::new();
+        t.extend_from_slice(&0u32.to_le_bytes());
+        t.extend_from_slice(&[2, 0, 0, 1]);
+        let present: u64 = 1 | (1 << 2) | (1 << 6) | (1 << 0x20);
+        t.extend_from_slice(&present.to_le_bytes());
+        t.extend_from_slice(&0u64.to_le_bytes());
+        for n in [1u32, 2, methods.len() as u32, 1] {
+            t.extend_from_slice(&n.to_le_bytes());
+        }
+        // Module: Generation, Name, Mvid, EncId, EncBaseId.
+        t.extend_from_slice(&[0, 0]);
+        t.extend_from_slice(&module.to_le_bytes());
+        t.extend_from_slice(&[0; 6]);
+        // TypeDef: Flags, Name, Namespace, Extends, FieldList, MethodList.
+        for (name, namespace) in [(modname, 0u16), (ty, ns)] {
+            t.extend_from_slice(&0u32.to_le_bytes());
+            t.extend_from_slice(&name.to_le_bytes());
+            t.extend_from_slice(&namespace.to_le_bytes());
+            t.extend_from_slice(&[0, 0, 1, 0, 1, 0]);
+        }
+        // MethodDef: RVA, ImplFlags, Flags, Name, Signature, ParamList.
+        for (i, m) in methods.iter().enumerate() {
+            t.extend_from_slice(&[0, 0, 0, 0, 0, 0]);
+            t.extend_from_slice(&m.1.to_le_bytes());
+            t.extend_from_slice(&names[i].to_le_bytes());
+            t.extend_from_slice(&sigs[i].to_le_bytes());
+            t.extend_from_slice(&[1, 0]);
+        }
+        // Assembly: HashAlgId, version, Flags, PublicKey, Name, Culture.
+        t.extend_from_slice(&[0; 4 + 8 + 4 + 2]);
+        t.extend_from_slice(&e.to_le_bytes());
+        t.extend_from_slice(&[0, 0]);
+        while t.len() % 4 != 0 {
+            t.push(0);
+        }
+        let version = b"v4.0.30319\0\0";
+        let mut md = Vec::new();
+        md.extend_from_slice(&0x424A_5342u32.to_le_bytes());
+        md.extend_from_slice(&[1, 0, 1, 0, 0, 0, 0, 0]);
+        md.extend_from_slice(&(version.len() as u32).to_le_bytes());
+        md.extend_from_slice(version);
+        md.extend_from_slice(&[0, 0, 3, 0]);
+        let headers_len = 12 + 20 + 16; // "#~", "#Strings", "#Blob"
+        let tables_off = md.len() + headers_len;
+        let strings_off = tables_off + t.len();
+        let blob_off = strings_off + strings.len();
+        for (off, len, name) in [
+            (tables_off, t.len(), &b"#~\0\0"[..]),
+            (strings_off, strings.len(), &b"#Strings\0\0\0\0"[..]),
+            (blob_off, blob.len(), &b"#Blob\0\0\0"[..]),
+        ] {
+            md.extend_from_slice(&(off as u32).to_le_bytes());
+            md.extend_from_slice(&(len as u32).to_le_bytes());
+            md.extend_from_slice(name);
+        }
+        md.extend_from_slice(&t);
+        md.extend_from_slice(&strings);
+        md.extend_from_slice(&blob);
+        wrap_pe(&md)
+    }
+
+    #[test]
+    fn entry_methods_follow_get_method() {
+        const STATIC: u16 = 0x0016; // Public | Static
+        let ms = |m: &[(&str, u16, &[u8])]| static_parameterless_methods(&entry_dll(m), "Doorstop", "Entrypoint", "Start").unwrap();
+        let void0: &[u8] = &[0x00, 0x00, 0x01];
+        let found = ms(&[("Start", STATIC, void0)]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].display, "Void Start()");
+        assert!(found[0].register_return && !found[0].generic && !found[0].vararg);
+        assert!(ms(&[("Start", 0x0006, void0)]).is_empty()); // instance
+        assert!(ms(&[("start", STATIC, void0)]).is_empty()); // case
+        assert!(ms(&[("Start", STATIC, &[0x00, 0x01, 0x01, 0x08])]).is_empty()); // Start(int)
+        let guid = ms(&[("Start", STATIC, &[0x00, 0x00, 0x11, 0x04])]);
+        assert!(!guid[0].register_return);
+        let vararg = ms(&[("Start", STATIC, &[0x05, 0x00, 0x01])]);
+        assert!(vararg[0].vararg);
+        let two = ms(&[("Start", STATIC, &[0x10, 0x01, 0x00, 0x08]), ("Start", STATIC, void0)]);
+        assert_eq!(two.len(), 2);
+        assert!(two[0].generic);
+        assert!(two[0].display.starts_with("Int32 Start["));
     }
 }

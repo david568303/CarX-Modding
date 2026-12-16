@@ -228,6 +228,81 @@ pub fn create_delegate_error(hresult: i32, assembly_path: &Path) -> BootError {
     }
 }
 
+/// `COR_E_AMBIGUOUSMATCH`: more than one method has the name.
+pub const COR_E_AMBIGUOUSMATCH: i32 = 0x8000_211D_u32 as i32;
+
+/// What the BepInEx branch does after `coreclr_create_delegate`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EntryOutcome {
+    /// Log "Metadata ready…" and call the delegate.
+    Call,
+    /// Report this exception; nothing else is logged (the C# failed at
+    /// `LoadFrom`, `GetType` or `GetMethod`).
+    Fail(BootError),
+    /// Log "Metadata ready…", then report this exception without calling the
+    /// delegate (the C# failed in or instead of `method.Invoke`).
+    FailAfterReady(BootError),
+}
+
+/// The original's outcome for `Doorstop.Entrypoint.Start`, given
+/// `coreclr_create_delegate`'s result. The runtime binds the first method
+/// named `Start` (an inherited one too, any parameters), while the C# used
+/// `GetMethod("Start", Public | NonPublic | Static, null, Type.EmptyTypes,
+/// null)`: only static methods declared on the type, exact name, no
+/// parameters. So the metadata decides (`clrmeta::static_parameterless_methods`),
+/// once the runtime has shown the assembly and type load:
+///
+/// * none: the bootstrap's `MissingMethodException`;
+/// * two or more (only `Start()` beside `Start<T>()`, or IL overloads):
+///   `AmbiguousMatchException` quoting the first;
+/// * a generic definition: `GetMethod` returns it and `Invoke` throws
+///   `InvalidOperationException` after "Metadata ready…";
+/// * `vararg`: likewise, `NotSupportedException`;
+/// * otherwise the delegate is called. A return type that needs a return
+///   buffer (a value type) cannot be called through the loader's `void()`
+///   pointer; the C# would have run it. Not calling it is the safe choice, and
+///   it is reported as a `NotSupportedException` of the loader's own after
+///   "Metadata ready…" (BepInEx's `Start` returns `void`).
+///
+/// Unreadable metadata keeps the runtime's verdict. Known gap: when the type
+/// has several methods named `Start` but exactly one static parameterless
+/// one, the runtime refuses (`COR_E_AMBIGUOUSMATCH`) where the C# started
+/// BepInEx; the loader has no other way to bind it and reports the
+/// `MissingMethodException`.
+pub fn entry_outcome(hresult: i32, delegate_null: bool, assembly_path: &Path) -> EntryOutcome {
+    let bytes = fs::read(assembly_path).unwrap_or_default();
+    let methods = crate::clrmeta::static_parameterless_methods(&bytes, "Doorstop", "Entrypoint", "Start");
+    let created = hresult == 0 && !delegate_null;
+    let type_found = created || matches!(hresult, 0 | COR_E_MISSINGMETHOD | COR_E_AMBIGUOUSMATCH);
+    if !type_found {
+        return EntryOutcome::Fail(create_delegate_error(hresult, assembly_path));
+    }
+    let missing = || BootError::new("System.MissingMethodException", "BepInEx Doorstop.Entrypoint.Start was not found.");
+    let Some(methods) = methods else {
+        return if created { EntryOutcome::Call } else { EntryOutcome::Fail(create_delegate_error(hresult, assembly_path)) };
+    };
+    match methods.as_slice() {
+        [] => EntryOutcome::Fail(missing()),
+        [first, _, ..] => EntryOutcome::Fail(BootError::new(
+            "System.Reflection.AmbiguousMatchException",
+            format!("Ambiguous match found for 'Doorstop.Entrypoint {}'.", first.display),
+        )),
+        [m] if m.generic => EntryOutcome::FailAfterReady(BootError::new(
+            "System.InvalidOperationException",
+            "Late bound operations cannot be performed on types or methods for which ContainsGenericParameters is true.",
+        )),
+        [m] if m.vararg => {
+            EntryOutcome::FailAfterReady(BootError::new("System.NotSupportedException", "Specified method is not supported."))
+        }
+        [_] if !created => EntryOutcome::Fail(missing()),
+        [m] if !m.register_return => EntryOutcome::FailAfterReady(BootError::new(
+            "System.NotSupportedException",
+            "BepInEx Doorstop.Entrypoint.Start returns a value type, which the native loader cannot call.",
+        )),
+        [_] => EntryOutcome::Call,
+    }
+}
+
 /// The last step of the C# `try` before `method.Invoke`: logs "Metadata
 /// ready; starting the BepInEx preloader." once the BepInEx entry point was
 /// found. A log failure goes to the `catch` ([`report_failure`]) and the
@@ -255,6 +330,41 @@ pub fn host_log(log_path: &Path, timestamp: &str, message: &str) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entry_outcome_follows_get_method() {
+        use crate::clrmeta::tests::entry_dll;
+        let dir = std::env::temp_dir().join(format!("carx-entry-{}", crate::dotnet::new_guid_n()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("BepInEx.Unity.IL2CPP.dll");
+        let mut outcome = |methods: &[(&str, u16, &[u8])], hr: i32, null: bool| {
+            fs::write(&path, entry_dll(methods)).unwrap();
+            entry_outcome(hr, null, &path)
+        };
+        let void0: &[u8] = &[0x00, 0x00, 0x01];
+        assert_eq!(outcome(&[("Start", 0x16, void0)], 0, false), EntryOutcome::Call);
+        let missing = BootError::new("System.MissingMethodException", "BepInEx Doorstop.Entrypoint.Start was not found.");
+        // The runtime binds Start(int); GetMethod does not.
+        assert_eq!(outcome(&[("Start", 0x16, &[0x00, 0x01, 0x01, 0x08])], 0, false), EntryOutcome::Fail(missing.clone()));
+        assert_eq!(outcome(&[("Start", 0x06, void0)], COR_E_MISSINGMETHOD, true), EntryOutcome::Fail(missing));
+        match outcome(&[("Start", 0x16, &[0x10, 0x01, 0x00, 0x01])], COR_E_MISSINGMETHOD, true) {
+            EntryOutcome::FailAfterReady(e) => assert_eq!(e.kind, "System.InvalidOperationException"),
+            other => panic!("{other:?}"),
+        }
+        match outcome(&[("Start", 0x16, &[0x05, 0x00, 0x01])], 0, false) {
+            EntryOutcome::FailAfterReady(e) => assert_eq!(e.message, "Specified method is not supported."),
+            other => panic!("{other:?}"),
+        }
+        match outcome(&[("Start", 0x16, void0), ("Start", 0x16, &[0x10, 0x01, 0x00, 0x01])], COR_E_AMBIGUOUSMATCH, true) {
+            EntryOutcome::Fail(e) => {
+                assert_eq!(e.kind, "System.Reflection.AmbiguousMatchException");
+                assert_eq!(e.message, "Ambiguous match found for 'Doorstop.Entrypoint Void Start()'.");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(outcome(&[("Start", 0x16, &[0x00, 0x00, 0x11, 0x04])], 0, false), EntryOutcome::FailAfterReady(_)));
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn create_delegate_failures_map_to_the_csharp_exceptions() {

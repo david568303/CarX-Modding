@@ -466,13 +466,20 @@ fn il2cpp_doorstop_bootstrap() {
     let assembly_path = assembly_path.to_string_lossy().into_owned();
     win::env_set("DOORSTOP_INVOKE_DLL_PATH", Some(&assembly_path));
     let (result, startup) = create(&c_file_name(&assembly_path, false));
-    if result != 0 || startup.is_null() {
-        let error = managed_boot::create_delegate_error(result, Path::new(&assembly_path));
-        managed_boot::report_failure(&platform, Some(managed_boot::log_path(core_dir)), &error);
-        return;
+    // `GetMethod`'s choice, not the runtime's, decides whether `Start` runs.
+    match managed_boot::entry_outcome(result, startup.is_null(), Path::new(&assembly_path)) {
+        managed_boot::EntryOutcome::Fail(error) => {
+            managed_boot::report_failure(&platform, Some(managed_boot::log_path(core_dir)), &error);
+        }
+        managed_boot::EntryOutcome::FailAfterReady(error) => {
+            if managed_boot::announce_start(&mut platform, core_dir) {
+                managed_boot::report_failure(&platform, Some(managed_boot::log_path(core_dir)), &error);
+            }
+        }
+        managed_boot::EntryOutcome::Call => {
+            if managed_boot::announce_start(&mut platform, core_dir) {
+                invoke(startup);
+            }
+        }
     }
-    if !managed_boot::announce_start(&mut platform, core_dir) {
-        return;
-    }
-    invoke(startup);
 }
