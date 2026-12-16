@@ -24,35 +24,74 @@ runs the metadata bootstrap natively after CoreCLR starts and then calls
 BepInEx's `Doorstop.Entrypoint.Start`, as the C# bootstrap did. Without the
 key the loader behaves as plain UnityDoorstop for any target.
 
-## Verification (pass 3, plus fixes after it)
+## Verification (passes 1-5)
 
-- `cargo test --workspace`: 665 tests, all passing (the `carx-hook` binary
-  needs an antivirus exclusion for `target\`, see `tools/README.md`).
-- Pass-1 rows: 46 MATCH, 6 PARTIAL (log/message text only), 10
-  UNVERIFIABLE-HERE, 0 MISMATCH, 0 MISSING.
-- Differential evidence: config/argv/paths against Win32 (450 + 3,000 + 65
-  cases); runtime metadata path against the original C# with Iced (134 + 166
-  cases, byte-identical outputs, evidence and logs); Unity library
-  preparation (22 scenarios); HTTP against a local server (18); decoder
-  against Capstone: 0 differences on ~3.0M instructions from 7 system DLLs
-  and ~4.8M enumerated/fuzzed encodings.
-- Release DLL: 87 proxy exports + `DllMain` (`xtask verify-loader-dll`).
+- `cargo test --workspace`: about 675 tests, all passing (the `carx-hook`
+  binary may need an antivirus exclusion for `target\`, see `tools/README.md`).
+- Differential evidence against the originals:
+  - config/argv/paths against Win32 (450 + 3,000 + 65 cases);
+  - metadata path against the original C# with Iced (134 + 166 cases);
+  - ZIP/PE/metadata validation messages (529 + 21,000 fuzz cases, 0 differences);
+  - HTTP, including environment-variable proxies, against the original
+    `Download` hosted on BepInEx's own .NET 6.0.7;
+  - decoder against Capstone: 0 differences on ~3.0M instructions and ~4.8M
+    enumerated/fuzzed encodings;
+  - package and source ZIPs byte-identical to .NET 10 `ZipArchive` (zlib-ng
+    2.2.5 port; 719 streams and 2 full archives).
+- Real game (pass 5; copies of the installed CarX build of 2026-12-05,
+  nothing written to the game folder):
+  - the original C discovery (rebuilt with MSVC against the game's
+    `CarX.Capstone.dll`) and the Rust port produce byte-identical results;
+  - the original C# `Bootstrap.Prepare`, on the game's .NET 6.0.7, and the
+    Rust `metadata::prepare` produce byte-identical outputs, cache files,
+    `BepInEx.cfg` and log lines;
+  - Unity library selection offline matches (531/531 archive validations on
+    .NET 6, .NET 8 and Rust).
+- Release DLL: 87 proxy exports + `DllMain`; imports KERNEL32 and SHELL32
+  like the original, plus Rust-std OS built-ins (`ntdll`, `bcryptprimitives`,
+  `api-ms-win-core-synch`) that `UnityPlayer.dll` already loads. No Visual C++
+  runtime (static CRT; `xtask verify-loader-dll` rejects it).
+
+## Current game build
+
+On the CarX build installed on 2026-12-05 the **original** toolchain fails:
+- API-map discovery stops at `il2cpp_method_get_flags`;
+- metadata inference stops at "Unknown section XOR expression at RVA 0xc76989.".
+
+The port fails at the same points with the same messages, so neither starts
+BepInEx on this build. Making it work needs new discovery/decoder logic, which
+is a change to the original algorithms, not part of the port.
 
 ## Known differences (intended or unavoidable)
 
-- Not run inside the game here (no game install): live discovery on CarX
-  binaries, BepInEx start and `test-release` are unverified end to end.
-- An exception thrown by BepInEx's own `Start` is no longer caught by the
-  C# wrapper (BepInEx catches its own startup errors).
-- Entry-point load failures are all logged as `MissingMethodException`;
-  .NET stack traces are absent from the log text.
+- `[Compatibility] metadata_bootstrap=true` (written by `xtask package`)
+  selects the CarX bootstrap; without it the loader is plain UnityDoorstop.
+- BepInEx's own `Start` catches its errors. The original's C# wrapper only
+  mattered if BepInEx could not write its own `preloader_*.log` from that
+  catch: the original then continued without mods, while the port's native
+  call would end the process.
+- `Doorstop.Entrypoint` with several `Start` overloads, a value-type return,
+  or an assembly name that differs from its file name: the port does not start
+  it where the original did (the runtime binds by name only). BepInEx has one
+  `void Start()`.
+- .NET stack traces are absent from failure log lines. The `LoadFrom`
+  stand-in for a corrupt `Iced.dll` gives .NET's message on 126 of 167 fuzzed
+  files.
 - Cache fingerprint "Decoder" hashes the loader's own DLL file, because the
   decoder code moved there from `BepInEx.MetadataBootstrap.dll` (the C# hashed
   its own assembly file). The file name plays no part: one cache rebuild after
   upgrading.
-- Package ZIPs: DEFLATE bytes (hence ZIP SHA-256) differ from .NET's zlib;
-  contents, order and metadata match. Key order of PowerShell-hashtable JSON
-  objects was random in the original; xtask uses the script order.
+- Downloads use Windows WinHTTP instead of .NET's sockets, so the loader stays
+  free of third-party code: WinHTTP never proxies loopback targets, retries a
+  failed TLS handshake once on the wire, and the Windows IE/PAC proxy path is
+  only unit-tested.
+- Package ZIPs match .NET 10 (PowerShell 7.6) byte for byte, not .NET 8
+  (PowerShell 7.4). Key order of PowerShell-hashtable JSON objects was random
+  in the original; xtask uses the script order.
+- Python CLI ports (`xtask discover-api-bindings`, `prepare-api-map`,
+  `infer-native-decoder`, `normalize-metadata`): stdout, files and exit codes
+  byte-identical to the scripts (144 comparisons); where a script dies with an
+  uncaught exception, xtask prints only the traceback's last line.
 - Where the C has undefined behaviour or crashes (NULL `strlen`, empty
   `GetFullPathNameW` result), the port takes the safe path, documented inline.
 
