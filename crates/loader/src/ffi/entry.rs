@@ -77,7 +77,7 @@ fn attach(hinst: *mut c_void) {
     proxy::load(&doorstop_filename);
     clog!("Proxy loaded");
 
-    let mut config = load_config(&working_dir);
+    let mut config = Config::load_process();
     clog::replay_load_config(config.ignore_disabled_env);
     clog!("Config loaded");
     if config.ignore_disabled_env {
@@ -97,21 +97,4 @@ fn attach(hinst: *mut c_void) {
 
     il2cpp::publish(config.clone(), doorstop_path);
     inject::inject(&config);
-}
-
-/// `load_config()`: `doorstop_config.ini` in the current directory, the
-/// command line, and `DOORSTOP_DISABLE`, through `crate::config`.
-///
-/// `DOORSTOP_DISABLE` is read as `getenv` does: any set variable, even an
-/// empty one, counts. The value itself is never used by C, so a set variable
-/// is passed on as a non-empty marker.
-fn load_config(cwd: &str) -> Config {
-    let ini_bytes = if win::file_exists("doorstop_config.ini") {
-        std::fs::read(win::full_path_name("doorstop_config.ini")).ok()
-    } else {
-        None
-    };
-    let args = crate::cmdline::split_args(&win::command_line());
-    let disable = win::env_get("DOORSTOP_DISABLE").map(|_| "TRUE");
-    Config::load_bytes(cwd, ini_bytes.as_deref(), &args, disable)
 }

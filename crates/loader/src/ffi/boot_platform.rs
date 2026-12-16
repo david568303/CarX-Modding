@@ -1,8 +1,10 @@
 //! Windows services for the managed bootstrap port (`managed_boot`,
 //! `unity_libs`): what the C# `Entrypoint.Start` took from .NET.
 //!
-//! * `fetch`: `HttpClient.GetAsync` with a 15 s timeout and the 64 MiB cap,
-//!   through `sysapi::http_get`, with the .NET exception messages.
+//! * `fetch`: `HttpClient.GetAsync` + `ReadAsync` with the 15 s token and the
+//!   64 MiB cap, through `sysapi::http_get`, with the .NET exception messages
+//!   (a timeout before the headers is the `HttpClient.Timeout` text, one
+//!   during the body the token's "The operation was canceled.").
 //! * `log`: `Bootstrap.Log` to `<BepInEx>\metadata-bootstrap.log`.
 //! * `command_line_args`: `Environment.GetCommandLineArgs()`, the process
 //!   command line split by `CommandLineToArgvW`.
@@ -39,6 +41,7 @@ pub fn download_error_message(e: HttpError) -> String {
         HttpError::Timeout => {
             "The request was canceled due to the configured HttpClient.Timeout of 15 seconds elapsing.".to_string()
         }
+        HttpError::Canceled => "The operation was canceled.".to_string(),
         HttpError::Transport(m) => m,
     }
 }
@@ -101,6 +104,7 @@ mod tests {
             download_error_message(HttpError::Timeout),
             "The request was canceled due to the configured HttpClient.Timeout of 15 seconds elapsing."
         );
+        assert_eq!(download_error_message(HttpError::Canceled), "The operation was canceled.");
         assert_eq!(download_error_message(HttpError::Transport("x".into())), "x");
     }
 

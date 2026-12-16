@@ -192,7 +192,8 @@ fn run(
     // assembly path so its normal path discovery remains authoritative.
     let assembly_path = context.core_directory.join("BepInEx.Unity.IL2CPP.dll");
     if !fs::metadata(&assembly_path).map(|m| m.is_file()).unwrap_or(false) {
-        return Err(BootError::new("System.IO.FileNotFoundException", "The BepInEx IL2CPP preloader is missing."));
+        return Err(BootError::new("System.IO.FileNotFoundException", "The BepInEx IL2CPP preloader is missing.")
+            .with_file_name(assembly_path.to_string_lossy()));
     }
     Ok(assembly_path)
 }
