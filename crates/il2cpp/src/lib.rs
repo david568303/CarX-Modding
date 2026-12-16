@@ -18,6 +18,7 @@ pub mod native;
 pub mod native_decoder;
 pub mod net;
 pub mod netjson;
+pub mod fixtures;
 pub mod normalizer;
 pub mod sha256;
 pub mod unity;

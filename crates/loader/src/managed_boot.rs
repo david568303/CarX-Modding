@@ -115,20 +115,6 @@ pub fn append_log(path: &Path, timestamp: &str, message: &str) -> io::Result<()>
     f.write_all(format!("[{timestamp}] {message}\r\n").as_bytes())
 }
 
-/// The metadata steps' log lines, in the order `Bootstrap.Prepare` writes them.
-fn metadata_log_lines(prepared: metadata::Prepared) -> [&'static str; 2] {
-    match prepared {
-        metadata::Prepared::Cached => [
-            "Validated the metadata cache against all input and output SHA-256 fingerprints.",
-            "Configured IL2CPP.GlobalMetadataPath for the validated cache.",
-        ],
-        metadata::Prepared::Published => [
-            "Published a validated metadata cache and its input/output fingerprints.",
-            "Configured IL2CPP.GlobalMetadataPath for the validated cache.",
-        ],
-    }
-}
-
 /// The steps of `Entrypoint.Start` up to loading BepInEx. Returns the path of
 /// `BepInEx.Unity.IL2CPP.dll`, after logging "Metadata ready; starting the
 /// BepInEx preloader."; the caller sets `DOORSTOP_INVOKE_DLL_PATH` to it and
@@ -182,11 +168,7 @@ fn run(
 
     unity_libs::prepare(platform, &context.bepinex_root, &context.metadata.config, &log_path, version)?;
     log(platform, &log_path, "Preparing metadata before BepInEx startup.")?;
-    let prepared = metadata::prepare(&context.metadata)
-        .map_err(|m| BootError::new("System.IO.InvalidDataException", m))?;
-    for line in metadata_log_lines(prepared) {
-        log(platform, &log_path, line)?;
-    }
+    metadata::prepare_logged(&context.metadata, &product, &mut |line| log(platform, &log_path, line))?;
 
     // BepInEx reads these variables inside its own Start(). Use its real
     // assembly path so its normal path discovery remains authoritative.
