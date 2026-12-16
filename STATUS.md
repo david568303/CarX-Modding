@@ -5,7 +5,7 @@ for behaviour: the CarX-Modding checkout beside this folder (C UnityDoorstop
 fork in `src/Doorstop`, C# `src/MetadataBootstrap`, Python reference tools,
 PowerShell `tools/`). No third-party crates: std and Windows system DLLs only.
 
-The full verification record is `.work/parity-report.md` (pass 1, 2a, 3;
+The full verification record is `.work/parity-report.md` (passes 1-7;
 untracked).
 
 ## What replaces what
@@ -14,7 +14,7 @@ untracked).
 |---|---|
 | UnityDoorstop C loader (`winhttp.dll`) | `crates/loader` (cdylib, shipped as `winhttp.dll`; the name only makes the game load it, its exports forward to the system DLL) |
 | C# `BepInEx.MetadataBootstrap.dll` | a generated managed shim of the same name (`xtask/src/shim.rs`, 10.5 KB, emitted by our own Rust code, with the original's version resource and assembly attributes) for the managed steps of `Entrypoint.Start`, plus native code inside the loader (`managed_boot`, `unity_libs`, `metadata`) for `FromEnvironment` through `Bootstrap.Prepare` |
-| `CarX.Capstone.dll` (Capstone 5.0.9) | `crates/disasm` (`capstone.rs` view over the in-house decoder) â€” no longer shipped |
+| `CarX.Capstone.dll` (Capstone 5.0.9) | `crates/disasm` (`capstone.rs` view over the in-house decoder) — no longer shipped |
 | Iced (C# metadata decoding) | `crates/il2cpp` native decoder port over `crates/disasm` |
 | PowerShell `tools/*.ps1`, Python CLIs | `xtask` subcommands |
 
@@ -61,20 +61,32 @@ hosts CoreCLR with a fake bootstrap API (see `xtask/src/shim_host.rs`);
 `.work/verify-d/shim_drive.py` runs the original DLL and the shim on the same
 fixtures and compares logs, stdout, stderr and exit codes. On .NET 6.0.7, 10
 BepInEx scenarios (start, `Start` throwing, `Start(int)`+`Start()`, `int Start()`,
-assembly name â‰  file name, missing type, missing method, missing dependency,
+assembly name ≠ file name, missing type, missing method, missing dependency,
 corrupt DLL, missing DLL) are byte-identical including stack frames, and 5
 corrupt `Iced.dll` files give the original's failure entry byte for byte.
 
-## Verification (passes 1-5)
+## Verification (passes 1-7)
 
-- `cargo test --workspace`: about 675 tests, all passing (the `carx-hook`
+- End to end (passes 6-7): the real release loader + generated shim against
+  the original C `winhttp.dll` + C# `BepInEx.MetadataBootstrap.dll`, both
+  booting a copy of the game's .NET 6.0.7 from a fake game (Rust test host,
+  fake `GameAssembly`, fake BepInEx that reports its start state). Identical
+  on 46 startup scenarios (logs including stack frames, standard error,
+  cache/config/unity-libs files, exit and survival), 6 IO-failure cases,
+  12 proxy/download failures (including what the proxy received), 18 Unity
+  library/config edge cases, the start state BepInEx sees (DOORSTOP_*
+  variables, AppContext, culture, Console, loaded assemblies in order), the
+  shim's FileVersionInfo and assembly attributes, upgrade/downgrade, and an
+  original install with only `winhttp.dll` swapped. Startup time: cache hit
+  about 0.35 s on both.
+- `cargo test --workspace`: 680 tests, all passing (the `carx-hook`
   binary may need an antivirus exclusion for `target\`, see `tools/README.md`).
 - Differential evidence against the originals:
   - config/argv/paths against Win32 (450 + 3,000 + 65 cases);
   - metadata path against the original C# with Iced (134 + 166 cases);
   - ZIP/PE/metadata validation messages (529 + 21,000 fuzz cases, 0 differences);
-  - HTTP, including environment-variable proxies, against the original
-    `Download` hosted on BepInEx's own .NET 6.0.7;
+  - HTTP: downloads now run the original `Download` IL on .NET's own
+    `HttpClient` inside the shim;
   - decoder against Capstone: 0 differences on ~3.0M instructions and ~4.8M
     enumerated/fuzzed encodings;
   - package and source ZIPs byte-identical to .NET 10 `ZipArchive` (zlib-ng
@@ -145,6 +157,9 @@ is a change to the original algorithms, not part of the port.
   the shim (identical by construction, including IE/PAC proxies and proxy
   authentication). Without the shim's downloader a download fails with a
   `DownloadError` naming it; the loader has no network code of its own.
+- `CarX.Capstone.dll` is not shipped (the decoder is native); unpacking the
+  package over an original install leaves the old file in `BepInEx\core`,
+  where nothing loads it.
 - Package ZIPs match .NET 10 (PowerShell 7.6) byte for byte, not .NET 8
   (PowerShell 7.4). Key order of PowerShell-hashtable JSON objects was random
   in the original; xtask uses the script order.
