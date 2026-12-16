@@ -116,10 +116,10 @@ pub fn append_log(path: &Path, timestamp: &str, message: &str) -> io::Result<()>
 }
 
 /// The steps of `Entrypoint.Start` up to loading BepInEx. Returns the path of
-/// `BepInEx.Unity.IL2CPP.dll`, after logging "Metadata ready; starting the
-/// BepInEx preloader."; the caller sets `DOORSTOP_INVOKE_DLL_PATH` to it and
-/// runs its `Doorstop.Entrypoint.Start`. Any failure is logged (and written
-/// to standard error) as the C# `catch` does, and `None` is returned.
+/// `BepInEx.Unity.IL2CPP.dll`; the caller sets `DOORSTOP_INVOKE_DLL_PATH` to
+/// it, finds its `Doorstop.Entrypoint.Start`, calls [`announce_start`] and
+/// runs it, in the C# order. Any failure is logged (and written to standard
+/// error) as the C# `catch` does, and `None` is returned.
 pub fn prepare(platform: &mut dyn Platform, core_directory: &Path, decoder: &Path) -> Option<PathBuf> {
     let mut log_path: Option<PathBuf> = None;
     match run(platform, core_directory, decoder, &mut log_path) {
@@ -174,10 +174,31 @@ fn run(
     // assembly path so its normal path discovery remains authoritative.
     let assembly_path = context.core_directory.join("BepInEx.Unity.IL2CPP.dll");
     if !fs::metadata(&assembly_path).map(|m| m.is_file()).unwrap_or(false) {
-        return Err(BootError::new("System.IO.FileNotFoundException", "The BepInEx IL2CPP preloader is missing."));
+        return Err(BootError::new("System.IO.FileNotFoundException", "The BepInEx IL2CPP preloader is missing.")
+            .with_file_name(assembly_path.to_string_lossy()));
     }
-    log(platform, &log_path, "Metadata ready; starting the BepInEx preloader.")?;
     Ok(assembly_path)
+}
+
+/// `Path.Combine(context.BepInExRoot, "metadata-bootstrap.log")` for a core
+/// directory: the log next to `BepInEx/core`.
+pub fn log_path(core_directory: &Path) -> PathBuf {
+    core_directory.parent().map(Path::to_path_buf).unwrap_or_default().join("metadata-bootstrap.log")
+}
+
+/// The last step of the C# `try` before `method.Invoke`: logs "Metadata
+/// ready; starting the BepInEx preloader." once the BepInEx entry point was
+/// found. A log failure goes to the `catch` ([`report_failure`]) and the
+/// preloader is not started (returns `false`).
+pub fn announce_start(platform: &mut dyn Platform, core_directory: &Path) -> bool {
+    let path = log_path(core_directory);
+    match log(platform, &path, "Metadata ready; starting the BepInEx preloader.") {
+        Ok(()) => true,
+        Err(error) => {
+            report_failure(platform, Some(path), &error);
+            false
+        }
+    }
 }
 
 fn log(platform: &mut dyn Platform, log_path: &Path, message: &str) -> Result<(), BootError> {
