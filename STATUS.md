@@ -12,7 +12,7 @@ untracked).
 
 | Original | Rust |
 |---|---|
-| UnityDoorstop C loader (`winhttp.dll`) | `crates/loader` (cdylib, shipped as `winhttp.dll`) |
+| UnityDoorstop C loader (`winhttp.dll`) | `crates/loader` (cdylib, shipped as `winhttp.dll`; the name only makes the game load it, its exports forward to the system DLL) |
 | C# `BepInEx.MetadataBootstrap.dll` | native code inside the loader (`managed_boot`, `unity_libs`, `metadata`) — no longer shipped |
 | `CarX.Capstone.dll` (Capstone 5.0.9) | `crates/disasm` (`capstone.rs` view over the in-house decoder) — no longer shipped |
 | Iced (C# metadata decoding) | `crates/il2cpp` native decoder port over `crates/disasm` |
@@ -44,8 +44,10 @@ calls BepInEx's `Doorstop.Entrypoint.Start`, as the C# bootstrap did.
   C# wrapper (BepInEx catches its own startup errors).
 - Entry-point load failures are all logged as `MissingMethodException`;
   .NET stack traces are absent from the log text.
-- Cache fingerprint "Decoder" is `winhttp.dll` (was the C# DLL): one cache
-  rebuild after upgrading.
+- Cache fingerprint "Decoder" hashes the loader's own DLL file, because the
+  decoder code moved there from `BepInEx.MetadataBootstrap.dll` (the C# hashed
+  its own assembly file). The file name plays no part: one cache rebuild after
+  upgrading.
 - Package ZIPs: DEFLATE bytes (hence ZIP SHA-256) differ from .NET's zlib;
   contents, order and metadata match. Key order of PowerShell-hashtable JSON
   objects was random in the original; xtask uses the script order.
