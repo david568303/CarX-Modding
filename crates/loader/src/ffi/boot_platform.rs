@@ -38,6 +38,9 @@ pub fn download_error_message(e: HttpError) -> String {
     match e {
         HttpError::Status(code, reason) => format!("Response status code does not indicate success: {code} ({reason})."),
         HttpError::TooLarge => "Unity library archive exceeds the download limit.".to_string(),
+        // Measured on .NET 6.0.7 with the original Download: a stall in the TCP
+        // connect, the proxy CONNECT or the TLS handshake.
+        HttpError::ConnectTimeout => "A task was canceled.".to_string(),
         HttpError::Timeout => {
             // The per-download token and HttpClient.Timeout are both 15 s; .NET
             // reports the token's cancellation.
@@ -107,6 +110,7 @@ mod tests {
             "The operation was canceled."
         );
         assert_eq!(download_error_message(HttpError::Canceled), "The operation was canceled.");
+        assert_eq!(download_error_message(HttpError::ConnectTimeout), "A task was canceled.");
         assert_eq!(download_error_message(HttpError::Transport("x".into())), "x");
     }
 
