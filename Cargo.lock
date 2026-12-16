@@ -46,4 +46,5 @@ dependencies = [
  "carx-disasm",
  "carx-il2cpp",
  "carx-inflate",
+ "carx-loader",
 ]

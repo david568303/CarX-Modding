@@ -41,12 +41,6 @@ pub struct Config {
     pub mono_debug_address: Option<String>,
     pub clr_runtime_coreclr_path: Option<String>,
     pub clr_corlib_dir: Option<String>,
-    /// `[Compatibility] metadata_bootstrap` (not in UnityDoorstop): set only by
-    /// the CarX package. It stands for the original package's target,
-    /// `BepInEx.MetadataBootstrap.dll`, whose work the loader now does
-    /// natively before starting `BepInEx.Unity.IL2CPP.dll`. Off: plain
-    /// Doorstop behaviour for every target.
-    pub metadata_bootstrap: bool,
 }
 
 /// Where the INI values come from.
@@ -239,7 +233,6 @@ impl Config {
         load_path("Il2Cpp", "coreclr_path", None, &mut self.clr_runtime_coreclr_path);
         load_path("Il2Cpp", "corlib_dir", None, &mut self.clr_corlib_dir);
 
-        load_bool("Compatibility", "metadata_bootstrap", "false", &mut self.metadata_bootstrap);
     }
 
     /// Applies `--doorstop-*` arguments (`init_cmd_args`). Path values resolve
@@ -316,13 +309,14 @@ impl Config {
 #[cfg(test)]
 mod tests {
     #[test]
-    fn metadata_bootstrap_key_defaults_off() {
-        let mut c = Config::default();
-        c.apply_ini("[Compatibility]\r\nauto_refresh=true\r\nmetadata_bootstrap=true\r\n", "C:\\Game");
-        assert!(c.metadata_bootstrap);
-        let mut c = Config::default();
-        c.apply_ini("[Compatibility]\r\nauto_refresh=true\r\n", "C:\\Game");
-        assert!(!c.metadata_bootstrap);
+    fn unknown_compatibility_keys_are_ignored() {
+        // An old package's `metadata_bootstrap=true` changes nothing, as C
+        // ignores keys it does not know.
+        let mut a = Config::default();
+        a.apply_ini("[Compatibility]\r\nauto_refresh=true\r\nmetadata_bootstrap=true\r\n", "C:\\Game");
+        let mut b = Config::default();
+        b.apply_ini("[Compatibility]\r\nauto_refresh=true\r\n", "C:\\Game");
+        assert_eq!(a, b);
     }
 
     use super::*;

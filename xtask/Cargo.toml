@@ -11,6 +11,9 @@ carx-il2cpp = { path = "../crates/il2cpp" }
 carx-disasm = { path = "../crates/disasm" }
 carx-inflate = { path = "../crates/inflate" }
 
+[dev-dependencies]
+carx-loader = { path = "../crates/loader" }
+
 [[bin]]
 name = "xtask"
 path = "src/main.rs"

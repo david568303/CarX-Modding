@@ -109,9 +109,18 @@ pub fn paths_for(
 /// `Bootstrap.Prepare(context, logPath)` with the real decoder.
 /// `product_version` is `FileVersionInfo.GetVersionInfo(UnityPlayer.dll).ProductVersion`
 /// (`""` for none), which `MetadataNormalizer.GetSchema` reads.
-pub fn prepare(paths: &Paths, product_version: &str, log: &mut Log<'_>) -> Result<Prepared, BootError> {
-    prepare_with(paths, log, &mut |p, temporary, log| run_decoder(p, product_version, temporary, log))
+pub fn prepare(
+    paths: &Paths,
+    product_version: &str,
+    load_from: Option<&LoadFrom<'_>>,
+    log: &mut Log<'_>,
+) -> Result<Prepared, BootError> {
+    prepare_with(paths, log, &mut |p, temporary, log| run_decoder(p, product_version, load_from, temporary, log))
 }
+
+/// `Assembly.LoadFrom(path)` run by managed code (the generated
+/// `BepInEx.MetadataBootstrap.dll`), with the exception it threw.
+pub type LoadFrom<'a> = dyn Fn(&Path) -> Result<(), BootError> + 'a;
 
 // ---------------------------------------------------------------------------
 // .NET file semantics
@@ -417,14 +426,25 @@ fn configure_metadata_path(paths: &Paths) -> Result<(), BootError> {
 // RunDecoder / MetadataNormalizer.Decode
 // ---------------------------------------------------------------------------
 
-/// `Bootstrap.RunDecoder`: loads the adjacent Iced assembly (here: the
-/// acceptance check `Assembly.LoadFrom` applies, with its
-/// `BadImageFormatException` texts, see `clrmeta::load_from_check`), then
-/// `MetadataNormalizer.Decode`.
-pub fn run_decoder(paths: &Paths, product_version: &str, temporary: &Path, log: &mut Log<'_>) -> Result<(), BootError> {
-    let iced = read(&paths.disassembler)?;
-    if let Err(e) = crate::clrmeta::load_from_check(&iced) {
-        return Err(BootError::new("System.BadImageFormatException", e.message(&paths.disassembler.display().to_string())));
+/// `Bootstrap.RunDecoder`: `Assembly.LoadFrom` of the adjacent Iced
+/// assembly, then `MetadataNormalizer.Decode`. The load is the real one when
+/// the managed shim supplies it (`load_from`); without it (unit tests) the
+/// acceptance check `clrmeta::load_from_check` stands in.
+pub fn run_decoder(
+    paths: &Paths,
+    product_version: &str,
+    load_from: Option<&LoadFrom<'_>>,
+    temporary: &Path,
+    log: &mut Log<'_>,
+) -> Result<(), BootError> {
+    match load_from {
+        Some(load) => load(&paths.disassembler)?,
+        None => {
+            let iced = read(&paths.disassembler)?;
+            if let Err(e) = crate::clrmeta::load_from_check(&iced) {
+                return Err(BootError::new("System.BadImageFormatException", e.message(&paths.disassembler.display().to_string())));
+            }
+        }
     }
     decode(paths, product_version, temporary, log)
 }

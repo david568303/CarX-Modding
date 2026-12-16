@@ -6,7 +6,8 @@
 //!   `/DVERBOSE=1`) and stages it as `.work/build/doorstop-x64/winhttp.dll`
 //!   with `.doorstop_version` and `build-result.json`, as build-msvc.ps1 did.
 //! * `build` runs prepare-bepinex and build-doorstop. The C#
-//!   MetadataBootstrap build is gone: the loader does that step natively.
+//!   MetadataBootstrap build is gone: `package` writes the generated shim
+//!   (`shim.rs`) in its place.
 //! * build-capstone.ps1 has no port: `CarX.Capstone.dll` was only the C
 //!   loader's x86 decoder; the Rust loader uses `carx-disasm`.
 //! * `build-dobby` and `build-il2cpp-common` drive the installed MSVC/CMake

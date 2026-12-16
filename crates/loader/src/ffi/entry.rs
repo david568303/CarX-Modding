@@ -90,14 +90,7 @@ fn attach(hinst: *mut c_void) {
         hooks::redirect_output_log(&app_dir);
     }
 
-    // With `metadata_bootstrap` (the CarX package only): the original package
-    // targeted `BepInEx.MetadataBootstrap.dll`, which the loader now replaces,
-    // so this check passed there and a missing `BepInEx.Unity.IL2CPP.dll` was
-    // reported later by the bootstrap ("The BepInEx IL2CPP preloader is
-    // missing." in metadata-bootstrap.log). Without it, the C check as is.
-    let bootstrap = il2cpp::metadata_bootstrap_target(&config);
-    let target_present = |t: &str| win::file_exists(t) || bootstrap;
-    if !config.target_assembly.as_deref().is_some_and(target_present) {
+    if !config.target_assembly.as_deref().is_some_and(win::file_exists) {
         clog!("Could not find target assembly!");
         config.enabled = false;
     }

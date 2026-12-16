@@ -13,16 +13,34 @@ untracked).
 | Original | Rust |
 |---|---|
 | UnityDoorstop C loader (`winhttp.dll`) | `crates/loader` (cdylib, shipped as `winhttp.dll`; the name only makes the game load it, its exports forward to the system DLL) |
-| C# `BepInEx.MetadataBootstrap.dll` | native code inside the loader (`managed_boot`, `unity_libs`, `metadata`) — no longer shipped |
+| C# `BepInEx.MetadataBootstrap.dll` | a generated managed shim of the same name (`xtask/src/shim.rs`, 5.5 KB, emitted by our own Rust code) for the managed steps of `Entrypoint.Start`, plus native code inside the loader (`managed_boot`, `unity_libs`, `metadata`) for `FromEnvironment` through `Bootstrap.Prepare` |
 | `CarX.Capstone.dll` (Capstone 5.0.9) | `crates/disasm` (`capstone.rs` view over the in-house decoder) — no longer shipped |
 | Iced (C# metadata decoding) | `crates/il2cpp` native decoder port over `crates/disasm` |
 | PowerShell `tools/*.ps1`, Python CLIs | `xtask` subcommands |
 
-The package's `doorstop_config.ini` targets `BepInEx\core\BepInEx.Unity.IL2CPP.dll`
-and sets `[Compatibility] metadata_bootstrap=true`; with that key the loader
-runs the metadata bootstrap natively after CoreCLR starts and then calls
-BepInEx's `Doorstop.Entrypoint.Start`, as the C# bootstrap did. Without the
-key the loader behaves as plain UnityDoorstop for any target.
+The package's `doorstop_config.ini` is package.ps1's, byte for byte: it targets
+`BepInEx\core\BepInEx.MetadataBootstrap.dll`. The loader is plain
+UnityDoorstop for every target (the C flow); its one addition is the CoreCLR
+property `CARX_BOOTSTRAP_API`, the address of its bootstrap function. The
+generated `BepInEx.MetadataBootstrap.dll` has the original's `Doorstop.Entrypoint.Start`
+and `BepInEx.MetadataBootstrap.Bootstrap.Log` (same names, parameters and
+catch), calls that function for `BootstrapContext.FromEnvironment` through
+`Bootstrap.Prepare` (which logs its own failures), and then does
+`Assembly.LoadFrom`, `GetType`, `GetMethod` and `Invoke` of BepInEx in
+managed code inside the original's `try`/`catch`. The Iced
+`Assembly.LoadFrom` of `Bootstrap.RunDecoder` is also real managed code (an
+`[UnmanagedCallersOnly]` callback the shim passes to the loader).
+
+Runtime test (not part of `cargo test`; needs a copy of the game's `dotnet`
+and `BepInEx\core`): `cargo run -p xtask -- shim-host --dotnet <copy>\dotnet
+--target-dir <fixture>\BepInEx\core --assembly BepInEx.MetadataBootstrap`
+hosts CoreCLR with a fake bootstrap API (see `xtask/src/shim_host.rs`);
+`.work/verify-d/shim_drive.py` runs the original DLL and the shim on the same
+fixtures and compares logs, stdout, stderr and exit codes. On .NET 6.0.7, 10
+BepInEx scenarios (start, `Start` throwing, `Start(int)`+`Start()`, `int Start()`,
+assembly name ≠ file name, missing type, missing method, missing dependency,
+corrupt DLL, missing DLL) are byte-identical including stack frames, and 5
+corrupt `Iced.dll` files give the original's failure entry byte for byte.
 
 ## Verification (passes 1-5)
 
@@ -64,19 +82,17 @@ is a change to the original algorithms, not part of the port.
 
 ## Known differences (intended or unavoidable)
 
-- `[Compatibility] metadata_bootstrap=true` (written by `xtask package`)
-  selects the CarX bootstrap; without it the loader is plain UnityDoorstop.
-- BepInEx's own `Start` catches its errors. The original's C# wrapper only
-  mattered if BepInEx could not write its own `preloader_*.log` from that
-  catch: the original then continued without mods, while the port's native
-  call would end the process.
-- `Doorstop.Entrypoint` with several `Start` overloads, a value-type return,
-  or an assembly name that differs from its file name: the port does not start
-  it where the original did (the runtime binds by name only). BepInEx has one
-  `void Start()`.
-- .NET stack traces are absent from failure log lines. The `LoadFrom`
-  stand-in for a corrupt `Iced.dll` gives .NET's message on 126 of 167 fuzzed
-  files.
+- `coreclr_initialize` gets a second property, `CARX_BOOTSTRAP_API`, next to
+  UnityDoorstop's `APP_PATHS`. An old `[Compatibility] metadata_bootstrap`
+  key is ignored, as C ignores unknown keys.
+- Failures in the natively ported steps (`FromEnvironment` through
+  `Bootstrap.Prepare`) are logged without the original's .NET stack frames;
+  the exception type, message, `File name` and inner exception are the
+  original's. A failed Iced `Assembly.LoadFrom` is the exception: its frames
+  come from the real managed call plus the original's fixed
+  `RunDecoder`/`Prepare`/`Start` frames, byte-identical.
+- The generated `BepInEx.MetadataBootstrap.dll` contains only the members
+  above (no version resource, no other types); nothing reads them.
 - Cache fingerprint "Decoder" hashes the loader's own DLL file, because the
   decoder code moved there from `BepInEx.MetadataBootstrap.dll` (the C# hashed
   its own assembly file). The file name plays no part: one cache rebuild after

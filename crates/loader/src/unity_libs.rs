@@ -68,15 +68,23 @@ pub struct BootError {
     pub file_name: Option<String>,
     /// `Exception.InnerException`.
     pub inner: Option<Box<BootError>>,
+    /// `Exception.StackTrace` (managed failures only; native code has none).
+    pub stack_trace: Option<String>,
 }
 
 impl BootError {
     pub fn new(kind: &'static str, message: impl Into<String>) -> Self {
-        BootError { kind, message: message.into(), file_name: None, inner: None }
+        BootError { kind, message: message.into(), file_name: None, inner: None, stack_trace: None }
     }
 
     pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
         self.file_name = Some(file_name.into());
+        self
+    }
+
+    /// `Exception.StackTrace`, when the failure came from managed code.
+    pub fn with_stack_trace(mut self, trace: impl Into<String>) -> Self {
+        self.stack_trace = Some(trace.into());
         self
     }
 
@@ -97,6 +105,9 @@ impl core::fmt::Display for BootError {
         }
         if let Some(inner) = &self.inner {
             write!(f, "\r\n ---> {inner}\r\n   --- End of inner exception stack trace ---")?;
+        }
+        if let Some(trace) = &self.stack_trace {
+            write!(f, "\r\n{trace}")?;
         }
         Ok(())
     }

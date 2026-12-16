@@ -5,9 +5,12 @@
 //! The original is a .NET assembly that Doorstop runs as its target; it
 //! prepares the Unity base libraries and the metadata, then loads
 //! `BepInEx.Unity.IL2CPP.dll` and calls its `Doorstop.Entrypoint.Start`. The
-//! Rust loader does the preparation natively, before it asks CoreCLR for the
-//! BepInEx entry point: [`prepare`] returns the BepInEx assembly path to
-//! start, or `None` after logging why the plugin loader must not start. The
+//! package now ships a generated `BepInEx.MetadataBootstrap.dll`
+//! (`xtask/src/shim.rs`) as the Doorstop target: its `Start` calls the
+//! loader's bootstrap API (`ffi::il2cpp::bootstrap_api`), which runs
+//! [`prepare`] natively, then loads and starts BepInEx in managed code inside
+//! the original's `try`/`catch`. [`prepare`] returns the log and BepInEx
+//! paths, or `None` after logging why the plugin loader must not start. The
 //! log file, its line format and every message are the original's.
 //!
 //! No `unsafe`; the platform services come in through [`Platform`].
@@ -33,6 +36,10 @@ pub trait Platform: Host {
     fn current_dir(&self) -> PathBuf;
     /// Writes one line to standard error (`Console.Error.WriteLine`).
     fn stderr_line(&self, line: &str);
+    /// `Assembly.LoadFrom` done by the managed shim, when it supplied one.
+    fn assembly_loader(&self) -> Option<Box<metadata::LoadFrom<'static>>> {
+        None
+    }
 }
 
 /// `BootstrapContext`: every path the bootstrap reads or writes.
@@ -115,15 +122,16 @@ pub fn append_log(path: &Path, timestamp: &str, message: &str) -> io::Result<()>
     f.write_all(format!("[{timestamp}] {message}\r\n").as_bytes())
 }
 
-/// The steps of `Entrypoint.Start` up to loading BepInEx. Returns the path of
-/// `BepInEx.Unity.IL2CPP.dll`; the caller sets `DOORSTOP_INVOKE_DLL_PATH` to
-/// it, finds its `Doorstop.Entrypoint.Start`, calls [`announce_start`] and
-/// runs it, in the C# order. Any failure is logged (and written to standard
-/// error) as the C# `catch` does, and `None` is returned.
-pub fn prepare(platform: &mut dyn Platform, core_directory: &Path, decoder: &Path) -> Option<PathBuf> {
+/// The steps of `Entrypoint.Start` from `BootstrapContext.FromEnvironment`
+/// through `Bootstrap.Prepare`. Returns the log path and the path of
+/// `BepInEx.Unity.IL2CPP.dll`; the generated shim then checks that file,
+/// sets `DOORSTOP_INVOKE_DLL_PATH` and starts BepInEx in managed code. Any
+/// failure is logged (and written to standard error) as the C# `catch` does,
+/// and `None` is returned.
+pub fn prepare(platform: &mut dyn Platform, core_directory: &Path, decoder: &Path) -> Option<(PathBuf, PathBuf)> {
     let mut log_path: Option<PathBuf> = None;
     match run(platform, core_directory, decoder, &mut log_path) {
-        Ok(path) => Some(path),
+        Ok(path) => Some((log_path.unwrap_or_default(), path)),
         Err(error) => {
             report_failure(platform, log_path, &error);
             None
@@ -168,154 +176,18 @@ fn run(
 
     unity_libs::prepare(platform, &context.bepinex_root, &context.metadata.config, &log_path, version)?;
     log(platform, &log_path, "Preparing metadata before BepInEx startup.")?;
-    metadata::prepare(&context.metadata, &product, &mut |line| log(platform, &log_path, line))?;
+    let loader = platform.assembly_loader();
+    metadata::prepare(&context.metadata, &product, loader.as_deref(), &mut |line| log(platform, &log_path, line))?;
 
-    // BepInEx reads these variables inside its own Start(). Use its real
-    // assembly path so its normal path discovery remains authoritative.
-    let assembly_path = context.core_directory.join("BepInEx.Unity.IL2CPP.dll");
-    if !fs::metadata(&assembly_path).map(|m| m.is_file()).unwrap_or(false) {
-        return Err(BootError::new("System.IO.FileNotFoundException", "The BepInEx IL2CPP preloader is missing.")
-            .with_file_name(assembly_path.to_string_lossy()));
-    }
-    Ok(assembly_path)
+    // `Path.Combine(context.CoreDirectory, "BepInEx.Unity.IL2CPP.dll")`; the
+    // shim checks it exists.
+    Ok(context.core_directory.join("BepInEx.Unity.IL2CPP.dll"))
 }
 
 /// `Path.Combine(context.BepInExRoot, "metadata-bootstrap.log")` for a core
 /// directory: the log next to `BepInEx/core`.
 pub fn log_path(core_directory: &Path) -> PathBuf {
     core_directory.parent().map(Path::to_path_buf).unwrap_or_default().join("metadata-bootstrap.log")
-}
-
-/// `COR_E_TYPELOAD`: `coreclr_create_delegate` found the assembly but not
-/// the type.
-pub const COR_E_TYPELOAD: i32 = 0x8013_1522_u32 as i32;
-/// `COR_E_MISSINGMETHOD`: no static method of that name.
-pub const COR_E_MISSINGMETHOD: i32 = 0x8013_1513_u32 as i32;
-
-/// The exception the C# `Entrypoint.Start` threw at the step where
-/// `coreclr_create_delegate` failed with `hresult` (0 with a null delegate
-/// counts as a missing method):
-///
-/// * `COR_E_TYPELOAD`: `GetType("Doorstop.Entrypoint", throwOnError: true)`'s
-///   `TypeLoadException`, naming the assembly by its display name.
-/// * `COR_E_MISSINGMETHOD`: the bootstrap's own `MissingMethodException`.
-/// * Anything else: the runtime could not load the assembly by name (it
-///   reports `0x80070002` for unreadable images too), so the file gets the
-///   `Assembly.LoadFrom` check and its `BadImageFormatException`. A file that
-///   passes it (for example one whose assembly name is not its file name)
-///   gets `GetType`'s `TypeLoadException` when it lacks the type, and
-///   otherwise keeps the `MissingMethodException`, where the C# would have
-///   loaded it and gone on.
-pub fn create_delegate_error(hresult: i32, assembly_path: &Path) -> BootError {
-    let missing = || BootError::new("System.MissingMethodException", "BepInEx Doorstop.Entrypoint.Start was not found.");
-    let bytes = fs::read(assembly_path).unwrap_or_default();
-    let type_load = || match crate::clrmeta::assembly_display_name(&bytes) {
-        Some(name) => BootError::new(
-            "System.TypeLoadException",
-            format!("Could not load type 'Doorstop.Entrypoint' from assembly '{name}'."),
-        ),
-        None => missing(),
-    };
-    match hresult {
-        0 | COR_E_MISSINGMETHOD => missing(),
-        COR_E_TYPELOAD => type_load(),
-        _ => match crate::clrmeta::load_from_check(&bytes) {
-            Err(e) => BootError::new("System.BadImageFormatException", e.message(&assembly_path.display().to_string())),
-            // `LoadFrom` would have loaded it; then `GetType` decides.
-            Ok(()) if crate::clrmeta::defines_type(&bytes, "Doorstop", "Entrypoint") == Some(false) => type_load(),
-            Ok(()) => missing(),
-        },
-    }
-}
-
-/// `COR_E_AMBIGUOUSMATCH`: more than one method has the name.
-pub const COR_E_AMBIGUOUSMATCH: i32 = 0x8000_211D_u32 as i32;
-
-/// What the BepInEx branch does after `coreclr_create_delegate`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum EntryOutcome {
-    /// Log "Metadata ready…" and call the delegate.
-    Call,
-    /// Report this exception; nothing else is logged (the C# failed at
-    /// `LoadFrom`, `GetType` or `GetMethod`).
-    Fail(BootError),
-    /// Log "Metadata ready…", then report this exception without calling the
-    /// delegate (the C# failed in or instead of `method.Invoke`).
-    FailAfterReady(BootError),
-}
-
-/// The original's outcome for `Doorstop.Entrypoint.Start`, given
-/// `coreclr_create_delegate`'s result. The runtime binds the first method
-/// named `Start` (an inherited one too, any parameters), while the C# used
-/// `GetMethod("Start", Public | NonPublic | Static, null, Type.EmptyTypes,
-/// null)`: only static methods declared on the type, exact name, no
-/// parameters. So the metadata decides (`clrmeta::static_parameterless_methods`),
-/// once the runtime has shown the assembly and type load:
-///
-/// * none: the bootstrap's `MissingMethodException`;
-/// * two or more (only `Start()` beside `Start<T>()`, or IL overloads):
-///   `AmbiguousMatchException` quoting the first;
-/// * a generic definition: `GetMethod` returns it and `Invoke` throws
-///   `InvalidOperationException` after "Metadata ready…";
-/// * `vararg`: likewise, `NotSupportedException`;
-/// * otherwise the delegate is called. A return type that needs a return
-///   buffer (a value type) cannot be called through the loader's `void()`
-///   pointer; the C# would have run it. Not calling it is the safe choice, and
-///   it is reported as a `NotSupportedException` of the loader's own after
-///   "Metadata ready…" (BepInEx's `Start` returns `void`).
-///
-/// Unreadable metadata keeps the runtime's verdict. Known gap: when the type
-/// has several methods named `Start` but exactly one static parameterless
-/// one, the runtime refuses (`COR_E_AMBIGUOUSMATCH`) where the C# started
-/// BepInEx; the loader has no other way to bind it and reports the
-/// `MissingMethodException`.
-pub fn entry_outcome(hresult: i32, delegate_null: bool, assembly_path: &Path) -> EntryOutcome {
-    let bytes = fs::read(assembly_path).unwrap_or_default();
-    let methods = crate::clrmeta::static_parameterless_methods(&bytes, "Doorstop", "Entrypoint", "Start");
-    let created = hresult == 0 && !delegate_null;
-    let type_found = created || matches!(hresult, 0 | COR_E_MISSINGMETHOD | COR_E_AMBIGUOUSMATCH);
-    if !type_found {
-        return EntryOutcome::Fail(create_delegate_error(hresult, assembly_path));
-    }
-    let missing = || BootError::new("System.MissingMethodException", "BepInEx Doorstop.Entrypoint.Start was not found.");
-    let Some(methods) = methods else {
-        return if created { EntryOutcome::Call } else { EntryOutcome::Fail(create_delegate_error(hresult, assembly_path)) };
-    };
-    match methods.as_slice() {
-        [] => EntryOutcome::Fail(missing()),
-        [first, _, ..] => EntryOutcome::Fail(BootError::new(
-            "System.Reflection.AmbiguousMatchException",
-            format!("Ambiguous match found for 'Doorstop.Entrypoint {}'.", first.display),
-        )),
-        [m] if m.generic => EntryOutcome::FailAfterReady(BootError::new(
-            "System.InvalidOperationException",
-            "Late bound operations cannot be performed on types or methods for which ContainsGenericParameters is true.",
-        )),
-        [m] if m.vararg => {
-            EntryOutcome::FailAfterReady(BootError::new("System.NotSupportedException", "Specified method is not supported."))
-        }
-        [_] if !created => EntryOutcome::Fail(missing()),
-        [m] if !m.register_return => EntryOutcome::FailAfterReady(BootError::new(
-            "System.NotSupportedException",
-            "BepInEx Doorstop.Entrypoint.Start returns a value type, which the native loader cannot call.",
-        )),
-        [_] => EntryOutcome::Call,
-    }
-}
-
-/// The last step of the C# `try` before `method.Invoke`: logs "Metadata
-/// ready; starting the BepInEx preloader." once the BepInEx entry point was
-/// found. A log failure goes to the `catch` ([`report_failure`]) and the
-/// preloader is not started (returns `false`).
-pub fn announce_start(platform: &mut dyn Platform, core_directory: &Path) -> bool {
-    let path = log_path(core_directory);
-    match log(platform, &path, "Metadata ready; starting the BepInEx preloader.") {
-        Ok(()) => true,
-        Err(error) => {
-            report_failure(platform, Some(path), &error);
-            false
-        }
-    }
 }
 
 fn log(platform: &mut dyn Platform, log_path: &Path, message: &str) -> Result<(), BootError> {
@@ -330,61 +202,6 @@ pub fn host_log(log_path: &Path, timestamp: &str, message: &str) -> io::Result<(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn entry_outcome_follows_get_method() {
-        use crate::clrmeta::tests::entry_dll;
-        let dir = std::env::temp_dir().join(format!("carx-entry-{}", crate::dotnet::new_guid_n()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("BepInEx.Unity.IL2CPP.dll");
-        let outcome = |methods: &[(&str, u16, &[u8])], hr: i32, null: bool| {
-            fs::write(&path, entry_dll(methods)).unwrap();
-            entry_outcome(hr, null, &path)
-        };
-        let void0: &[u8] = &[0x00, 0x00, 0x01];
-        assert_eq!(outcome(&[("Start", 0x16, void0)], 0, false), EntryOutcome::Call);
-        let missing = BootError::new("System.MissingMethodException", "BepInEx Doorstop.Entrypoint.Start was not found.");
-        // The runtime binds Start(int); GetMethod does not.
-        assert_eq!(outcome(&[("Start", 0x16, &[0x00, 0x01, 0x01, 0x08])], 0, false), EntryOutcome::Fail(missing.clone()));
-        assert_eq!(outcome(&[("Start", 0x06, void0)], COR_E_MISSINGMETHOD, true), EntryOutcome::Fail(missing));
-        match outcome(&[("Start", 0x16, &[0x10, 0x01, 0x00, 0x01])], COR_E_MISSINGMETHOD, true) {
-            EntryOutcome::FailAfterReady(e) => assert_eq!(e.kind, "System.InvalidOperationException"),
-            other => panic!("{other:?}"),
-        }
-        match outcome(&[("Start", 0x16, &[0x05, 0x00, 0x01])], 0, false) {
-            EntryOutcome::FailAfterReady(e) => assert_eq!(e.message, "Specified method is not supported."),
-            other => panic!("{other:?}"),
-        }
-        match outcome(&[("Start", 0x16, void0), ("Start", 0x16, &[0x10, 0x01, 0x00, 0x01])], COR_E_AMBIGUOUSMATCH, true) {
-            EntryOutcome::Fail(e) => {
-                assert_eq!(e.kind, "System.Reflection.AmbiguousMatchException");
-                assert_eq!(e.message, "Ambiguous match found for 'Doorstop.Entrypoint Void Start()'.");
-            }
-            other => panic!("{other:?}"),
-        }
-        assert!(matches!(outcome(&[("Start", 0x16, &[0x00, 0x00, 0x11, 0x04])], 0, false), EntryOutcome::FailAfterReady(_)));
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn create_delegate_failures_map_to_the_csharp_exceptions() {
-        let dir = std::env::temp_dir().join(format!("carx-cderr-{}", crate::dotnet::new_guid_n()));
-        fs::create_dir_all(&dir).unwrap();
-        let path = dir.join("BepInEx.Unity.IL2CPP.dll");
-        fs::write(&path, crate::clrmeta::tests::managed_dll("BepInEx.Unity.IL2CPP", 1)).unwrap();
-        let e = create_delegate_error(COR_E_TYPELOAD, &path);
-        assert_eq!(e.kind, "System.TypeLoadException");
-        assert_eq!(
-            e.message,
-            "Could not load type 'Doorstop.Entrypoint' from assembly 'BepInEx.Unity.IL2CPP, Version=0.0.0.0, Culture=neutral, PublicKeyToken=null'."
-        );
-        assert_eq!(create_delegate_error(COR_E_MISSINGMETHOD, &path).message, "BepInEx Doorstop.Entrypoint.Start was not found.");
-        fs::write(&path, b"not an assembly").unwrap();
-        let e = create_delegate_error(0x8007_0002_u32 as i32, &path);
-        assert_eq!(e.kind, "System.BadImageFormatException");
-        assert_eq!(e.message, format!("Bad IL format. The format of the file '{}' is invalid.", path.display()));
-        let _ = fs::remove_dir_all(&dir);
-    }
     use crate::unity_libs::DownloadError;
     use std::cell::RefCell;
     use std::time::Duration;
@@ -430,6 +247,7 @@ mod tests {
             self.stderr.borrow_mut().push(line.to_string());
         }
     }
+
 
     #[test]
     fn missing_process_path_logs_in_current_directory() {
