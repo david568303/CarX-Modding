@@ -742,7 +742,7 @@ mod tests {
     fn doorstop_config_bytes() {
         let c = pinned::DOORSTOP_CONFIG;
         assert!(c.starts_with("[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n"));
-        assert!(c.ends_with("auto_refresh=true\r\n"));
+        assert!(c.ends_with("auto_refresh=true\nmetadata_bootstrap=true\r\n"));
         assert_eq!(c.matches('\r').count(), 1);
     }
     fn run_git(dir: &Path, args: &[&str]) {

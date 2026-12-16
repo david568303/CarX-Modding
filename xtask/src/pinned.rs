@@ -66,9 +66,11 @@ pub const REQUIRED_RUNTIME_FILES: [&str; 6] = [
 pub const MANIFEST_PATH: &str = "BepInEx/core/package-manifest.json";
 
 /// doorstop_config.ini exactly as package.ps1 writes it: the here-string keeps
-/// the script's LF line breaks and `Set-Content` appends CRLF. Only
-/// `target_assembly` changes: the native Rust bootstrap in winhttp.dll does the
-/// metadata step, so CoreCLR starts the stock BepInEx IL2CPP loader directly.
+/// the script's LF line breaks and `Set-Content` appends CRLF. Two changes:
+/// `target_assembly` names the stock BepInEx IL2CPP loader, and
+/// `[Compatibility] metadata_bootstrap=true` tells the Rust loader to do the
+/// old `BepInEx.MetadataBootstrap.dll` target's work natively first (without
+/// that key the loader behaves as plain Doorstop).
 pub const DOORSTOP_CONFIG: &str = "[General]\n\
 enabled=true\n\
 target_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n\
@@ -80,7 +82,8 @@ coreclr_path=dotnet\\coreclr.dll\n\
 corlib_dir=dotnet\n\
 \n\
 [Compatibility]\n\
-auto_refresh=true\r\n";
+auto_refresh=true\n\
+metadata_bootstrap=true\r\n";
 
 /// build-msvc.ps1: `Set-Content .doorstop_version -Value '4.6.0-binary-api-compatibility' -Encoding ascii`.
 pub const DOORSTOP_VERSION: &str = "4.6.0-binary-api-compatibility";

@@ -30,8 +30,22 @@ use crate::config::Config;
 use crate::ini::Ini;
 use crate::managed_boot;
 
-/// The target file name that selects the native managed bootstrap.
+/// The target file name that, with `metadata_bootstrap`, selects the native
+/// managed bootstrap.
 const BEPINEX_IL2CPP_ASSEMBLY: &str = "BepInEx.Unity.IL2CPP.dll";
+
+/// Whether this configuration is the CarX package's: `[Compatibility]
+/// metadata_bootstrap=true` and a target named `BepInEx.Unity.IL2CPP.dll`
+/// (compared with `lstrcmpiW`). Only then does the loader do what the
+/// original package's `BepInEx.MetadataBootstrap.dll` target did; any other
+/// configuration runs the UnityDoorstop flow unchanged.
+pub fn metadata_bootstrap_target(config: &Config) -> bool {
+    config.metadata_bootstrap
+        && config
+            .target_assembly
+            .as_deref()
+            .is_some_and(|t| win::strcmpi_eq(&c_file_name(t, true), BEPINEX_IL2CPP_ASSEMBLY))
+}
 
 /// Everything the runtime paths read: the C globals `config` and the
 /// `DoorstopPaths` values that outlive `DllEntry`.
@@ -444,7 +458,7 @@ fn il2cpp_doorstop_bootstrap() {
         unsafe { start() };
     };
 
-    if !win::strcmpi_eq(&c_file_name(&target, true), BEPINEX_IL2CPP_ASSEMBLY) {
+    if !metadata_bootstrap_target(config) {
         // Any other target: the C flow unchanged.
         let (result, startup) = create(&target_name);
         if result != 0 {

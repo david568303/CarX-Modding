@@ -18,9 +18,11 @@ untracked).
 | Iced (C# metadata decoding) | `crates/il2cpp` native decoder port over `crates/disasm` |
 | PowerShell `tools/*.ps1`, Python CLIs | `xtask` subcommands |
 
-The package's `doorstop_config.ini` targets `BepInEx\core\BepInEx.Unity.IL2CPP.dll`;
-the loader runs the metadata bootstrap natively after CoreCLR starts and then
-calls BepInEx's `Doorstop.Entrypoint.Start`, as the C# bootstrap did.
+The package's `doorstop_config.ini` targets `BepInEx\core\BepInEx.Unity.IL2CPP.dll`
+and sets `[Compatibility] metadata_bootstrap=true`; with that key the loader
+runs the metadata bootstrap natively after CoreCLR starts and then calls
+BepInEx's `Doorstop.Entrypoint.Start`, as the C# bootstrap did. Without the
+key the loader behaves as plain UnityDoorstop for any target.
 
 ## Verification (pass 3, plus fixes after it)
 
