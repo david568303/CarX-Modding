@@ -46,6 +46,12 @@ fn fix_cwd() -> bool {
     false
 }
 
+/// Whether `target` names `BepInEx.Unity.IL2CPP.dll` (the file name compared
+/// with `lstrcmpiW`, as `il2cpp_doorstop_bootstrap` does).
+fn is_bepinex_il2cpp_target(target: &str) -> bool {
+    win::strcmpi_eq(&c_file_name(target, true), "BepInEx.Unity.IL2CPP.dll")
+}
+
 fn attach(hinst: *mut c_void) {
     let fixed_cwd = fix_cwd();
     clog::init_logger();
@@ -90,7 +96,13 @@ fn attach(hinst: *mut c_void) {
         hooks::redirect_output_log(&app_dir);
     }
 
-    if !config.target_assembly.as_deref().is_some_and(win::file_exists) {
+    // The original package targeted `BepInEx.MetadataBootstrap.dll`, which
+    // the loader now replaces, so that check always passed there; a missing
+    // `BepInEx.Unity.IL2CPP.dll` was reported later by the bootstrap
+    // ("The BepInEx IL2CPP preloader is missing." in metadata-bootstrap.log).
+    // Keep that: the BepInEx target is not required to exist at this point.
+    let target_present = |t: &str| win::file_exists(t) || is_bepinex_il2cpp_target(t);
+    if !config.target_assembly.as_deref().is_some_and(target_present) {
         clog!("Could not find target assembly!");
         config.enabled = false;
     }
