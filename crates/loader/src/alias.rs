@@ -22,10 +22,10 @@
 //! The value format is the one [`ApiMap::render_ini`] writes: `actual,hex_rva`.
 //! Parsing reuses [`Ini`] and [`valid_alias`]. Nothing here reads a game binary.
 //!
-//! Known deviation: `Ini::get` matches keys case-insensitively, while the C
-//! `strcmp` is case-sensitive. Canonical names are lowercase, so this only
-//! matters for requests that differ from a canonical name by case alone.
-//! A case-sensitive guard would need a key accessor on `Ini`.
+//! Case: the C lookup is `strcmp` (case-sensitive). `Ini::get` matches keys
+//! case-insensitively, but every key of the rendered map is a canonical
+//! schema name, all lowercase; so a request matches exactly when it matches
+//! `Ini::get` and has no ASCII uppercase letter. [`alias_for`] applies that.
 //!
 //! No `unsafe`. Pure and platform-independent.
 
@@ -65,6 +65,9 @@ pub fn parse_export_value(value: &str) -> Option<(&str, u32)> {
 /// Mirrors `doorstop_find_native_api` (`map_refresh.c`). Returns `None` when
 /// there is no entry or the entry is malformed.
 pub fn alias_for(ini: &Ini, canonical: &str) -> Option<Alias> {
+    if canonical.bytes().any(|b| b.is_ascii_uppercase()) {
+        return None;
+    }
     let value = ini.get(EXPORTS_SECTION, canonical)?;
     let (actual, export_rva) = parse_export_value(value)?;
     Some(Alias { canonical: canonical.to_string(), actual: actual.to_string(), export_rva })
@@ -101,14 +104,14 @@ pub fn resolve_name<'a>(ini: &'a Ini, requested: &'a str) -> &'a str {
 ///
 /// Mirrors the init test in `get_proc_address_detour` (`windows/entrypoint.c`):
 /// `lstrcmpA(name, "il2cpp_init") == 0 || lstrcmpA(name, init_alias) == 0`.
-/// `lstrcmpA` is case-insensitive, so the comparison here is ASCII
-/// case-insensitive as well.
+/// `lstrcmpA` is case-sensitive; for these identifier names it is plain
+/// equality. (The runtime detour calls `lstrcmpA` itself.)
 pub fn is_alias_of(ini: &Ini, canonical: &str, requested: &str) -> bool {
-    if requested.eq_ignore_ascii_case(canonical) {
+    if requested == canonical {
         return true;
     }
     match alias_for(ini, canonical) {
-        Some(alias) => requested.eq_ignore_ascii_case(&alias.actual),
+        Some(alias) => requested == alias.actual,
         None => false,
     }
 }
@@ -181,6 +184,7 @@ mod tests {
         assert_eq!(a.export_rva, 0x1000);
         assert!(alias_for(&ini(), "il2cpp_missing").is_none());
         assert!(alias_for(&ini(), "il2cpp_bad").is_none());
+        assert!(alias_for(&ini(), "IL2CPP_INIT").is_none());
         let plain = Ini::parse("[Target]\nil2cpp_init=x,10\n");
         assert!(alias_for(&plain, "il2cpp_init").is_none());
     }
@@ -209,7 +213,8 @@ mod tests {
         let ini = ini();
         assert!(is_alias_of(&ini, "il2cpp_init", "il2cpp_init"));
         assert!(is_alias_of(&ini, "il2cpp_init", "x_init_9"));
-        assert!(is_alias_of(&ini, "il2cpp_init", "X_INIT_9"));
+        assert!(!is_alias_of(&ini, "il2cpp_init", "X_INIT_9"));
+        assert!(!is_alias_of(&ini, "il2cpp_init", "IL2CPP_INIT"));
         assert!(!is_alias_of(&ini, "il2cpp_init", "other"));
         assert!(!is_alias_of(&ini, "il2cpp_missing", "x_init_9"));
     }

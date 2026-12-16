@@ -6,15 +6,14 @@
 //!   == RVA). They read the DOS and NT headers, walk the import directory,
 //!   and find the IAT slot of a named import. They have no Win32 calls, so
 //!   `tests/iat_walk.rs` checks them on any host.
-//! * `hook_import` and `write_slot` (Windows only). They change one 8-byte
-//!   slot under `VirtualProtect` and nothing else.
+//! * `iat_hook` (Windows only): the runtime hook, a step-for-step port of the
+//!   C function over the live image. It matches the slot by the address
+//!   currently stored in the IAT, exactly as C does. `module_image` copies a
+//!   live image for the analysis code.
 //!
-//! Differences from `iat_hook`: the C code matches only by the address
-//! currently stored in the IAT. This port first matches by the imported name
-//! (from the import name table, `OriginalFirstThunk`). If the name is not
-//! found, and the caller passes the expected address, it falls back to the
-//! C address match. That covers bound imports with no name table. Only PE32+
-//! x64 images are accepted, which is the only target.
+//! The name-based lookups (`find_import_slot`, `find_slot`) are kept for the
+//! offline tests and planning helpers; the hooks themselves use `iat_hook`.
+//! Only PE32+ x64 images are handled, which is the only target.
 
 use core::fmt;
 
@@ -474,22 +473,12 @@ mod file_image_tests {
     }
 }
 
-/// Where a hook wrote, for rollback: the slot's RVA and the value it held
-/// before the write.
-#[cfg(windows)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Written {
-    pub slot_rva: u32,
-    pub previous: usize,
-}
-
 #[cfg(windows)]
 use core::ffi::c_void;
 
 #[cfg(windows)]
 unsafe extern "system" {
     fn VirtualProtect(addr: *mut c_void, size: usize, new_protect: u32, old: *mut u32) -> i32;
-    fn GetLastError() -> u32;
 }
 
 #[cfg(windows)]
@@ -532,98 +521,89 @@ pub unsafe fn module_image(base: *const u8) -> Result<Vec<u8>, IatError> {
     Ok(out)
 }
 
-/// Writes `new` into the 8-byte slot at `slot_rva` of the module at `base`.
-///
-/// Order: the page is made writable, the previous value is read, and
-/// `verify(previous)` runs. If `verify` fails, nothing is written. Otherwise
-/// the slot is written and the protection restored. The previous value is
-/// returned.
-///
-/// `verify` is where the caller stores the original address. It runs before
-/// the write, so no detour can run before its original is stored.
-///
-/// SAFETY (caller): `base` is a live module, and `slot_rva` came from
-/// `find_slot` on that module's image, so the 8 bytes are inside it. No
-/// concurrent writer is expected at DllMain time (the loader lock is held).
 #[cfg(windows)]
-pub unsafe fn write_slot(
-    base: *mut u8,
-    slot_rva: u32,
-    new: usize,
-    verify: impl FnOnce(usize) -> Result<(), IatError>,
-) -> Result<usize, IatError> {
-    // SAFETY: `slot_rva` is inside the image (caller contract), so this
-    // offset stays inside the module's mapping.
-    let p = unsafe { base.add(slot_rva as usize) };
-    if (p as usize) % THUNK_SIZE != 0 {
-        return Err(IatError::Misaligned);
-    }
-    let mut old_protect = 0u32;
-    // SAFETY: p..p+8 is inside the image and 8-byte aligned, which keeps it
-    // within one page. `old_protect` is a valid out pointer.
-    if unsafe { VirtualProtect(p as *mut c_void, THUNK_SIZE, PAGE_READWRITE, &mut old_protect) } == 0 {
-        // SAFETY: GetLastError has no preconditions.
-        return Err(IatError::Win32(unsafe { GetLastError() }));
-    }
-    let slot = p as *mut usize;
-    // SAFETY: the page is now PAGE_READWRITE and the slot is aligned, so the
-    // read is valid.
-    let previous = unsafe { slot.read_volatile() };
-    let verified = verify(previous);
-    if let Err(e) = verified {
-        let mut ignored = 0u32;
-        // SAFETY: restores the protection that VirtualProtect returned, on
-        // the same range. Nothing was written.
-        unsafe { VirtualProtect(p as *mut c_void, THUNK_SIZE, old_protect, &mut ignored) };
-        return Err(e);
-    }
-    // SAFETY: as above. An aligned 8-byte store is a single atomic move on
-    // x64, so a thread that calls through this slot sees the old or the new
-    // pointer, never a torn one.
-    unsafe { slot.write_volatile(new) };
-    let mut ignored = 0u32;
-    // SAFETY: restores the protection that VirtualProtect returned. The
-    // return value is not checked, as in the C `iat_hook`.
-    unsafe { VirtualProtect(p as *mut c_void, THUNK_SIZE, old_protect, &mut ignored) };
-    Ok(previous)
+unsafe extern "system" {
+    fn lstrcmpiA(a: *const u8, b: *const u8) -> i32;
 }
 
-/// Replaces the import `dll!func` in the module at `module` with `detour`.
+/// `iat_hook` from `src/windows/hook.h`, step for step, over the live image:
 ///
-/// Before the write, the slot's current value is checked by `check_previous`
-/// against `original` (the loader's own export), and it must not already be
-/// `detour`. Then `before_write(previous)` runs, and only after it returns
-/// `Ok` is the slot written. Callers store the original inside `before_write`
-/// so no detour can run before its original is set.
+/// * walks the import descriptors until one whose `Characteristics` is 0;
+/// * skips a descriptor unless `lstrcmpiA(name, target_dll) == 0`;
+/// * scans that descriptor's IAT (`FirstThunk`) until a zero thunk, for the
+///   first slot whose value is `target_function`;
+/// * makes that slot `PAGE_READWRITE` (returns `false` if that fails),
+///   writes `detour_function`, restores the protection, returns `true`.
 ///
-/// SAFETY (caller): `module` is a live module handle (or null, which fails
-/// without touching memory).
+/// Returns `false` when no slot holds `target_function`.
+///
+/// SAFETY (caller): `dll` is the base of a mapped PE32+ image that stays
+/// loaded for the call. As in C, the headers and import tables are read
+/// without bounds checks.
 #[cfg(windows)]
-pub unsafe fn hook_import(
-    module: *mut c_void,
-    dll: &str,
-    func: &str,
-    original: Option<u64>,
-    detour: usize,
-    before_write: impl FnOnce(usize) -> Result<(), IatError>,
-) -> Result<Written, IatError> {
-    if module.is_null() {
-        return Err(IatError::Truncated);
-    }
-    // SAFETY: `module` is non-null and live (caller contract).
-    let slot = {
-        let img = unsafe { module_image(module as *const u8)? };
-        find_slot(&img, dll, func, original)?
-    };
-    let verify = move |previous: usize| -> Result<(), IatError> {
-        if is_self_hook(previous, detour) {
-            return Err(IatError::AlreadyHooked);
+pub unsafe fn iat_hook(dll: *mut c_void, target_dll: &core::ffi::CStr, target_function: usize, detour_function: usize) -> bool {
+    /// `IMAGE_DIRECTORY_ENTRY_IMPORT` data directory, from the NT headers:
+    /// signature (4) + file header (20) + PE32+ `DataDirectory` offset (112)
+    /// + one 8-byte entry.
+    const IMPORT_DIRECTORY: usize = 4 + 20 + 112 + 8;
+    /// `sizeof(IMAGE_IMPORT_DESCRIPTOR)`.
+    const DESCRIPTOR: usize = 20;
+    let mz = dll as *mut u8;
+    // SAFETY: `mz` is a mapped image (caller contract); e_lfanew is at 0x3C.
+    let e_lfanew = unsafe { (mz.add(0x3C) as *const i32).read_unaligned() };
+    // SAFETY: as in C, the NT headers are at `e_lfanew` inside the image.
+    let nt = unsafe { mz.offset(e_lfanew as isize) };
+    // SAFETY: the import data directory is inside the NT headers.
+    let import_rva = unsafe { (nt.add(IMPORT_DIRECTORY) as *const u32).read_unaligned() };
+    // SAFETY: RVA2PTR(base, rva), as in C.
+    let imports = unsafe { mz.add(import_rva as usize) };
+    let mut i = 0usize;
+    loop {
+        // SAFETY: descriptor `i` of the import table; the walk ends at the
+        // descriptor whose Characteristics is 0, as in C.
+        let d = unsafe { imports.add(i * DESCRIPTOR) };
+        // SAFETY: as above.
+        let characteristics = unsafe { (d as *const u32).read_unaligned() };
+        if characteristics == 0 {
+            return false;
         }
-        check_previous(previous, original)?;
-        before_write(previous)
-    };
-    // SAFETY: `slot` was computed from this module's image above, and the
-    // module is live (caller contract).
-    let previous = unsafe { write_slot(module as *mut u8, slot, detour, verify)? };
-    Ok(Written { slot_rva: slot, previous })
+        i += 1;
+        // SAFETY: Name is at offset 12 of the descriptor.
+        let name_rva = unsafe { (d.add(12) as *const u32).read_unaligned() };
+        // SAFETY: RVA2PTR(base, Name) is a NUL-terminated DLL name; the target
+        // name is a CStr.
+        if unsafe { lstrcmpiA(mz.add(name_rva as usize), target_dll.as_ptr().cast()) } != 0 {
+            continue;
+        }
+        // SAFETY: FirstThunk is at offset 16 of the descriptor.
+        let first_thunk = unsafe { (d.add(16) as *const u32).read_unaligned() };
+        // SAFETY: RVA2PTR(base, FirstThunk): the 8-byte aligned IAT.
+        let mut thunk = unsafe { mz.add(first_thunk as usize) } as *mut usize;
+        loop {
+            // SAFETY: the IAT ends at a zero thunk; the walk stops there.
+            let import = unsafe { thunk.read_volatile() };
+            if import == 0 {
+                break;
+            }
+            if import != target_function {
+                // SAFETY: the next thunk of the same zero-terminated array.
+                thunk = unsafe { thunk.add(1) };
+                continue;
+            }
+            let mut old_state = 0u32;
+            // SAFETY: `thunk` is one IAT slot of the mapped image;
+            // `old_state` is a valid out-pointer.
+            if unsafe { VirtualProtect(thunk.cast(), THUNK_SIZE, PAGE_READWRITE, &mut old_state) } == 0 {
+                return false;
+            }
+            // SAFETY: the slot is writable now; an aligned 8-byte store is
+            // one move on x64, so callers see the old or the new pointer.
+            unsafe { thunk.write_volatile(detour_function) };
+            let mut ignored = 0u32;
+            // SAFETY: restores the protection VirtualProtect returned. The
+            // result is not checked, as in C.
+            unsafe { VirtualProtect(thunk.cast(), THUNK_SIZE, old_state, &mut ignored) };
+            return true;
+        }
+    }
 }
