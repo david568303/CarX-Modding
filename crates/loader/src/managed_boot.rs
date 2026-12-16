@@ -279,6 +279,9 @@ mod tests {
             "T".into()
         }
         fn product_version(&self, _path: &Path) -> Result<Option<String>, String> {
+            if self.product.as_ref().is_ok_and(|p| p.as_deref() == Some("panic")) {
+                panic!("test panic");
+            }
             self.product.clone()
         }
         fn env(&self, name: &str) -> Option<String> {
@@ -324,6 +327,31 @@ mod tests {
         assert!(prepare(&mut f, &core, Path::new("winhttp.dll")).is_none());
         let text = fs::read_to_string(&log).unwrap();
         assert!(text.ends_with("System.IO.InvalidDataException: UnityPlayer has no recognized Unity version.\r\n   at Doorstop.Entrypoint.Start()\r\n"));
+        fs::remove_dir_all(&game).unwrap();
+    }
+
+    #[test]
+    fn a_panic_is_reported_like_an_unexpected_exception() {
+        let game = std::env::temp_dir().join(format!("carx-mb-{}", dotnet::new_guid_n()));
+        let core = game.join("BepInEx").join("core");
+        fs::create_dir_all(&core).unwrap();
+        let log = game.join("BepInEx").join("metadata-bootstrap.log");
+        let mut f = Fake {
+            env: vec![("DOORSTOP_PROCESS_PATH".into(), game.join("Game.exe").to_string_lossy().into_owned())],
+            product: Ok(Some("panic".into())),
+            log_path: RefCell::new(Some(log.clone())),
+            stderr: RefCell::new(vec![]),
+            cwd: game.clone(),
+        };
+        let depth = frames::depth();
+        assert!(prepare(&mut f, &core, Path::new("winhttp.dll")).is_none());
+        assert_eq!(frames::depth(), depth);
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            text,
+            "[T] BepInEx metadata preparation failed; the plugin loader was not started. System.Exception: The CarX loader failed unexpectedly: test panic\r\n   at Doorstop.Entrypoint.Start()\r\n"
+        );
+        assert_eq!(f.stderr.borrow().len(), 1);
         fs::remove_dir_all(&game).unwrap();
     }
 

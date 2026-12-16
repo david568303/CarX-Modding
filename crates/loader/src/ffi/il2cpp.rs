@@ -80,9 +80,14 @@ unsafe extern "system" fn bootstrap_api(
     crate::netfs::set_native(boot_platform::native_move, boot_platform::native_message);
     boot_platform::attach_assembly_loader(managed.load_by_name);
     let mut platform = NativePlatform::new(core_dir).with_managed(managed);
+    // The panic is reported in the log as the original reported exceptions;
+    // the default hook would also print it to the game's standard error.
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
     let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         managed_boot::prepare(&mut platform, core_dir, Path::new(&state.doorstop_path))
     }));
+    std::panic::set_hook(hook);
     boot_platform::attach_assembly_loader(0);
     let prepared = match prepared {
         Ok(p) => p,
