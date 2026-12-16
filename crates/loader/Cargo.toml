@@ -1,0 +1,17 @@
+[package]
+name = "carx-loader"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Mirrors the C `VERBOSE` flag: enables the Doorstop file logger in `log`.
+verbose = []
+
+[dependencies]
+carx-disasm = { path = "../disasm" }
+carx-pe = { path = "../pe" }
+carx-il2cpp = { path = "../il2cpp" }

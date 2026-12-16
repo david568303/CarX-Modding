@@ -1,0 +1,9 @@
+[package]
+name = "carx-il2cpp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+carx-pe = { path = "../pe" }
+carx-disasm = { path = "../disasm" }

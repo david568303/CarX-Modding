@@ -1,0 +1,14 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# Standard library only. No external crates are permitted in this crate.
+[dependencies]
+carx-il2cpp = { path = "../crates/il2cpp" }
+
+[[bin]]
+name = "xtask"
+path = "src/main.rs"

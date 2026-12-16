@@ -1,0 +1,11 @@
+[workspace]
+resolver = "2"
+members = ["crates/pe", "crates/disasm", "crates/hook", "crates/il2cpp", "crates/loader", "xtask"]
+
+[workspace.package]
+edition = "2024"
+version = "0.1.0"
+license = "MIT"
+
+[profile.release]
+panic = "abort"

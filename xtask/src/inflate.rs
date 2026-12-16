@@ -1,0 +1,334 @@
+//! RFC 1951 DEFLATE decoder (stored, fixed and dynamic Huffman blocks).
+//! Standard library only. Used to read ZIP members of the pinned archives.
+
+use std::fmt;
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct InflateError(pub String);
+
+impl fmt::Display for InflateError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "deflate: {}", self.0)
+    }
+}
+
+impl std::error::Error for InflateError {}
+
+type Result<T> = std::result::Result<T, InflateError>;
+
+fn err<T>(msg: &str) -> Result<T> {
+    Err(InflateError(msg.to_string()))
+}
+
+const MAX_BITS: usize = 15;
+
+const LENGTH_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
+    163, 195, 227, 258,
+];
+const LENGTH_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
+];
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
+    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
+];
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
+    13,
+];
+const CODE_LENGTH_ORDER: [usize; 19] =
+    [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15];
+
+struct BitReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+    bitbuf: u64,
+    bitcnt: u32,
+}
+
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0, bitbuf: 0, bitcnt: 0 }
+    }
+
+    fn bits(&mut self, need: u32) -> Result<u32> {
+        while self.bitcnt < need {
+            let byte = *self.data.get(self.pos).ok_or_else(|| InflateError("unexpected end of input".into()))?;
+            self.pos += 1;
+            self.bitbuf |= (byte as u64) << self.bitcnt;
+            self.bitcnt += 8;
+        }
+        let val = (self.bitbuf & ((1u64 << need) - 1)) as u32;
+        self.bitbuf >>= need;
+        self.bitcnt -= need;
+        Ok(val)
+    }
+
+    /// Discard bits up to the next byte boundary.
+    fn align(&mut self) {
+        let drop = self.bitcnt % 8;
+        self.bitbuf >>= drop;
+        self.bitcnt -= drop;
+    }
+}
+
+/// Canonical Huffman table in the representation used by zlib's `puff`.
+struct Huffman {
+    count: [u16; MAX_BITS + 1],
+    symbol: Vec<u16>,
+}
+
+impl Huffman {
+    fn new(lengths: &[u8]) -> Result<Self> {
+        let mut count = [0u16; MAX_BITS + 1];
+        for &len in lengths {
+            count[len as usize] += 1;
+        }
+        // Reject over-subscribed codes. Incomplete codes are tolerated, as
+        // zlib does for single-code distance trees.
+        let mut left: i32 = 1;
+        for len in 1..=MAX_BITS {
+            left <<= 1;
+            left -= count[len] as i32;
+            if left < 0 {
+                return err("over-subscribed Huffman code");
+            }
+        }
+        let mut offs = [0u16; MAX_BITS + 2];
+        for len in 1..=MAX_BITS {
+            offs[len + 1] = offs[len] + count[len];
+        }
+        let mut symbol = vec![0u16; lengths.len()];
+        for (sym, &len) in lengths.iter().enumerate() {
+            if len != 0 {
+                symbol[offs[len as usize] as usize] = sym as u16;
+                offs[len as usize] += 1;
+            }
+        }
+        count[0] = 0;
+        Ok(Self { count, symbol })
+    }
+
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16> {
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for len in 1..=MAX_BITS {
+            code |= br.bits(1)? as i32;
+            let count = self.count[len] as i32;
+            if code < first + count {
+                return Ok(self.symbol[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first += count;
+            first <<= 1;
+            code <<= 1;
+        }
+        err("invalid Huffman code")
+    }
+}
+
+/// Decompress a raw DEFLATE stream. `max_output` bounds the decoded size.
+pub fn inflate(data: &[u8], max_output: usize) -> Result<Vec<u8>> {
+    let mut br = BitReader::new(data);
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let last = br.bits(1)?;
+        match br.bits(2)? {
+            0 => stored(&mut br, &mut out, max_output)?,
+            1 => {
+                let (lit, dist) = fixed_tables()?;
+                codes(&mut br, &mut out, &lit, &dist, max_output)?;
+            }
+            2 => {
+                let (lit, dist) = dynamic_tables(&mut br)?;
+                codes(&mut br, &mut out, &lit, &dist, max_output)?;
+            }
+            _ => return err("invalid block type"),
+        }
+        if last == 1 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+fn stored(br: &mut BitReader<'_>, out: &mut Vec<u8>, max_output: usize) -> Result<()> {
+    br.align();
+    let len = br.bits(16)? as usize;
+    let nlen = br.bits(16)? as usize;
+    if len != (!nlen & 0xffff) {
+        return err("stored block length check failed");
+    }
+    if out.len() + len > max_output {
+        return err("output exceeds limit");
+    }
+    for _ in 0..len {
+        out.push(br.bits(8)? as u8);
+    }
+    Ok(())
+}
+
+fn fixed_tables() -> Result<(Huffman, Huffman)> {
+    let mut lengths = [0u8; 288];
+    lengths[..144].fill(8);
+    lengths[144..256].fill(9);
+    lengths[256..280].fill(7);
+    lengths[280..].fill(8);
+    let lit = Huffman::new(&lengths)?;
+    let dist = Huffman::new(&[5u8; 30])?;
+    Ok((lit, dist))
+}
+
+fn dynamic_tables(br: &mut BitReader<'_>) -> Result<(Huffman, Huffman)> {
+    let nlen = br.bits(5)? as usize + 257;
+    let ndist = br.bits(5)? as usize + 1;
+    let ncode = br.bits(4)? as usize + 4;
+    if nlen > 286 || ndist > 30 {
+        return err("too many length or distance codes");
+    }
+    let mut cl_lengths = [0u8; 19];
+    for &idx in CODE_LENGTH_ORDER.iter().take(ncode) {
+        cl_lengths[idx] = br.bits(3)? as u8;
+    }
+    let cl = Huffman::new(&cl_lengths)?;
+
+    let mut lengths = vec![0u8; nlen + ndist];
+    let mut i = 0;
+    while i < nlen + ndist {
+        let sym = cl.decode(br)?;
+        match sym {
+            0..=15 => {
+                lengths[i] = sym as u8;
+                i += 1;
+            }
+            16 => {
+                if i == 0 {
+                    return err("repeat with no previous length");
+                }
+                let prev = lengths[i - 1];
+                let rep = 3 + br.bits(2)? as usize;
+                if i + rep > nlen + ndist {
+                    return err("too many code lengths");
+                }
+                lengths[i..i + rep].fill(prev);
+                i += rep;
+            }
+            17 => {
+                let rep = 3 + br.bits(3)? as usize;
+                if i + rep > nlen + ndist {
+                    return err("too many code lengths");
+                }
+                i += rep;
+            }
+            18 => {
+                let rep = 11 + br.bits(7)? as usize;
+                if i + rep > nlen + ndist {
+                    return err("too many code lengths");
+                }
+                i += rep;
+            }
+            _ => return err("invalid code length symbol"),
+        }
+    }
+    if lengths[256] == 0 {
+        return err("missing end-of-block code");
+    }
+    let lit = Huffman::new(&lengths[..nlen])?;
+    let dist = Huffman::new(&lengths[nlen..])?;
+    Ok((lit, dist))
+}
+
+fn codes(
+    br: &mut BitReader<'_>,
+    out: &mut Vec<u8>,
+    lit: &Huffman,
+    dist: &Huffman,
+    max_output: usize,
+) -> Result<()> {
+    loop {
+        let sym = lit.decode(br)? as usize;
+        if sym < 256 {
+            if out.len() >= max_output {
+                return err("output exceeds limit");
+            }
+            out.push(sym as u8);
+        } else if sym == 256 {
+            return Ok(());
+        } else {
+            let idx = sym - 257;
+            if idx >= 29 {
+                return err("invalid length symbol");
+            }
+            let len = LENGTH_BASE[idx] as usize + br.bits(LENGTH_EXTRA[idx] as u32)? as usize;
+            let dsym = dist.decode(br)? as usize;
+            if dsym >= 30 {
+                return err("invalid distance symbol");
+            }
+            let d = DIST_BASE[dsym] as usize + br.bits(DIST_EXTRA[dsym] as u32)? as usize;
+            if d > out.len() {
+                return err("distance too far back");
+            }
+            if out.len() + len > max_output {
+                return err("output exceeds limit");
+            }
+            let start = out.len() - d;
+            for k in 0..len {
+                let b = out[start + k];
+                out.push(b);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    const MAX: usize = 1 << 20;
+
+    #[test]
+    fn stored_block() {
+        let data = unhex("011400ebff73746f72656420626c6f636b207061796c6f6164");
+        assert_eq!(inflate(&data, MAX).unwrap(), b"stored block payload");
+    }
+
+    #[test]
+    fn fixed_huffman_block() {
+        let data = unhex("cb48cdc9c957c84022cbf38b72527414d2322b525314324ad3d27213f300");
+        assert_eq!(inflate(&data, MAX).unwrap(), b"hello hello hello world, fixed huffman");
+    }
+
+    #[test]
+    fn dynamic_huffman_block_with_matches() {
+        // zlib level 9, raw deflate, of b"carx xtask deflate test " * 20 + bytes(0..64)
+        let expected: Vec<u8> = b"carx xtask deflate test ".repeat(20).into_iter().chain(0u8..64).collect();
+        assert_eq!(expected.len(), 544);
+        let data = unhex("4b4e2caa50a828492cce5648494dcb492c495528492d2e51481e151f16e20c8c4ccc2cac6cec1c9c5cdc3cbc7cfc028242c222a262e2129252d232b272f20a8a4aca2aaa6aea1a9a5ada3aba7afa068646c626a666e6169656d636b676f600");
+        assert_eq!(data.len(), 95);
+        assert_eq!(inflate(&data, MAX).unwrap(), expected);
+    }
+
+    #[test]
+    fn rejects_bad_stored_length() {
+        let data = unhex("011400ebfe73746f72656420626c6f636b207061796c6f6164");
+        assert!(inflate(&data, MAX).is_err());
+    }
+
+    #[test]
+    fn rejects_output_over_limit() {
+        let data = unhex("011400ebff73746f72656420626c6f636b207061796c6f6164");
+        assert!(inflate(&data, 4).is_err());
+    }
+
+    #[test]
+    fn rejects_truncated_input() {
+        let data = unhex("cb48cdc9c957c84022cbf38b72527414");
+        assert!(inflate(&data, MAX).is_err());
+    }
+}
