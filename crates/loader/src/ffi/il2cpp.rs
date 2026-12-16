@@ -22,7 +22,7 @@ use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicUsize, Ordering
 use std::path::Path;
 use std::sync::OnceLock;
 
-use super::boot_platform::NativePlatform;
+use super::boot_platform::{self, Managed, NativePlatform};
 use super::clog::{clog, Arg};
 use super::{api_map, coreclr_iat, win};
 use crate::bootstrap::{c_file_name, c_folder_name, ENTRYPOINT_METHOD, ENTRYPOINT_TYPE};
@@ -37,25 +37,71 @@ pub const BOOTSTRAP_API_PROPERTY: &str = "CARX_BOOTSTRAP_API";
 /// The loader's half of the bootstrap's `Doorstop.Entrypoint.Start`, called
 /// by the generated shim through `CARX_BOOTSTRAP_API` (stdcall/x64 ABI):
 ///
-/// `int bootstrap_api(void* loadFrom, char16_t** logPath, char16_t** assemblyPath)`
+/// `int bootstrap_api(void* loadFrom, void* loadByName, void* httpClient,
+/// void* download, void* copy, void* describe, char16_t** logPath,
+/// char16_t** assemblyPath, char16_t** consoleLine)`
 ///
 /// Runs `managed_boot::prepare` (`BootstrapContext.FromEnvironment` through
-/// `Bootstrap.Prepare`) for the target's folder, `BepInEx\core`. `loadFrom`
-/// is the shim's `[UnmanagedCallersOnly]` `Assembly.LoadFrom` wrapper, used
-/// for `Bootstrap.RunDecoder`'s Iced load. Returns 1 with both paths (NUL-
+/// `Bootstrap.Prepare`) for the target's folder, `BepInEx\core`, with the
+/// shim's `[UnmanagedCallersOnly]` services (`boot_platform::Managed`):
+/// `Assembly.LoadFrom` for `Bootstrap.RunDecoder`'s Iced load,
+/// `Assembly.Load` for the framework assemblies the original loaded, and the
+/// original's `HttpClient` download. Returns 1 with both paths (NUL-
 /// terminated UTF-16 owned by the loader, valid for the process lifetime), or
-/// 0 after the failure has been logged and written to standard error as the
-/// C# `catch` does; the shim then returns.
-unsafe extern "system" fn bootstrap_api(load_from: *const c_void, log_path: *mut *const u16, assembly_path: *mut *const u16) -> i32 {
+/// 0 after the failure has been logged as the C# `catch` does, with the
+/// line the shim writes to `Console.Error`; the shim then returns.
+///
+/// A Rust panic in the preparation is caught here and handled as the C#
+/// `catch` handled an unexpected exception: logged, written to standard
+/// error, 0 returned, and the game keeps running.
+unsafe extern "system" fn bootstrap_api(
+    load_from: *const c_void,
+    load_by_name: *const c_void,
+    http_client: *const c_void,
+    download: *const c_void,
+    copy: *const c_void,
+    describe: *const c_void,
+    log_path: *mut *const u16,
+    assembly_path: *mut *const u16,
+    console_line: *mut *const u16,
+) -> i32 {
     let Some(state) = state() else { return 0 };
     let target = state.config.target_assembly.clone().unwrap_or_default();
     let core_dir_text = c_folder_name(&target);
     let core_dir = Path::new(&core_dir_text);
-    let mut platform = NativePlatform::new(core_dir).with_load_from(load_from as usize);
-    let Some((log, assembly)) = managed_boot::prepare(&mut platform, core_dir, Path::new(&state.doorstop_path)) else {
+    let managed = Managed {
+        load_from: load_from as usize,
+        load_by_name: load_by_name as usize,
+        http_client: http_client as usize,
+        download: download as usize,
+        copy: copy as usize,
+        describe: describe as usize,
+    };
+    crate::netfs::set_native(boot_platform::native_move, boot_platform::native_message);
+    boot_platform::attach_assembly_loader(managed.load_by_name);
+    let mut platform = NativePlatform::new(core_dir).with_managed(managed);
+    let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        managed_boot::prepare(&mut platform, core_dir, Path::new(&state.doorstop_path))
+    }));
+    boot_platform::attach_assembly_loader(0);
+    let prepared = match prepared {
+        Ok(p) => p,
+        Err(payload) => {
+            managed_boot::report_panic(&platform, core_dir, payload.as_ref());
+            None
+        }
+    };
+    let leak_str = |s: &str| Box::leak(win::wide(s).into_boxed_slice()).as_ptr();
+    let Some((log, assembly)) = prepared else {
+        if let Some(line) = platform.take_console_line()
+            && !console_line.is_null()
+        {
+            // SAFETY: the shim passes a valid out-pointer.
+            unsafe { *console_line = leak_str(&line) };
+        }
         return 0;
     };
-    let leak = |p: &Path| Box::leak(win::wide(&p.to_string_lossy()).into_boxed_slice()).as_ptr();
+    let leak = |p: &Path| leak_str(&p.to_string_lossy());
     if !log_path.is_null() && !assembly_path.is_null() {
         // SAFETY: the shim passes two valid out-pointers.
         unsafe {

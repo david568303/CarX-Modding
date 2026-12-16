@@ -8,4 +8,8 @@ version = "0.1.0"
 license = "MIT"
 
 [profile.release]
-panic = "abort"
+# Unwinding, so the loader can catch a panic in the bootstrap preparation
+# (`ffi::il2cpp::bootstrap_api`, `managed_boot::prepare`) and keep the game
+# running, as the original C# bootstrap's `catch` did. A panic reaching any
+# other `extern "system"`/`extern "C"` boundary still aborts (Rust 1.81+).
+panic = "unwind"

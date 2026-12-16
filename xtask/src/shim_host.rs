@@ -10,8 +10,9 @@
 //!
 //! * `CARX_FAKE_ICED=<path>`: first call the shim's `Assembly.LoadFrom`
 //!   callback with `path` and print `iced: ok` or
-//!   `iced: <type>|<message>|<file name>` and the stack trace;
-//! * `CARX_FAKE_RESULT=0`: report failure (the shim returns);
+//!   `iced: <type>|<message>`, its `ToString()` and stack trace;
+//! * `CARX_FAKE_RESULT=0`: report failure (the shim writes
+//!   `CARX_FAKE_CONSOLE`, if set, to standard error and returns);
 //! * otherwise return `CARX_FAKE_LOG` and `CARX_FAKE_ASSEMBLY` as the log and
 //!   BepInEx paths.
 //!
@@ -60,8 +61,20 @@ unsafe fn read_wide(p: *const u16) -> Option<String> {
     Some(String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, n) }))
 }
 
-/// The fake bootstrap API (see the module documentation).
-unsafe extern "system" fn fake_bootstrap(load_from: *const c_void, log: *mut *const u16, assembly: *mut *const u16) -> i32 {
+/// The fake bootstrap API (see the module documentation), with the shim's
+/// `bootstrap_api` signature.
+#[allow(clippy::too_many_arguments)]
+unsafe extern "system" fn fake_bootstrap(
+    load_from: *const c_void,
+    _load_by_name: *const c_void,
+    _http_client: *const c_void,
+    _download: *const c_void,
+    _copy: *const c_void,
+    _describe: *const c_void,
+    log: *mut *const u16,
+    assembly: *mut *const u16,
+    console_line: *mut *const u16,
+) -> i32 {
     if let Ok(path) = std::env::var("CARX_FAKE_ICED") {
         // SAFETY: the shim passes its [UnmanagedCallersOnly] LoadAssemblyForLoader.
         let f: LoadFromFn = unsafe { std::mem::transmute(load_from) };
@@ -74,12 +87,17 @@ unsafe extern "system" fn fake_bootstrap(load_from: *const c_void, log: *mut *co
         } else {
             // SAFETY: Marshal.StringToHGlobalUni strings or null.
             let (t, m, n) = unsafe { (read_wide(t), read_wide(m), read_wide(n)) };
-            println!("iced: {}|{}|{}", t.unwrap_or_default(), m.unwrap_or_default(), n.unwrap_or_else(|| "<null>".into()));
+            println!("iced: {}|{}", t.unwrap_or_default(), m.unwrap_or_default());
+            println!("iced text:\n{}", n.unwrap_or_default());
             // SAFETY: as above.
             println!("iced stack:\n{}", unsafe { read_wide(st) }.unwrap_or_default());
         }
     }
     if std::env::var("CARX_FAKE_RESULT").as_deref() == Ok("0") {
+        if let Ok(line) = std::env::var("CARX_FAKE_CONSOLE") {
+            // SAFETY: the shim passes a valid out-pointer.
+            unsafe { *console_line = leak(&line) };
+        }
         return 0;
     }
     // SAFETY: the shim passes two valid out-pointers.

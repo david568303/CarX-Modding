@@ -20,11 +20,13 @@ pub const OVERFLOW_MESSAGE: &str = "Arithmetic operation resulted in an overflow
 pub struct NetError {
     pub kind: &'static str,
     pub message: String,
+    /// The .NET stack trace at the throw (`crate::frames`), if any.
+    pub stack_trace: Option<String>,
 }
 
 impl NetError {
     pub fn new(kind: &'static str, message: impl Into<String>) -> Self {
-        NetError { kind, message: message.into() }
+        NetError { kind, message: message.into(), stack_trace: crate::frames::trace(&[]) }
     }
 
     /// An `InvalidDataException`.
@@ -40,6 +42,13 @@ impl NetError {
     /// A `BadImageFormatException` from `System.Reflection.Metadata`.
     pub fn bad_image(message: impl Into<String>) -> Self {
         NetError::new(BAD_IMAGE_FORMAT, message)
+    }
+
+    /// Thrown by the .NET API whose frames are `leaf` (innermost first),
+    /// called from the current shadow stack (`crate::frames`).
+    pub fn at(mut self, leaf: &[&str]) -> Self {
+        self.stack_trace = crate::frames::trace(leaf);
+        self
     }
 
     pub fn is_invalid_data(&self) -> bool {

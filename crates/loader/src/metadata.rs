@@ -25,8 +25,9 @@
 //! File I/O only; no `unsafe`.
 
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
+
+use carx_il2cpp::frames;
 
 use carx_il2cpp::cache::{self, InputFingerprint};
 use carx_il2cpp::native_decoder;
@@ -36,7 +37,8 @@ use carx_il2cpp::normalizer;
 
 use crate::dotnet;
 use crate::metadata_config;
-use crate::unity_libs::{io_error, BootError};
+use crate::netfs;
+use crate::unity_libs::BootError;
 
 /// The file locations the original reads and writes, derived as in
 /// `BootstrapContext.FromEnvironment`.
@@ -126,23 +128,9 @@ pub type LoadFrom<'a> = dyn Fn(&Path) -> Result<(), BootError> + 'a;
 // .NET file semantics
 // ---------------------------------------------------------------------------
 
-/// The exception a `File` call on `path` throws for `e`.
-fn file_error(e: &io::Error, path: &Path) -> BootError {
-    if e.kind() == io::ErrorKind::NotFound {
-        if path.parent().is_some_and(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
-            return BootError::new(
-                "System.IO.DirectoryNotFoundException",
-                format!("Could not find a part of the path '{}'.", path.display()),
-            );
-        }
-        return BootError::new("System.IO.FileNotFoundException", format!("Could not find file '{}'.", path.display()))
-            .with_file_name(path.display().to_string());
-    }
-    io_error(e, path)
-}
-
 fn net_error(e: NetError) -> BootError {
-    let b = BootError::new(e.kind, e.message.clone());
+    let mut b = BootError::new(e.kind, e.message.clone());
+    b.stack_trace = e.stack_trace.clone();
     // A FileNotFoundException carried through a decoder callback keeps its file name.
     if e.kind == carx_il2cpp::net::FILE_NOT_FOUND
         && let (Some(a), Some(z)) = (e.message.find('\''), e.message.rfind('\''))
@@ -153,13 +141,9 @@ fn net_error(e: NetError) -> BootError {
     b
 }
 
-fn read(path: &Path) -> Result<Vec<u8>, BootError> {
-    fs::read(path).map_err(|e| file_error(&e, path))
-}
-
 /// `File.Exists`: a regular file that can be queried.
 fn exists(path: &Path) -> bool {
-    path.is_file()
+    netfs::exists(path)
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -170,43 +154,20 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 
 /// `<path>.<Guid.NewGuid():N>.partial`.
 fn partial(path: &Path) -> PathBuf {
-    with_suffix(path, &format!(".{}.partial", dotnet::new_guid_n()))
+    netfs::partial(path)
 }
 
-fn create_parent(path: &Path) -> Result<(), BootError> {
-    match path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => fs::create_dir_all(parent).map_err(|e| file_error(&e, parent)),
-        _ => Ok(()),
-    }
-}
-
-/// `File.Move(from, to, overwrite: true)`.
-fn move_file(from: &Path, to: &Path) -> Result<(), BootError> {
-    fs::rename(from, to).map_err(|e| file_error(&e, from))
-}
-
-fn delete_if_exists(path: &Path) -> Result<(), BootError> {
-    if exists(path) {
-        fs::remove_file(path).map_err(|e| file_error(&e, path))?;
-    }
-    Ok(())
-}
-
-/// `Bootstrap.HashFile`: uppercase hex SHA-256.
+/// `Bootstrap.HashFile`: uppercase hex SHA-256 of `File.OpenRead(path)`.
 fn hash_file(path: &Path) -> Result<String, BootError> {
-    Ok(cache::hash_hex(&read(path)?))
+    frames::load(frames::loads::HASH);
+    let _frame = frames::enter(frames::HASH_FILE);
+    Ok(cache::hash_hex(&netfs::open_read_all(path)?))
 }
 
 /// `Bootstrap.AtomicWrite`: UTF-8 without a BOM to `<path>.<guid>.partial`,
 /// then moved over `path`; the temporary file never survives.
 pub fn atomic_write(path: &Path, text: &str) -> Result<(), BootError> {
-    create_parent(path)?;
-    let temporary = partial(path);
-    let result = fs::write(&temporary, text.as_bytes())
-        .map_err(|e| file_error(&e, &temporary))
-        .and_then(|()| move_file(&temporary, path));
-    let cleanup = delete_if_exists(&temporary);
-    result.and(cleanup)
+    netfs::atomic_write(path, text)
 }
 
 // ---------------------------------------------------------------------------
@@ -215,6 +176,7 @@ pub fn atomic_write(path: &Path, text: &str) -> Result<(), BootError> {
 
 /// `Bootstrap.Fingerprint(context)`.
 pub fn fingerprint(paths: &Paths) -> Result<InputFingerprint, BootError> {
+    let _frame = frames::enter(frames::FINGERPRINT);
     let game_assembly = hash_file(&paths.game_assembly)?;
     let unity_player = hash_file(&paths.unity_player)?;
     let metadata = hash_file(&paths.metadata)?;
@@ -323,7 +285,8 @@ pub fn parse_descriptor(text: &str) -> Result<Option<(Option<InputFingerprint>, 
 
 /// `Bootstrap.ValidateMetadata(path)`.
 pub fn validate_metadata(path: &Path) -> Result<(), BootError> {
-    let bytes = read(path)?;
+    let _frame = frames::enter(frames::VALIDATE_METADATA);
+    let bytes = netfs::open_read_all(path)?;
     cache::validate_metadata_header(&bytes).map_err(|e| match e {
         cache::CacheError::InvalidMetadata(m) => BootError::new("System.IO.InvalidDataException", m),
         other => BootError::new("System.IO.InvalidDataException", other.to_string()),
@@ -337,7 +300,9 @@ pub fn cache_is_valid(output: &Path, descriptor: &Path, expected: &InputFingerpr
         return false;
     }
     let Ok(bytes) = fs::read(descriptor) else { return false };
-    let Ok(Some((Some(inputs), Some(stored)))) = parse_descriptor(&dotnet::read_all_text(&bytes)) else {
+    let parsed = parse_descriptor(&dotnet::read_all_text(&bytes));
+    frames::load(if parsed.is_ok() { frames::loads::JSON_READ } else { frames::loads::JSON_READ_FAILED });
+    let Ok(Some((Some(inputs), Some(stored)))) = parsed else {
         return false;
     };
     if inputs != *expected {
@@ -355,13 +320,16 @@ pub fn cache_is_valid(output: &Path, descriptor: &Path, expected: &InputFingerpr
 
 /// `Bootstrap.Prepare(context, logPath, decode)`.
 pub fn prepare_with(paths: &Paths, log: &mut Log<'_>, decode: &mut Decode<'_>) -> Result<Prepared, BootError> {
+    let _frame = frames::enter(frames::PREPARE);
     let fingerprint_before = fingerprint(paths)?;
     let descriptor_path = cache::descriptor_path(&paths.output);
     let prepared = if cache_is_valid(&paths.output, &descriptor_path, &fingerprint_before) {
         log(CACHE_VALIDATED)?;
         Prepared::Cached
     } else {
-        create_parent(&paths.output)?;
+        if let Some(parent) = paths.output.parent().filter(|p| !p.as_os_str().is_empty()) {
+            netfs::create_directory(parent)?;
+        }
         let temporary = partial(&paths.output);
         let result = (|| -> Result<(), BootError> {
             decode(paths, &temporary, &mut *log)?;
@@ -372,21 +340,22 @@ pub fn prepare_with(paths: &Paths, log: &mut Log<'_>, decode: &mut Decode<'_>) -
                 return Err(BootError::new("System.IO.IOException", INPUTS_CHANGED));
             }
             let output_hash = hash_file(&temporary)?;
-            move_file(&temporary, &paths.output)?;
+            netfs::move_file(&temporary, &paths.output)?;
             for suffix in cache::SIDECAR_SUFFIXES {
                 let side = with_suffix(&temporary, suffix);
                 if exists(&side) {
-                    move_file(&side, &with_suffix(&paths.output, suffix))?;
+                    netfs::move_file(&side, &with_suffix(&paths.output, suffix))?;
                 }
             }
+            frames::load(frames::loads::JSON_WRITE);
             atomic_write(&descriptor_path, &(descriptor_json(&fingerprint_before, &output_hash) + "\n"))?;
             log(CACHE_PUBLISHED)
         })();
         // `finally`: an exception here replaces the pending one.
-        let mut cleanup = delete_if_exists(&temporary);
+        let mut cleanup = netfs::delete_if_exists(&temporary);
         for suffix in cache::SIDECAR_SUFFIXES {
             if cleanup.is_ok() {
-                cleanup = delete_if_exists(&with_suffix(&temporary, suffix));
+                cleanup = netfs::delete_if_exists(&with_suffix(&temporary, suffix));
             }
         }
         cleanup?;
@@ -414,7 +383,7 @@ fn relative_output(paths: &Paths) -> String {
 /// decoding, rewritten (UTF-8, no BOM) only if the text changes.
 fn configure_metadata_path(paths: &Paths) -> Result<(), BootError> {
     let value = metadata_config::metadata_path_value(&relative_output(paths));
-    let original = if exists(&paths.config) { dotnet::read_all_text(&read(&paths.config)?) } else { String::new() };
+    let original = if exists(&paths.config) { netfs::read_all_text(&paths.config)? } else { String::new() };
     let updated = metadata_config::update_config_setting(&original, metadata_config::GLOBAL_METADATA_PATH, &value);
     if original != updated {
         atomic_write(&paths.config, &updated)?;
@@ -437,10 +406,11 @@ pub fn run_decoder(
     temporary: &Path,
     log: &mut Log<'_>,
 ) -> Result<(), BootError> {
+    let _frame = frames::enter(frames::RUN_DECODER);
     match load_from {
         Some(load) => load(&paths.disassembler)?,
         None => {
-            let iced = read(&paths.disassembler)?;
+            let iced = netfs::read_all_bytes(&paths.disassembler)?;
             if let Err(e) = crate::clrmeta::load_from_check(&iced) {
                 return Err(BootError::new("System.BadImageFormatException", e.message(&paths.disassembler.display().to_string())));
             }
@@ -451,36 +421,49 @@ pub fn run_decoder(
 
 /// `MetadataNormalizer.Decode(context, output, log)`.
 pub fn decode(paths: &Paths, product_version: &str, output: &Path, log: &mut Log<'_>) -> Result<(), BootError> {
+    let _frame = frames::enter(frames::DECODE);
+    // `ReadEmbeddedVersion`: `File.OpenRead`, the size limit, then the bytes.
     let mut read_player = || -> Result<Vec<u8>, NetError> {
-        let len = fs::metadata(&paths.unity_player).map(|m| m.len()).map_err(|e| boot_to_net(file_error(&e, &paths.unity_player)))?;
-        if len as i64 > normalizer::MAX_UNVERSIONED_PLAYER_SIZE {
+        let bytes = netfs::open_read_all(&paths.unity_player).map_err(boot_to_net)?;
+        if bytes.len() as i64 > normalizer::MAX_UNVERSIONED_PLAYER_SIZE {
             return Err(NetError::invalid(
                 "UnityPlayer.dll has no PE product version and exceeds the fallback scan limit.",
             ));
         }
-        read(&paths.unity_player).map_err(boot_to_net)
+        Ok(bytes)
     };
     let (unity, version) = normalizer::get_schema(Some(product_version), &mut read_player).map_err(net_error)?;
-    let raw = read(&paths.metadata)?;
+    let raw = netfs::read_all_bytes(&paths.metadata)?;
     let (normalized, evidence) = if normalizer::is_standard(&raw) {
         let validation = normalizer::validate_standard(&raw, version).map_err(net_error)?;
         (raw.clone(), normalizer::standard_evidence(validation))
     } else {
-        let game = read(&paths.game_assembly)?;
+        // `new Image(gamePath)` opens it with `File.OpenRead`.
+        frames::load(frames::loads::INFER);
+        let game = {
+            let _infer = frames::enter(frames::INFER);
+            let _ctor = frames::enter(frames::IMAGE_CTOR);
+            netfs::open_read_all(&paths.game_assembly)?
+        };
+        // `ReadIni`: `File.ReadLines(path)`.
         let mut read_map = || -> Result<Option<String>, NetError> {
             if !exists(&paths.api_map) {
                 return Ok(None);
             }
-            Ok(Some(dotnet::read_all_text(&read(&paths.api_map).map_err(boot_to_net)?)))
+            let _frame = frames::enter(frames::IMAGE_READ_INI);
+            let bytes = fs::read(&paths.api_map)
+                .map_err(|e| boot_to_net(netfs::file_error(&e, &paths.api_map, frames::READ_LINES)))?;
+            Ok(Some(dotnet::read_all_text(&bytes)))
         };
         let native = native_decoder::infer(&game, &mut read_map).map_err(net_error)?;
         normalizer::normalize(&raw, version, &native).map_err(net_error)?
     };
     let game_sha256 = hash_file(&paths.game_assembly)?.to_ascii_lowercase();
     let evidence = normalizer::finish_evidence(evidence, version, &unity, &raw, &normalized, &game_sha256);
-    fs::write(output, &normalized).map_err(|e| file_error(&e, output))?;
+    netfs::write_all_bytes(output, &normalized)?;
     let evidence_path = with_suffix(output, ".evidence.json");
-    fs::write(&evidence_path, netjson::write_indented(&evidence) + "\n").map_err(|e| file_error(&e, &evidence_path))?;
+    frames::load(frames::loads::JSON_WRITE);
+    netfs::write_all_text(&evidence_path, &(netjson::write_indented(&evidence) + "\n"))?;
     log(&format!("Validated metadata schema {version} for Unity {unity} in process."))
 }
 
@@ -492,7 +475,9 @@ fn boot_to_net(e: BootError) -> NetError {
         "System.IO.DirectoryNotFoundException" => "System.IO.DirectoryNotFoundException",
         _ => carx_il2cpp::net::IO,
     };
-    NetError::new(kind, e.message)
+    let mut n = NetError::new(kind, e.message);
+    n.stack_trace = e.stack_trace;
+    n
 }
 
 #[cfg(test)]
