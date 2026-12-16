@@ -34,6 +34,7 @@ pub mod metadata;
 pub mod metadata_config;
 pub mod netfs;
 pub mod unity_libs;
+pub mod version_resource;
 pub mod winpath;
 pub mod zipread;
 
