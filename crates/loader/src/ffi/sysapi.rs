@@ -4,9 +4,9 @@
 //! * [`http_get`]: `HttpClient.GetAsync` + bounded read (`UnityBaseLibraries.Download`)
 //!   over Winsock + Schannel as .NET 6's `SocketsHttpHandler` does it
 //!   (`engine`); WinHTTP only resolves IE / auto-detect / PAC proxies.
-//! * [`product_version`]: `FileVersionInfo.GetVersionInfo(path).ProductVersion`
+//! * [`product_version`] is `FileVersionInfo.GetVersionInfo(path).ProductVersion`
 //!   through the system `version.dll`, with .NET's code-page fallback order.
-//! * [`now_round_trip`]: `DateTimeOffset.Now.ToString("O")`.
+//! * [`now_round_trip`] is `DateTimeOffset.Now.ToString("O")`.
 //!
 //! The system DLLs are loaded by full path from `System32`, so the loader's
 //! own `winhttp.dll` proxy (or a `version.dll` proxy) is never picked up.
@@ -300,15 +300,15 @@ pub fn http_get(url: &str, timeout: Duration, limit: u64) -> Result<Option<Vec<u
         // most 50 hops, never HTTPS to HTTP; otherwise the 3xx response is
         // returned (and fails EnsureSuccessStatusCode). The redirect
         // response is disposed (drained) first.
-        if matches!(resp.status, 300 | 301 | 302 | 303 | 307 | 308) {
-            if let Some(next) = resp.location.as_deref().and_then(|l| resolve_location(&current, l)) {
-                let downgrade = target.secure && next.to_ascii_lowercase().starts_with("http://");
-                if redirects < MAX_REDIRECTS && !downgrade {
-                    redirects += 1;
-                    resp.dispose();
-                    current = next;
-                    continue;
-                }
+        if matches!(resp.status, 300 | 301 | 302 | 303 | 307 | 308)
+            && let Some(next) = resp.location.as_deref().and_then(|l| resolve_location(&current, l))
+        {
+            let downgrade = target.secure && next.to_ascii_lowercase().starts_with("http://");
+            if redirects < MAX_REDIRECTS && !downgrade {
+                redirects += 1;
+                resp.dispose();
+                current = next;
+                continue;
             }
         }
 
@@ -722,12 +722,12 @@ mod system_proxy {
                     oldest = Some((uri, t));
                 }
             }
-            if self.current.is_none() {
-                if let Some((uri, _)) = oldest {
-                    renew(&uri);
-                    self.current = Some(uri.clone());
-                    return Some(uri);
-                }
+            if self.current.is_none()
+                && let Some((uri, _)) = oldest
+            {
+                renew(&uri);
+                self.current = Some(uri.clone());
+                return Some(uri);
             }
             None
         }
@@ -816,6 +816,8 @@ mod engine {
         Timeout,
         /// The TLS handshake failed.
         Tls,
+        /// No data could be read without blocking (`Io::Poll`/`Io::None`).
+        Pending,
     }
 
     fn plain(error: HttpError) -> HopError {
@@ -829,7 +831,7 @@ mod engine {
         match f {
             Fault::Io(_) | Fault::Eof => HttpError::Transport(SEND_ERROR.into()),
             Fault::Http(m) => HttpError::Transport(m),
-            Fault::Timeout => timeout_for(phase),
+            Fault::Timeout | Fault::Pending => timeout_for(phase),
             Fault::Tls => HttpError::Transport(SSL_FAILED.into()),
         }
     }
@@ -1736,7 +1738,7 @@ mod engine {
                 (true, false) => {
                     // GetAlertMessageFromChain: the first chain status, in
                     // flag order (its last test is always true in 6.0).
-                    let first = if chain_errors == u32::MAX { 0 } else { chain_errors & chain_errors.wrapping_neg() };
+                    let first = if chain_errors == u32::MAX { 0 } else { chain_errors.isolate_lowest_one() };
                     Err(match first {
                         0x20 | 0x80 | 0x1_0000 => UNKNOWN_CA,
                         0x4 | 0x100_0000 => CERTIFICATE_REVOKED,
@@ -1884,6 +1886,18 @@ mod engine {
         idle_since: Instant,
         /// `_connectionClose`.
         close: bool,
+        /// How `fill` may wait for data.
+        io: Io,
+    }
+
+    /// How `Conn::fill` reads: blocking (with the deadline), only what can
+    /// be read without blocking (an async read that completes
+    /// synchronously), or not at all (parse what is buffered).
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Io {
+        Block,
+        Poll,
+        None,
     }
 
     impl Conn {
@@ -1900,6 +1914,7 @@ mod engine {
                     deadline,
                     idle_since: Instant::now(),
                     close: false,
+                    io: Io::Block,
                 }),
                 Err(ConnectError::Timeout) => Err((plain(HttpError::ConnectTimeout), false)),
                 Err(ConnectError::Failed(code)) => Err((
@@ -1933,11 +1948,17 @@ mod engine {
 
         /// `FillAsync`: at least one more byte in `buf`, or `Fault::Eof`.
         fn fill(&mut self) -> Result<(), Fault> {
+            if self.io == Io::None {
+                return Err(Fault::Pending);
+            }
             if self.buf.len() >= self.buffer_size {
                 self.buffer_size *= 2;
             }
             match &mut self.tls {
                 None => {
+                    if self.io == Io::Poll && !self.sock.readable_now() {
+                        return Err(Fault::Pending);
+                    }
                     let mut chunk = vec![0u8; self.buffer_size.max(READ_BUFFER_SIZE)];
                     let n = self.sock.recv(&mut chunk, self.deadline)?;
                     self.buf.extend_from_slice(&chunk[..n]);
@@ -1953,6 +1974,9 @@ mod engine {
                     }
                     if tls.decrypt(&mut self.sock, self.deadline)? {
                         continue;
+                    }
+                    if self.io == Io::Poll && !self.sock.readable_now() {
+                        return Err(Fault::Pending);
                     }
                     let mut chunk = [0u8; 16 * 1024];
                     match self.sock.recv(&mut chunk, self.deadline) {
@@ -2218,6 +2242,7 @@ mod engine {
         if conn.close || !conn.buf.is_empty() {
             return;
         }
+        conn.io = Io::Block;
         conn.idle_since = Instant::now();
         let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
         pool.retain(|(_, c)| c.idle_since.elapsed() < POOL_IDLE);
@@ -2314,7 +2339,7 @@ mod engine {
                     Err(match f {
                         Fault::Io(m) | Fault::Http(m) => HttpError::Transport(m),
                         Fault::Eof => HttpError::Transport(PREMATURE.into()),
-                        Fault::Timeout => HttpError::Canceled,
+                        Fault::Timeout | Fault::Pending => HttpError::Canceled,
                         Fault::Tls => HttpError::Transport(SSL_FAILED.into()),
                     })
                 }
@@ -2437,38 +2462,110 @@ mod engine {
             }
         }
 
-        /// Response disposal: the rest of the body is drained (at most
-        /// 1 MiB, within 2 s) so the connection can go back to the pool;
-        /// otherwise it is closed.
+        /// Response disposal (`HttpContentReadStream.Dispose`): a
+        /// Content-Length or chunked body still on the connection is drained
+        /// (`DrainOnDisposeAsync`) and the connection goes back to the pool
+        /// when that completes; any other body closes the connection.
+        ///
+        /// .NET 6.0.7 starts the drain on the disposing thread and it runs
+        /// synchronously for as long as reads complete synchronously (data
+        /// already received); at the first read that has to wait, `Dispose`
+        /// returns and the drain finishes in the background, so a request
+        /// sent meanwhile opens a new connection. The same here: the drain
+        /// polls until a read would block, then moves to a thread.
         pub fn dispose(mut self) {
-            let Some(conn) = self.conn.as_mut() else { return };
-            match &self.framing {
-                Framing::Done => {}
-                Framing::Close | Framing::Raw => {
-                    self.conn = None;
-                    return;
-                }
-                Framing::Length(n) if *n > DRAIN_MAX => {
-                    self.conn = None;
-                    return;
-                }
-                _ => {}
+            if self.conn.is_none() {
+                return;
             }
-            conn.deadline = Instant::now() + DRAIN_TIME;
-            let mut drained = 0u64;
+            match self.framing {
+                Framing::Done | Framing::Close | Framing::Raw => {
+                    self.conn = None;
+                    return;
+                }
+                Framing::Length(_) | Framing::Chunked { .. } => {}
+            }
+            let mut state = DrainState { drained: 0, timer: false };
+            if self.drain(&mut state, false) == Drain::Pending {
+                std::thread::spawn(move || {
+                    let _ = self.drain(&mut state, true);
+                });
+            }
+        }
+
+        /// `ContentLengthReadStream` / `ChunkedEncodingReadStream.DrainAsync`
+        /// (`maxDrainBytes` 1 MiB, the 2 s timer started before the first
+        /// read). `resume` continues a drain that stopped at `Pending`, with
+        /// blocking reads.
+        fn drain(&mut self, state: &mut DrainState, resume: bool) -> Drain {
+            let chunked = matches!(self.framing, Framing::Chunked { .. });
             let mut sink = vec![0u8; 16 * 1024];
-            while self.conn.is_some() && !matches!(self.framing, Framing::Done) {
-                match self.read_fault(&mut sink) {
-                    Ok(n) => {
-                        drained += n as u64;
-                        if drained > DRAIN_MAX {
-                            self.conn = None;
+            let mut parse = !resume;
+            loop {
+                if parse {
+                    let Some(conn) = self.conn.as_mut() else { return Drain::Failed };
+                    if chunked {
+                        state.drained += conn.buf.len() as u64;
+                    }
+                    conn.io = Io::None;
+                    loop {
+                        match self.read_fault(&mut sink) {
+                            Ok(0) | Err(Fault::Pending) => break,
+                            Ok(_) => {}
+                            Err(_) => {
+                                self.conn = None;
+                                return Drain::Failed;
+                            }
                         }
                     }
-                    Err(_) => self.conn = None,
+                    if matches!(self.framing, Framing::Done) {
+                        // `Finish`: `complete` returned the connection.
+                        return Drain::Done;
+                    }
+                    let over = match self.framing {
+                        Framing::Length(n) => !state.timer && n > DRAIN_MAX,
+                        _ => state.drained >= DRAIN_MAX,
+                    };
+                    if over {
+                        self.conn = None;
+                        return Drain::Failed;
+                    }
+                }
+                parse = true;
+                let Some(conn) = self.conn.as_mut() else { return Drain::Failed };
+                if !state.timer {
+                    state.timer = true;
+                    conn.deadline = Instant::now() + DRAIN_TIME;
+                }
+                conn.io = if resume { Io::Block } else { Io::Poll };
+                match conn.fill() {
+                    Ok(()) => {}
+                    Err(Fault::Pending) => return Drain::Pending,
+                    Err(_) => {
+                        self.conn = None;
+                        return Drain::Failed;
+                    }
                 }
             }
         }
+    }
+
+    /// Progress of a response drain across the synchronous and background
+    /// parts.
+    struct DrainState {
+        /// `drainedBytes` of the chunked drain.
+        drained: u64,
+        /// The 2 s drain timer is running (`conn.deadline`).
+        timer: bool,
+    }
+
+    #[derive(PartialEq, Eq)]
+    enum Drain {
+        /// Fully read; the connection is back in the pool.
+        Done,
+        /// Over the limits or failed; the connection is closed.
+        Failed,
+        /// A read would block (synchronous part only).
+        Pending,
     }
 
     // -----------------------------------------------------------------------
@@ -2554,15 +2651,13 @@ mod engine {
                     let Some(token) = digest_token(&cred, method, auth_uri, &digest_params(&data), &random_alnum()) else { break };
                     resp.dispose();
                     resp = send_with_retry(key, open, text, Some(&format!("Digest {token}")), deadline, connect)?;
-                    if resp.status == 407 {
-                        if let Some(again) = challenge(&resp.head, "Digest").map(digest_params) {
-                            if again.iter().any(|(k, v)| k.eq_ignore_ascii_case("stale") && v == "true") {
-                                if let Some(token) = digest_token(&cred, method, auth_uri, &again, &random_alnum()) {
-                                    resp.dispose();
-                                    resp = send_with_retry(key, open, text, Some(&format!("Digest {token}")), deadline, connect)?;
-                                }
-                            }
-                        }
+                    if resp.status == 407
+                        && let Some(again) = challenge(&resp.head, "Digest").map(digest_params)
+                        && again.iter().any(|(k, v)| k.eq_ignore_ascii_case("stale") && v == "true")
+                        && let Some(token) = digest_token(&cred, method, auth_uri, &again, &random_alnum())
+                    {
+                        resp.dispose();
+                        resp = send_with_retry(key, open, text, Some(&format!("Digest {token}")), deadline, connect)?;
                     }
                 }
                 _ => {
@@ -2582,10 +2677,12 @@ mod engine {
                         resp.conn = None;
                         open()?
                     } else {
-                        drain_keep(&mut resp).map_or_else(|| open(), Ok)?
+                        match drain_keep(&mut resp) {
+                            Some(c) => c,
+                            None => open()?,
+                        }
                     };
-                    loop {
-                        let Some(token) = nt.step(&input) else { break };
+                    while let Some(token) = nt.step(&input) {
                         if token.is_empty() {
                             break;
                         }
@@ -2965,12 +3062,12 @@ mod engine {
         append_kv(&mut sb, "uri", uri, true, true);
         let qop_given = get("qop");
         let mut qop = "auth";
-        if let Some(q) = qop_given {
-            if let Some(i1) = q.find("auth-int") {
-                let i2 = q.find("auth");
-                if i2 == Some(i1) && q[i1 + 8..].find("auth").is_none() {
-                    qop = "auth-int";
-                }
+        if let Some(q) = qop_given
+            && let Some(i1) = q.find("auth-int")
+        {
+            let i2 = q.find("auth");
+            if i2 == Some(i1) && q[i1 + 8..].find("auth").is_none() {
+                qop = "auth-int";
             }
         }
         let mut a1 = format!("{}:{realm}:{}", cred.user, cred.password);
@@ -3842,11 +3939,11 @@ pub(crate) mod proxy {
         if host.is_empty() {
             return None;
         }
-        if host.bytes().next()?.is_ascii_digit() {
-            if let Some(v4) = ipv4(host) {
-                let loopback = v4.starts_with("127.");
-                return Some((v4.clone(), v4, HostKind::IPv4, loopback));
-            }
+        if host.bytes().next()?.is_ascii_digit()
+            && let Some(v4) = ipv4(host)
+        {
+            let loopback = v4.starts_with("127.");
+            return Some((v4.clone(), v4, HostKind::IPv4, loopback));
         }
         if host == "loopback" {
             return Some(("localhost".into(), "localhost".into(), HostKind::Dns, true));
@@ -3875,9 +3972,13 @@ pub(crate) mod proxy {
         Some((lower, idn, HostKind::Dns, host == "localhost"))
     }
 
+    /// `parse_uri`'s result: secure, host, IDN host, port, host kind,
+    /// loopback, user info, path.
+    type ParsedUri = (bool, String, String, u16, HostKind, bool, String, String);
+
     /// `new Uri(s)` for an `http://` or `https://` string, reduced to the
     /// parts used here. `None` where the constructor throws.
-    fn parse_uri(s: &str) -> Option<(bool, String, String, u16, HostKind, bool, String, String)> {
+    fn parse_uri(s: &str) -> Option<ParsedUri> {
         let lower = s.get(..8).map(str::to_ascii_lowercase).unwrap_or_else(|| s.to_ascii_lowercase());
         let (secure, rest) = if lower.starts_with("https://") {
             (true, &s[8..])
@@ -4002,33 +4103,34 @@ pub(crate) mod proxy {
         let mut i = 0;
         let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
         while i < b.len() {
-            if b[i] == b'%' && i + 2 < b.len() {
-                if let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2])) {
-                    // Collect one UTF-8 sequence of escapes.
-                    let first = h * 16 + l;
-                    let need = match first {
-                        0x00..=0x7F => 1,
-                        0xC2..=0xDF => 2,
-                        0xE0..=0xEF => 3,
-                        0xF0..=0xF4 => 4,
-                        _ => 0,
-                    };
-                    let mut seq = vec![first];
-                    let mut j = i + 3;
-                    while need > 0 && seq.len() < need && b.get(j) == Some(&b'%') {
-                        match (b.get(j + 1).and_then(|&c| hex(c)), b.get(j + 2).and_then(|&c| hex(c))) {
-                            (Some(h), Some(l)) => {
-                                seq.push(h * 16 + l);
-                                j += 3;
-                            }
-                            _ => break,
+            if b[i] == b'%'
+                && i + 2 < b.len()
+                && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+            {
+                // Collect one UTF-8 sequence of escapes.
+                let first = h * 16 + l;
+                let need = match first {
+                    0x00..=0x7F => 1,
+                    0xC2..=0xDF => 2,
+                    0xE0..=0xEF => 3,
+                    0xF0..=0xF4 => 4,
+                    _ => 0,
+                };
+                let mut seq = vec![first];
+                let mut j = i + 3;
+                while need > 0 && seq.len() < need && b.get(j) == Some(&b'%') {
+                    match (b.get(j + 1).and_then(|&c| hex(c)), b.get(j + 2).and_then(|&c| hex(c))) {
+                        (Some(h), Some(l)) => {
+                            seq.push(h * 16 + l);
+                            j += 3;
                         }
+                        _ => break,
                     }
-                    if need > 0 && seq.len() == need && std::str::from_utf8(&seq).is_ok() {
-                        out.extend_from_slice(&seq);
-                        i = j;
-                        continue;
-                    }
+                }
+                if need > 0 && seq.len() == need && std::str::from_utf8(&seq).is_ok() {
+                    out.extend_from_slice(&seq);
+                    i = j;
+                    continue;
                 }
             }
             out.push(b[i]);
@@ -4419,21 +4521,20 @@ pub(crate) mod proxy {
             if target.loopback {
                 return Choice::Direct;
             }
-            if matches!(target.kind, HostKind::IPv4 | HostKind::IPv6) {
-                if let Ok(ip) = target.idn_host.parse::<std::net::IpAddr>() {
-                    if local_ips().iter().any(|(a, scope)| *a == ip && (ip.is_ipv4() || *scope == 0)) {
-                        return Choice::Direct;
-                    }
-                }
+            if matches!(target.kind, HostKind::IPv4 | HostKind::IPv6)
+                && let Ok(ip) = target.idn_host.parse::<std::net::IpAddr>()
+                && local_ips().iter().any(|(a, scope)| *a == ip && (ip.is_ipv4() || *scope == 0))
+            {
+                return Choice::Direct;
             }
             if target.kind != HostKind::IPv6 && !target.idn_host.contains('.') {
                 return Choice::Direct;
             }
         }
-        if let Some(b) = &bypass {
-            if b.iter().any(|e| star_match(&target.idn_host, e)) {
-                return Choice::Direct;
-            }
+        if let Some(b) = &bypass
+            && b.iter().any(|e| star_match(&target.idn_host, e))
+        {
+            return Choice::Direct;
         }
         Choice::List(multi_parse(cfg.proxy.as_deref().unwrap_or(""), target.secure))
     }
