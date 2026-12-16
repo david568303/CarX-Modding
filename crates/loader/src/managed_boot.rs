@@ -19,6 +19,8 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use carx_il2cpp::frames;
+
 use crate::dotnet;
 use crate::metadata;
 use crate::unity_libs::{self, BootError, Host};
@@ -60,6 +62,7 @@ pub fn context_from_environment(
     core_directory: &Path,
     decoder: &Path,
 ) -> Result<Context, BootError> {
+    let _frame = frames::enter(frames::FROM_ENVIRONMENT);
     let process_path = platform
         .env("DOORSTOP_PROCESS_PATH")
         .filter(|p| !p.trim().is_empty())
@@ -128,15 +131,43 @@ pub fn append_log(path: &Path, timestamp: &str, message: &str) -> io::Result<()>
 /// sets `DOORSTOP_INVOKE_DLL_PATH` and starts BepInEx in managed code. Any
 /// failure is logged (and written to standard error) as the C# `catch` does,
 /// and `None` is returned.
+///
+/// A Rust panic during the preparation is handled like an unexpected .NET
+/// exception in the original: caught, logged and written to standard error,
+/// and `None` is returned so the game keeps running.
 pub fn prepare(platform: &mut dyn Platform, core_directory: &Path, decoder: &Path) -> Option<(PathBuf, PathBuf)> {
+    let _frame = frames::enter(frames::START);
+    frames::load(frames::loads::START);
     let mut log_path: Option<PathBuf> = None;
-    match run(platform, core_directory, decoder, &mut log_path) {
-        Ok(path) => Some((log_path.unwrap_or_default(), path)),
-        Err(error) => {
+    let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(platform, core_directory, decoder, &mut log_path)));
+    match outcome {
+        Ok(Ok(path)) => Some((log_path.unwrap_or_default(), path)),
+        Ok(Err(error)) => {
             report_failure(platform, log_path, &error);
             None
         }
+        Err(payload) => {
+            report_failure(platform, log_path, &panic_error(payload.as_ref()));
+            None
+        }
     }
+}
+
+/// The exception logged for a Rust panic: there is no .NET counterpart, so
+/// it reads as an unexpected `System.Exception` thrown in `Start`.
+pub fn panic_error(payload: &(dyn std::any::Any + Send)) -> BootError {
+    let detail = payload
+        .downcast_ref::<&str>()
+        .map(|s| (*s).to_string())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "unknown panic".to_string());
+    BootError::new("System.Exception", format!("The CarX loader failed unexpectedly: {detail}"))
+}
+
+/// [`report_failure`] for a panic caught outside [`prepare`] (the log is
+/// the BepInEx one next to `core_directory`).
+pub fn report_panic(platform: &dyn Platform, core_directory: &Path, payload: &(dyn std::any::Any + Send)) {
+    report_failure(platform, Some(log_path(core_directory)), &panic_error(payload));
 }
 
 /// The `catch` block of `Entrypoint.Start`, also used when the BepInEx entry
@@ -161,17 +192,14 @@ fn run(
     let player = &context.metadata.unity_player;
     let product = platform
         .product_version(player)
-        .map_err(|p| BootError::new("System.IO.FileNotFoundException", p))?
+        .map_err(|p| BootError::new("System.IO.FileNotFoundException", p).at(frames::GET_VERSION_INFO))?
         .unwrap_or_default();
     let version = dotnet::unity_version_from_product_version(&product).map_err(|m| {
-        let kind = if m.starts_with("UnityPlayer") {
-            "System.IO.InvalidDataException"
-        } else if m.starts_with("Value was") {
-            "System.OverflowException"
-        } else {
-            "System.FormatException"
-        };
-        BootError::new(kind, m)
+        if m.starts_with("UnityPlayer") {
+            return BootError::new("System.IO.InvalidDataException", m);
+        }
+        let kind = if m.starts_with("Value was") { "System.OverflowException" } else { "System.FormatException" };
+        BootError::new(kind, m).at(frames::VERSION_PARSE)
     })?;
 
     unity_libs::prepare(platform, &context.bepinex_root, &context.metadata.config, &log_path, version)?;
@@ -190,8 +218,24 @@ pub fn log_path(core_directory: &Path) -> PathBuf {
     core_directory.parent().map(Path::to_path_buf).unwrap_or_default().join("metadata-bootstrap.log")
 }
 
-fn log(platform: &mut dyn Platform, log_path: &Path, message: &str) -> Result<(), BootError> {
-    platform.log(message).map_err(|e| unity_libs::io_error(&e, log_path))
+/// `Bootstrap.Log(logPath, message)`. A failure is `Directory.CreateDirectory`'s
+/// when the log's folder is missing, else `File.AppendAllText`'s.
+pub(crate) fn log(platform: &mut dyn Platform, log_path: &Path, message: &str) -> Result<(), BootError> {
+    frames::load(frames::loads::LOG);
+    let _frame = frames::enter(frames::LOG);
+    platform.log(message).map_err(|e| log_error(&e, log_path))
+}
+
+/// The exception of a failed `Bootstrap.Log` write: `Directory.CreateDirectory`'s
+/// when the log's folder cannot be created, else `File.AppendAllText`'s.
+pub(crate) fn log_error(e: &io::Error, log_path: &Path) -> BootError {
+    match log_path.parent().filter(|p| !p.as_os_str().is_empty() && !p.is_dir()) {
+        Some(parent) => match crate::netfs::create_directory(parent) {
+            Err(error) => error,
+            Ok(()) => crate::netfs::file_error(e, log_path, frames::APPEND_ALL_TEXT),
+        },
+        None => crate::netfs::file_error(e, log_path, frames::APPEND_ALL_TEXT),
+    }
 }
 
 /// Writes through [`append_log`] to `log_path`; the loader's [`Host::log`].
@@ -216,7 +260,7 @@ mod tests {
 
     impl Host for Fake {
         fn fetch(&mut self, _url: &str) -> Result<Option<Vec<u8>>, DownloadError> {
-            Err(DownloadError("offline".into()))
+            Err(DownloadError::Message("offline".into()))
         }
         fn elapsed(&self) -> Duration {
             Duration::ZERO
@@ -235,6 +279,9 @@ mod tests {
             "T".into()
         }
         fn product_version(&self, _path: &Path) -> Result<Option<String>, String> {
+            if self.product.as_ref().is_ok_and(|p| p.as_deref() == Some("panic")) {
+                panic!("test panic");
+            }
             self.product.clone()
         }
         fn env(&self, name: &str) -> Option<String> {
@@ -258,7 +305,7 @@ mod tests {
         let text = fs::read_to_string(cwd.join("metadata-bootstrap.log")).unwrap();
         assert_eq!(
             text,
-            "[T] BepInEx metadata preparation failed; the plugin loader was not started. System.InvalidOperationException: DOORSTOP_PROCESS_PATH was not supplied by Doorstop.\r\n"
+            "[T] BepInEx metadata preparation failed; the plugin loader was not started. System.InvalidOperationException: DOORSTOP_PROCESS_PATH was not supplied by Doorstop.\r\n   at BepInEx.MetadataBootstrap.BootstrapContext.FromEnvironment()\r\n   at Doorstop.Entrypoint.Start()\r\n"
         );
         assert_eq!(f.stderr.borrow().len(), 1);
         fs::remove_dir_all(&cwd).unwrap();
@@ -279,7 +326,32 @@ mod tests {
         };
         assert!(prepare(&mut f, &core, Path::new("winhttp.dll")).is_none());
         let text = fs::read_to_string(&log).unwrap();
-        assert!(text.ends_with("System.IO.InvalidDataException: UnityPlayer has no recognized Unity version.\r\n"));
+        assert!(text.ends_with("System.IO.InvalidDataException: UnityPlayer has no recognized Unity version.\r\n   at Doorstop.Entrypoint.Start()\r\n"));
+        fs::remove_dir_all(&game).unwrap();
+    }
+
+    #[test]
+    fn a_panic_is_reported_like_an_unexpected_exception() {
+        let game = std::env::temp_dir().join(format!("carx-mb-{}", dotnet::new_guid_n()));
+        let core = game.join("BepInEx").join("core");
+        fs::create_dir_all(&core).unwrap();
+        let log = game.join("BepInEx").join("metadata-bootstrap.log");
+        let mut f = Fake {
+            env: vec![("DOORSTOP_PROCESS_PATH".into(), game.join("Game.exe").to_string_lossy().into_owned())],
+            product: Ok(Some("panic".into())),
+            log_path: RefCell::new(Some(log.clone())),
+            stderr: RefCell::new(vec![]),
+            cwd: game.clone(),
+        };
+        let depth = frames::depth();
+        assert!(prepare(&mut f, &core, Path::new("winhttp.dll")).is_none());
+        assert_eq!(frames::depth(), depth);
+        let text = fs::read_to_string(&log).unwrap();
+        assert_eq!(
+            text,
+            "[T] BepInEx metadata preparation failed; the plugin loader was not started. System.Exception: The CarX loader failed unexpectedly: test panic\r\n   at Doorstop.Entrypoint.Start()\r\n"
+        );
+        assert_eq!(f.stderr.borrow().len(), 1);
         fs::remove_dir_all(&game).unwrap();
     }
 

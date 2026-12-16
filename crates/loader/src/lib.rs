@@ -32,6 +32,7 @@ pub mod log;
 pub mod managed_boot;
 pub mod metadata;
 pub mod metadata_config;
+pub mod netfs;
 pub mod unity_libs;
 pub mod winpath;
 pub mod zipread;

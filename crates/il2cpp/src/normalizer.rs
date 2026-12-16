@@ -184,6 +184,16 @@ pub fn schema_from_embedded(player: &[u8]) -> NetResult<(String, i32)> {
     // `Encoding.Unicode.GetString`: invalid units become U+FFFD, a trailing
     // odd byte one more U+FFFD. Neither is an ASCII character, so matching
     // over the raw units is the same.
+    let first = embedded_match(player)?;
+    match first {
+        Some(m) => schema_of(m),
+        None => invalid("Cannot read a Unity product version from UnityPlayer.dll."),
+    }
+}
+
+/// The match `ReadEmbeddedVersion` returns: the first version in the UTF-16
+/// text, rejecting a second, different one.
+fn embedded_match(player: &[u8]) -> NetResult<Option<VersionMatch>> {
     let mut units: Vec<u16> = player.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
     if player.len() % 2 == 1 {
         units.push(0xFFFD);
@@ -198,21 +208,27 @@ pub fn schema_from_embedded(player: &[u8]) -> NetResult<(String, i32)> {
             next = other.index + other.value.len();
         }
     }
-    match first {
-        Some(m) => schema_of(m),
-        None => invalid("Cannot read a Unity product version from UnityPlayer.dll."),
-    }
+    Ok(first)
 }
 
 /// `GetSchema(playerPath)` given the trimmed `ProductVersion` and a reader for
-/// the player's bytes (used only when the product version is empty).
+/// the player's bytes (`ReadEmbeddedVersion`'s `File.OpenRead`, size check and
+/// read; used only when the product version is empty).
 pub fn get_schema(
     product_version: Option<&str>,
     read_player: &mut dyn FnMut() -> NetResult<Vec<u8>>,
 ) -> NetResult<(String, i32)> {
+    let _frame = crate::frames::enter(crate::frames::GET_SCHEMA);
     let product = product_version.map(|p| p.trim_matches(char::is_whitespace)).unwrap_or("");
     if product.is_empty() {
-        schema_from_embedded(&read_player()?)
+        let first = {
+            let _frame = crate::frames::enter(crate::frames::READ_EMBEDDED_VERSION);
+            embedded_match(&read_player()?)?
+        };
+        match first {
+            Some(m) => schema_of(m),
+            None => invalid("Cannot read a Unity product version from UnityPlayer.dll."),
+        }
     } else {
         schema_from_product_version(product)
     }
@@ -235,6 +251,7 @@ fn schema_of(m: VersionMatch) -> NetResult<(String, i32)> {
 
 /// `ValidateStandard(raw, version)`: the `validation` evidence object.
 pub fn validate_standard(raw: &[u8], version: i32) -> NetResult<Value> {
+    let _frame = crate::frames::enter(crate::frames::VALIDATE_STANDARD);
     if (raw.len() as i64) < i64::from(HEADER_SIZE) || i64::from(u32_at(raw, 4)) != i64::from(version) {
         return invalid("Standard metadata header does not match the engine's schema.");
     }
@@ -279,6 +296,7 @@ struct NativeRange<'a> {
 /// `Normalize(raw, version, native)`: the reconstructed metadata and the
 /// evidence properties in the order the C# adds them.
 pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<(Vec<u8>, Vec<(String, Value)>)> {
+    let _frame = crate::frames::enter(crate::frames::NORMALIZE);
     let length = native.header.length;
     if length < 12 * 31 || length % 12 != 0 || i64::from(length) > raw.len() as i64 - 4 {
         return invalid("Native metadata header length is outside the expected triple table bounds.");
@@ -441,6 +459,7 @@ pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<
 }
 
 fn find_layouts(file_size: i32, header_length: i32, candidates: &[Section]) -> NetResult<Vec<[Section; 31]>> {
+    let _frame = crate::frames::enter(crate::frames::FIND_LAYOUTS);
     struct Walker<'a> {
         file_size: i32,
         header_length: i32,
@@ -452,6 +471,7 @@ fn find_layouts(file_size: i32, header_length: i32, candidates: &[Section]) -> N
     }
     impl Walker<'_> {
         fn walk(&mut self, index: usize, position: i32) -> NetResult<()> {
+            let _frame = crate::frames::enter(crate::frames::WALK);
             self.visited += 1;
             if self.visited > 100_000 || self.layouts.len() >= 256 {
                 return invalid("Metadata layout exceeds its ambiguity bound.");
@@ -518,6 +538,7 @@ fn index_width(count: i32) -> i32 {
 }
 
 fn check_strides(sections: &[Section; 31], version: i32) -> NetResult<Widths> {
+    let _frame = crate::frames::enter(crate::frames::CHECK_STRIDES);
     let td = index_width(sections[19].count);
     let gc = index_width(sections[14].count);
     let parameter = if version >= 39 { index_width(sections[10].count) } else { 4 };
@@ -612,6 +633,7 @@ fn table<'a>(raw: &'a [u8], sections: &[Section; 31], clear: &'a [Option<Vec<u8>
 }
 
 fn validate_tables(raw: &[u8], sections: &[Section; 31], clear: &[Option<Vec<u8>>], widths: &Widths) -> NetResult<Value> {
+    let _frame = crate::frames::enter(crate::frames::VALIDATE_TABLES);
     let literals = table(raw, sections, clear, 0);
     if i64::from(sections[0].count) != i64::from(sections[1].count) + 1 || !matches_word(literals, 0, 0) {
         return invalid("String literal offsets and counts do not agree with literal data.");
@@ -708,6 +730,7 @@ fn validate_tables(raw: &[u8], sections: &[Section; 31], clear: &[Option<Vec<u8>
 }
 
 fn resolve_native_ranges<'a>(raw_length: i32, header: &[u8], native: &'a NativeDecoder) -> NetResult<Vec<NativeRange<'a>>> {
+    let _frame = crate::frames::enter(crate::frames::RESOLVE_NATIVE_RANGES);
     let mut ranges = Vec::new();
     let limit = header.len() as i64 - 4;
     for section in &native.sections {

@@ -77,7 +77,7 @@ fn cache_reuse_requires_input_and_output_identities() {
             Ok(())
         }, &mut |_, out, _| {
             calls.set(calls.get() + 1);
-            fs::write(out, valid_metadata()).map_err(|e| file_error(&e, out))
+            fs::write(out, valid_metadata()).map_err(|e| crate::netfs::file_error(&e, out, &[]))
         })
         .unwrap()
     };
@@ -106,7 +106,7 @@ fn cache_reuse_requires_input_and_output_identities() {
 #[test]
 fn bad_decoder_output_cannot_publish_config_or_cache() {
     let f = fixture("invalid");
-    let e = prepare_with(&f.paths, &mut |_| Ok(()), &mut |_, out, _| fs::write(out, "invalid").map_err(|e| file_error(&e, out)))
+    let e = prepare_with(&f.paths, &mut |_| Ok(()), &mut |_, out, _| fs::write(out, "invalid").map_err(|e| crate::netfs::file_error(&e, out, &[])))
         .unwrap_err();
     assert_eq!(e.kind, "System.IO.InvalidDataException");
     assert_eq!(e.message, "The decoder did not produce standard IL2CPP metadata.");
@@ -226,7 +226,7 @@ fn obfuscated_metadata_with_native_inference_and_api_map() {
 fn log_failure_propagates_and_missing_input_is_file_not_found() {
     let f = fixture("logfail");
     let e = prepare_with(&f.paths, &mut |_| Err(BootError::new("System.IO.IOException", "log")), &mut |_, out, _| {
-        fs::write(out, valid_metadata()).map_err(|e| file_error(&e, out))
+        fs::write(out, valid_metadata()).map_err(|e| crate::netfs::file_error(&e, out, &[]))
     })
     .unwrap_err();
     assert_eq!(e.message, "log");

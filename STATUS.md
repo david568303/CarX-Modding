@@ -13,7 +13,7 @@ untracked).
 | Original | Rust |
 |---|---|
 | UnityDoorstop C loader (`winhttp.dll`) | `crates/loader` (cdylib, shipped as `winhttp.dll`; the name only makes the game load it, its exports forward to the system DLL) |
-| C# `BepInEx.MetadataBootstrap.dll` | a generated managed shim of the same name (`xtask/src/shim.rs`, 5.5 KB, emitted by our own Rust code) for the managed steps of `Entrypoint.Start`, plus native code inside the loader (`managed_boot`, `unity_libs`, `metadata`) for `FromEnvironment` through `Bootstrap.Prepare` |
+| C# `BepInEx.MetadataBootstrap.dll` | a generated managed shim of the same name (`xtask/src/shim.rs`, 10.5 KB, emitted by our own Rust code, with the original's version resource and assembly attributes) for the managed steps of `Entrypoint.Start`, plus native code inside the loader (`managed_boot`, `unity_libs`, `metadata`) for `FromEnvironment` through `Bootstrap.Prepare` |
 | `CarX.Capstone.dll` (Capstone 5.0.9) | `crates/disasm` (`capstone.rs` view over the in-house decoder) — no longer shipped |
 | Iced (C# metadata decoding) | `crates/il2cpp` native decoder port over `crates/disasm` |
 | PowerShell `tools/*.ps1`, Python CLIs | `xtask` subcommands |
@@ -27,9 +27,32 @@ and `BepInEx.MetadataBootstrap.Bootstrap.Log` (same names, parameters and
 catch), calls that function for `BootstrapContext.FromEnvironment` through
 `Bootstrap.Prepare` (which logs its own failures), and then does
 `Assembly.LoadFrom`, `GetType`, `GetMethod` and `Invoke` of BepInEx in
-managed code inside the original's `try`/`catch`. The Iced
-`Assembly.LoadFrom` of `Bootstrap.RunDecoder` is also real managed code (an
-`[UnmanagedCallersOnly]` callback the shim passes to the loader).
+managed code inside the original's `try`/`catch`. The shim reads
+`CARX_BOOTSTRAP_API` and clears it (`AppContext.SetData(key, null)`), so
+`AppContext.GetData` returns `null` afterwards as in the original. It passes
+the loader `[UnmanagedCallersOnly]` services that run real managed code: the
+Iced `Assembly.LoadFrom` of `Bootstrap.RunDecoder`, `Assembly.Load` by name,
+the original `UnityBaseLibraries.Download` (its IL, with `HttpClient`), and
+`Console.Error.WriteLine` of a failure line.
+
+Stack traces: the loader keeps a shadow stack of the C# methods it is in
+(`carx_il2cpp::frames`) and gives every exception the original's frames:
+the .NET API's own frames (tables measured on .NET 6.0.7: `File.*`,
+`Directory.CreateDirectory`, `File.Move`, `FileVersionInfo`, `Version.Parse`,
+System.Reflection.Metadata's `PEReader`), then the original's methods up to
+the catching frame; exceptions from managed services keep their real frames.
+
+Loaded assemblies: `Start` references only `System.Runtime`, every service
+only assemblies the original had loaded before; the loader asks for the
+other framework assemblies by name at the points where the original's code
+loaded them (`frames::loads`, from `AppDomain.AssemblyLoad` traces of the
+original), so `AppDomain.GetAssemblies()` at BepInEx start has the same set
+in the same order.
+
+Panics: the release profile unwinds; `managed_boot::prepare` and
+`bootstrap_api` catch a panic and report it like an unexpected exception
+(logged, standard error, the game keeps running). A panic at any other
+`extern` boundary aborts, as before.
 
 Runtime test (not part of `cargo test`; needs a copy of the game's `dotnet`
 and `BepInEx\core`): `cargo run -p xtask -- shim-host --dotnet <copy>\dotnet
@@ -85,22 +108,32 @@ is a change to the original algorithms, not part of the port.
 - `coreclr_initialize` gets a second property, `CARX_BOOTSTRAP_API`, next to
   UnityDoorstop's `APP_PATHS`. An old `[Compatibility] metadata_bootstrap`
   key is ignored, as C ignores unknown keys.
-- Failures in the natively ported steps (`FromEnvironment` through
-  `Bootstrap.Prepare`) are logged without the original's .NET stack frames;
-  the exception type, message, `File name` and inner exception are the
-  original's. A failed Iced `Assembly.LoadFrom` is the exception: its frames
-  come from the real managed call plus the original's fixed
-  `RunDecoder`/`Prepare`/`Start` frames, byte-identical.
-- The generated `BepInEx.MetadataBootstrap.dll` contains only the members
-  above (no version resource, no other types); nothing reads them.
+- Stack frames are reproduced per throw site (see above) and checked against
+  the original on 63 failure scenarios. Not reproduced: the
+  `System.IO.Compression`/System.Reflection.Metadata frames inside
+  `UnityBaseLibraries.Validate` (they print only when a downloaded archive is
+  corrupt and no older archive exists; the original's own frames are there),
+  and frames of decoder failures past `Image`/`ValidateInit` that no
+  available GameAssembly reaches (derived from the original's call chain).
+- `AppDomain.GetAssemblies()` at BepInEx start matches on 16 paths. Two
+  assemblies are only approximated by data: the JSON deserializer's
+  `System.Runtime.CompilerServices.Unsafe`/`System.Runtime.Loader` choice
+  follows success/`JsonException`, and a successful native metadata decode
+  is assumed to load nothing past `netstandard` and
+  `System.IO.MemoryMappedFiles` (no matching API map was available to trace
+  one).
+- The generated `BepInEx.MetadataBootstrap.dll` has the original's version
+  resource and assembly attributes but not its other types and members, nor
+  its debug directory; the services above are extra members. The emptied
+  `CARX_BOOTSTRAP_API` key stays in the AppContext store with a `null` value
+  (only reflection over `AppContext` internals can see it).
 - Cache fingerprint "Decoder" hashes the loader's own DLL file, because the
   decoder code moved there from `BepInEx.MetadataBootstrap.dll` (the C# hashed
   its own assembly file). The file name plays no part: one cache rebuild after
   upgrading.
-- Downloads use Windows WinHTTP instead of .NET's sockets, so the loader stays
-  free of third-party code: WinHTTP never proxies loopback targets, retries a
-  failed TLS handshake once on the wire, and the Windows IE/PAC proxy path is
-  only unit-tested.
+- Downloads run the original's `Download` IL on .NET's `HttpClient` through
+  the shim. Without the shim (unit tests) the loader's WinHTTP client stands
+  in.
 - Package ZIPs match .NET 10 (PowerShell 7.6) byte for byte, not .NET 8
   (PowerShell 7.4). Key order of PowerShell-hashtable JSON objects was random
   in the original; xtask uses the script order.

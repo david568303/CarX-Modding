@@ -69,8 +69,10 @@ pub struct NativeDecoder {
 /// `IMAGE_SCN_MEM_EXECUTE`.
 const MEM_EXECUTE: u32 = 0x2000_0000;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct SectionHeader {
+    /// `Name` (`ReadNullPaddedUTF8(8)`).
+    pub name: String,
     pub virtual_size: i32,
     pub virtual_address: i32,
     pub size_of_raw_data: i32,
@@ -97,12 +99,27 @@ pub struct PeHeader {
     pub directories: [(i32, i32); 16],
 }
 
+/// `PEBinaryReader` (System.Reflection.Metadata 6.0) over the file: a
+/// primitive read past the end throws "Image is too small." from the method
+/// doing the read, a `Seek` or byte-array read out of range the
+/// "invalid byte offset or count" message.
 struct Cursor<'a> {
     d: &'a [u8],
     pos: usize,
+    /// The SRM frames of the method reading (innermost first), below
+    /// `PEReader.InitializePEHeaders()`.
+    frames: &'static [&'static str],
 }
 
 const TOO_SMALL: &str = "Image is too small.";
+const INVALID_OFFSET: &str = "Image is either too small or contains an invalid byte offset or count.";
+
+/// A `BadImageFormatException` thrown in SRM by `frames` (innermost first)
+/// under `PEReader.InitializePEHeaders()`.
+fn srm(message: &str, frames: &[&str]) -> NetError {
+    let leaf: Vec<&str> = frames.iter().copied().chain([crate::frames::srm::INIT_PE_HEADERS]).collect();
+    NetError::bad_image(message).at(&leaf)
+}
 
 impl<'a> Cursor<'a> {
     fn take(&mut self, n: usize) -> NetResult<&'a [u8]> {
@@ -112,8 +129,30 @@ impl<'a> Cursor<'a> {
                 self.pos = e;
                 Ok(s)
             }
-            None => Err(NetError::bad_image(TOO_SMALL)),
+            None => Err(srm(TOO_SMALL, &[&[crate::frames::srm::THROW_TOO_SMALL], self.frames].concat())),
         }
+    }
+    /// `Seek(offset)`: `offset` may equal the length.
+    fn seek(&mut self, offset: i64, frames: &[&str]) -> NetResult<()> {
+        if offset < 0 || offset as u64 > self.d.len() as u64 {
+            return Err(srm(INVALID_OFFSET, &[&[crate::frames::srm::THROW_INVALID_OFFSET], frames].concat()));
+        }
+        self.pos = offset as usize;
+        Ok(())
+    }
+    /// `ReadNullPaddedUTF8(count)` (`ReadBytes` bounds) of a section name.
+    fn name(&mut self, count: usize) -> NetResult<String> {
+        if self.pos + count > self.d.len() {
+            use crate::frames::srm;
+            return Err(srm(
+                INVALID_OFFSET,
+                &[&[srm::THROW_INVALID_OFFSET, srm::READ_NULL_PADDED_UTF8], self.frames].concat(),
+            ));
+        }
+        let b = &self.d[self.pos..self.pos + count];
+        self.pos += count;
+        let end = b.iter().position(|&c| c == 0).unwrap_or(count);
+        Ok(String::from_utf8_lossy(&b[..end]).into_owned())
     }
     fn u16(&mut self) -> NetResult<u16> {
         let b = self.take(2)?;
@@ -132,56 +171,75 @@ impl<'a> Cursor<'a> {
 }
 
 impl PeHeaders {
-    /// `new PEHeaders(stream)`: DOS header, COFF header, optional header with
-    /// all 16 directories, the section table, then the CLI header checks.
+    /// `new PEHeaders(stream)` (System.Reflection.Metadata 6.0): DOS header,
+    /// COFF header, optional header with all 16 directories, the section
+    /// table, the CLI header and the metadata location checks, each failure
+    /// with the frames SRM throws it from.
     pub fn parse(bytes: &[u8]) -> NetResult<PeHeaders> {
-        let mut r = Cursor { d: bytes, pos: 0 };
+        use crate::frames::srm::*;
+        const SKIP_DOS: &[&str] = &[SKIP_DOS_HEADER, PE_HEADERS_CTOR];
+        let mut r = Cursor { d: bytes, pos: 0, frames: SKIP_DOS };
         let dos = r.u16()?;
         let coff_only = if dos != 0x5A4D {
             if dos != 0 || r.u16()? != 0xFFFF {
                 r.pos = 0;
                 true
             } else {
-                return Err(NetError::bad_image("Unknown file format."));
+                return Err(srm("Unknown file format.", SKIP_DOS));
             }
         } else {
             false
         };
         if !coff_only {
-            r.pos = 0x3C;
+            r.seek(0x3C, SKIP_DOS)?;
             let nt = r.u32()? as i32;
-            if nt < 0 {
-                return Err(NetError::bad_image("Invalid PE signature."));
-            }
-            r.pos = nt as usize;
+            r.seek(i64::from(nt), SKIP_DOS)?;
             if r.u32()? != 0x0000_4550 {
-                return Err(NetError::bad_image("Invalid PE signature."));
+                return Err(srm("Invalid PE signature.", SKIP_DOS));
             }
         }
+        r.frames = &[COFF_HEADER_CTOR, PE_HEADERS_CTOR];
         let machine = r.u16()?;
         let number_of_sections = r.u16()? as i16;
         let time_date_stamp = r.u32()? as i32;
-        r.take(8)?; // PointerToSymbolTable, NumberOfSymbols
-        r.take(4)?; // SizeOfOptionalHeader, Characteristics
+        r.take(4)?; // PointerToSymbolTable
+        r.take(4)?; // NumberOfSymbols
+        r.take(2)?; // SizeOfOptionalHeader
+        r.take(2)?; // Characteristics
         let pe = if coff_only {
             None
         } else {
+            r.frames = &[PE_HEADER_CTOR, PE_HEADERS_CTOR];
             let magic = r.u16()?;
             let plus = match magic {
                 0x10B => false,
                 0x20B => true,
-                _ => return Err(NetError::bad_image("Unknown PE Magic value.")),
+                _ => return Err(srm("Unknown PE Magic value.", &[PE_HEADER_CTOR, PE_HEADERS_CTOR])),
             };
-            r.take(2 + 4 * 5)?; // linker versions, code/data sizes, entry point, BaseOfCode
+            r.take(2)?; // linker versions
+            for _ in 0..5 {
+                r.take(4)?; // code/data sizes, entry point, BaseOfCode
+            }
             if !plus {
                 r.take(4)?; // BaseOfData
             }
             let image_base = if plus { r.u64()? } else { u64::from(r.u32()?) };
-            r.take(4 * 2 + 2 * 6 + 4)?; // alignments, versions, Win32VersionValue
+            r.take(4)?; // SectionAlignment
+            r.take(4)?; // FileAlignment
+            for _ in 0..6 {
+                r.take(2)?; // versions
+            }
+            r.take(4)?; // Win32VersionValue
             let size_of_image = r.u32()? as i32;
-            r.take(4 + 4 + 2 * 2)?; // SizeOfHeaders, CheckSum, Subsystem, DllCharacteristics
-            r.take(if plus { 32 } else { 16 })?; // stack/heap reserve/commit
-            r.take(4 + 4)?; // LoaderFlags, NumberOfRvaAndSizes
+            r.take(4)?; // SizeOfHeaders
+            r.take(4)?; // CheckSum
+            r.take(2)?; // Subsystem
+            r.take(2)?; // DllCharacteristics
+            for _ in 0..4 {
+                r.take(if plus { 8 } else { 4 })?; // stack/heap reserve/commit
+            }
+            r.take(4)?; // LoaderFlags
+            r.take(4)?; // NumberOfRvaAndSizes
             let mut directories = [(0i32, 0i32); 16];
             for d in directories.iter_mut() {
                 *d = (r.u32()? as i32, r.u32()? as i32);
@@ -189,18 +247,23 @@ impl PeHeaders {
             Some(PeHeader { magic, image_base, size_of_image, directories })
         };
         if number_of_sections < 0 {
-            return Err(NetError::bad_image("Invalid number of sections in declared in PE header."));
+            return Err(srm("Invalid number of sections declared in PE header.", &[READ_SECTION_HEADERS, PE_HEADERS_CTOR]));
         }
+        r.frames = &[SECTION_HEADER_CTOR, READ_SECTION_HEADERS, PE_HEADERS_CTOR];
         let mut sections = Vec::with_capacity(number_of_sections as usize);
         for _ in 0..number_of_sections {
-            r.take(8)?;
+            let name = r.name(8)?;
             let virtual_size = r.u32()? as i32;
             let virtual_address = r.u32()? as i32;
             let size_of_raw_data = r.u32()? as i32;
             let pointer_to_raw_data = r.u32()? as i32;
-            r.take(12)?;
+            r.take(4)?; // PointerToRelocations
+            r.take(4)?; // PointerToLineNumbers
+            r.take(2)?; // NumberOfRelocations
+            r.take(2)?; // NumberOfLineNumbers
             let characteristics = r.u32()?;
             sections.push(SectionHeader {
+                name,
                 virtual_size,
                 virtual_address,
                 size_of_raw_data,
@@ -209,37 +272,55 @@ impl PeHeaders {
             });
         }
         let headers = PeHeaders { machine, time_date_stamp, pe, sections };
-        // TryCalculateCorHeaderOffset and CalculateMetadataLocation.
-        if let Some(pe) = &headers.pe {
-            let (cor_rva, cor_size) = pe.directories[14];
-            if let Some(cor_offset) = headers.directory_offset(cor_rva, cor_size)? {
+        let image = bytes.len() as i64;
+        // TryCalculateCorHeaderOffset, the CorHeader, CalculateMetadataLocation.
+        let (start, size) = match &headers.pe {
+            None => match headers.sections.iter().find(|s| s.name == ".cormeta") {
+                None => return Ok(headers),
+                Some(s) => (i64::from(s.pointer_to_raw_data), i64::from(s.size_of_raw_data)),
+            },
+            Some(pe) => {
+                let (cor_rva, cor_size) = pe.directories[14];
+                let Some(cor_offset) = headers.directory_offset(cor_rva, cor_size, TRY_CALCULATE_COR_HEADER_OFFSET)? else {
+                    return Ok(headers);
+                };
                 if cor_size < 72 {
-                    return Err(NetError::bad_image("Invalid COR header size."));
+                    return Err(srm("Invalid COR header size.", &[TRY_CALCULATE_COR_HEADER_OFFSET, PE_HEADERS_CTOR]));
                 }
-                let mut c = Cursor { d: bytes, pos: cor_offset };
-                c.take(8)?;
+                let mut c = Cursor { d: bytes, pos: 0, frames: &[COR_HEADER_CTOR, PE_HEADERS_CTOR] };
+                c.seek(cor_offset as i64, &[PE_HEADERS_CTOR])?;
+                c.take(4)?; // cb
+                c.take(2)?; // MajorRuntimeVersion
+                c.take(2)?; // MinorRuntimeVersion
                 let md_rva = c.u32()? as i32;
                 let md_size = c.u32()? as i32;
-                c.take(72 - 16)?;
-                let Some(start) = headers.directory_offset(md_rva, md_size)? else {
-                    return Err(NetError::bad_image("Missing data directory."));
-                };
-                let image = bytes.len() as i64;
-                if start as i64 >= image || md_size <= 0 || start as i64 > image - i64::from(md_size) {
-                    return Err(NetError::bad_image("Invalid metadata section span."));
+                for _ in 0..2 {
+                    c.take(4)?; // Flags, EntryPointTokenOrRelativeVirtualAddress
                 }
+                for _ in 0..12 {
+                    c.take(4)?; // six directories
+                }
+                let Some(start) = headers.directory_offset(md_rva, md_size, CALCULATE_METADATA_LOCATION)? else {
+                    return Err(srm("Missing data directory.", &[CALCULATE_METADATA_LOCATION, PE_HEADERS_CTOR]));
+                };
+                (start as i64, i64::from(md_size))
             }
+        };
+        if start < 0 || start >= image || size <= 0 || start > image - size {
+            return Err(srm("Invalid metadata section span.", &[CALCULATE_METADATA_LOCATION, PE_HEADERS_CTOR]));
         }
         Ok(headers)
     }
 
-    /// `PEHeaders.TryGetDirectoryOffset(..., canCrossSectionBoundary: false)`.
-    fn directory_offset(&self, rva: i32, size: i32) -> NetResult<Option<usize>> {
+    /// `PEHeaders.TryGetDirectoryOffset(..., canCrossSectionBoundary: false)`,
+    /// called from `caller`.
+    fn directory_offset(&self, rva: i32, size: i32, caller: &'static str) -> NetResult<Option<usize>> {
         let Some(i) = self.containing_section(rva) else { return Ok(None) };
         let s = &self.sections[i];
         let relative = i64::from(rva) - i64::from(s.virtual_address);
         if i64::from(size) > i64::from(s.virtual_size) - relative {
-            return Err(NetError::bad_image("Section too small."));
+            use crate::frames::srm::*;
+            return Err(srm("Section too small.", &[TRY_GET_DIRECTORY_OFFSET, caller, PE_HEADERS_CTOR]));
         }
         Ok(Some((i64::from(s.pointer_to_raw_data) + relative) as usize))
     }
@@ -270,9 +351,13 @@ impl<'a> PeFile<'a> {
         let size = s.virtual_size.min(s.size_of_raw_data);
         let start = s.pointer_to_raw_data as u32 as u64;
         if start + u64::from(size as u32) > self.bytes.len() as u64 {
-            return Err(NetError::bad_image(
-                "Image is either too small or contains an invalid byte offset or count.",
-            ));
+            use crate::frames::srm::*;
+            return Err(NetError::bad_image(INVALID_OFFSET).at(&[
+                THROW_INVALID_OFFSET,
+                GET_MEMORY_BLOCK,
+                GET_PE_SECTION_BLOCK,
+                GET_SECTION_DATA,
+            ]));
         }
         Ok(&self.bytes[start as usize..start as usize + size as usize])
     }
@@ -604,6 +689,7 @@ pub struct Image<'a> {
 
 impl<'a> Image<'a> {
     pub fn new(bytes: &'a [u8]) -> NetResult<Self> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_CTOR);
         let pe = PeFile::new(bytes)?;
         let Some(header) = pe.headers.pe.clone() else {
             return invalid("GameAssembly has no PE header.");
@@ -635,6 +721,7 @@ impl<'a> Image<'a> {
     }
 
     fn unwind_root(&self, mut rva: i32) -> NetResult<i32> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_UNWIND_ROOT);
         for _ in 0..=20 {
             let Some(range) = self.ranges.get(&rva) else { return Ok(rva) };
             let info = self.read_unwind(range.unwind_rva, 4)?;
@@ -649,6 +736,8 @@ impl<'a> Image<'a> {
     }
 
     fn read_unwind(&self, rva: i32, length: i32) -> NetResult<&'a [u8]> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_READ_UNWIND);
+        crate::frames::load(crate::frames::loads::IMAGE_READ);
         let Some(index) = self.pe.headers.containing_section(rva) else {
             return invalid(format!("Unwind data at RVA 0x{:x} has no PE section.", rva));
         };
@@ -686,6 +775,7 @@ impl<'a> Image<'a> {
 
     /// `DecodeFunction(rva)`.
     pub fn decode_function(&self, rva: i32) -> NetResult<Vec<Ins>> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_DECODE_FUNCTION);
         let mut instructions = Vec::new();
         if let Some(group) = self.groups.get(&rva) {
             for range in group {
@@ -699,6 +789,7 @@ impl<'a> Image<'a> {
     }
 
     fn decode(&self, rva: i32, size: i32, leaf: bool, out: &mut Vec<Ins>) -> NetResult<()> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_DECODE);
         if !self.is_executable(rva) || size <= 0 || size > MAX_FUNCTION_RANGE {
             return invalid(format!("Invalid native code range at RVA 0x{:x}.", rva));
         }
@@ -716,6 +807,8 @@ impl<'a> Image<'a> {
 
     /// `Read(rva, length)`.
     fn read(&self, rva: i32, length: i32) -> NetResult<&'a [u8]> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_READ);
+        crate::frames::load(crate::frames::loads::IMAGE_READ);
         if rva <= 0 || length <= 0 {
             return invalid("Invalid native image range.");
         }
@@ -729,6 +822,7 @@ impl<'a> Image<'a> {
     /// `ValidateInit(mapPath)`. `read_map` returns the API map's text, or
     /// `None` when the file does not exist (`File.Exists`).
     pub fn validate_init(&self, read_map: &mut dyn FnMut() -> NetResult<Option<String>>) -> NetResult<i32> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_VALIDATE_INIT);
         let canonical = self.find_export("il2cpp_init")?;
         if canonical != 0 {
             return self.require_local(canonical);
@@ -759,6 +853,7 @@ impl<'a> Image<'a> {
     }
 
     fn require_local(&self, rva: i32) -> NetResult<i32> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_REQUIRE_LOCAL);
         let (export_rva, export_size) = self.header.directories[0];
         if !self.is_executable(rva) || (rva >= export_rva && rva.wrapping_sub(export_rva) < export_size) {
             return invalid("The verified init API does not point to local executable native code.");
@@ -768,6 +863,7 @@ impl<'a> Image<'a> {
 
     /// `FindExport(name)`: the function RVA of the first export named `name`, or 0.
     pub fn find_export(&self, name: &str) -> NetResult<i32> {
+        let _frame = crate::frames::enter(crate::frames::IMAGE_FIND_EXPORT);
         let (directory_rva, _) = self.header.directories[0];
         let table = self.read(directory_rva, 40)?;
         let functions = i32_at(table, 20);
@@ -865,6 +961,7 @@ impl Ini {
 
 /// `ReadIni(path)` over the file's decoded text.
 pub fn read_ini(text: &str) -> NetResult<Ini> {
+    let _frame = crate::frames::enter(crate::frames::IMAGE_READ_INI);
     let mut values = HashMap::new();
     let mut section = String::new();
     for raw in read_lines(text) {
@@ -892,6 +989,7 @@ pub fn read_ini(text: &str) -> NetResult<Ini> {
 
 /// `ParseHex(value)`: optional `0x`/`0X`, then `uint.Parse(AllowHexSpecifier)`.
 pub fn parse_hex(value: Option<&str>) -> NetResult<u32> {
+    let _frame = crate::frames::enter(crate::frames::IMAGE_PARSE_HEX);
     let bad = || NetError::invalid("Missing or invalid hexadecimal value in Doorstop API map.");
     let mut v = value.ok_or_else(bad)?;
     // .NET number parsing accepts trailing NUL characters.
@@ -954,6 +1052,7 @@ fn is_header_load(i: &Ins) -> bool {
 
 /// `FindHeaderLoops`, resumed from `*at` (the C# iterator is lazy).
 fn next_header_loop(image: &Image<'_>, ins: &[Ins], at: &mut usize) -> NetResult<Option<HeaderLoop>> {
+    let _frame = crate::frames::enter(crate::frames::FIND_HEADER_LOOPS);
     while *at < ins.len() {
         let here = *at;
         *at += 1;
@@ -1035,6 +1134,7 @@ fn next_header_loop(image: &Image<'_>, ins: &[Ins], at: &mut usize) -> NetResult
 }
 
 fn find_sections(image: &Image<'_>, ins: &[Ins], header: &HeaderLoop) -> NetResult<Vec<NativeSection>> {
+    let _frame = crate::frames::enter(crate::frames::FIND_SECTIONS);
     let mut allocations = Vec::new();
     for (j, call) in ins.iter().enumerate().skip(header.loop_index + 1) {
         if call.mn == Mn::Call && image.direct_target(call) == Some(header.allocator) {
@@ -1141,12 +1241,14 @@ fn find_sections(image: &Image<'_>, ins: &[Ins], header: &HeaderLoop) -> NetResu
 /// bytes. `read_map` reads the API map when the canonical `il2cpp_init`
 /// export is absent (see [`Image::validate_init`]).
 pub fn infer(game: &[u8], read_map: &mut dyn FnMut() -> NetResult<Option<String>>) -> NetResult<NativeDecoder> {
+    let _frame = crate::frames::enter(crate::frames::INFER);
     let image = Image::new(game)?;
     let start = image.validate_init(read_map)?;
     let mut queue: VecDeque<(i32, i32)> = VecDeque::new();
     let mut visited: HashSet<i32> = HashSet::new();
     let mut result: Option<NativeDecoder> = None;
     let enqueue = |rva: i32, depth: i32, visited: &mut HashSet<i32>, queue: &mut VecDeque<(i32, i32)>| -> NetResult<()> {
+        let _frame = crate::frames::enter(crate::frames::INFER_ENQUEUE);
         let root = image.function_root(rva);
         if !visited.insert(root) {
             return Ok(());
@@ -1199,5 +1301,72 @@ pub fn infer(game: &[u8], read_map: &mut dyn FnMut() -> NetResult<Option<String>
             "No native metadata decoder matched among {} verified init call graph functions.",
             visited.len()
         )),
+    }
+}
+
+#[cfg(test)]
+mod srm_tests {
+    use super::*;
+
+    /// Message and frames of `new PEReader(File.OpenRead(path)).PEHeaders`
+    /// on .NET 6.0.7 for crafted files (the SRM frames only; the caller's
+    /// follow).
+    fn failure(bytes: &[u8]) -> (String, Vec<String>) {
+        let e = PeHeaders::parse(bytes).unwrap_err();
+        let frames = e.stack_trace.unwrap_or_default().split("\r\n").map(|l| l.trim_start_matches("   at ").to_string()).collect();
+        (e.message, frames)
+    }
+
+    fn mz(len: usize, lfanew: u32) -> Vec<u8> {
+        let mut b = vec![0u8; len.max(0x40)];
+        b[0] = 0x4D;
+        b[1] = 0x5A;
+        b[0x3C..0x40].copy_from_slice(&lfanew.to_le_bytes());
+        b.truncate(len);
+        b
+    }
+
+    #[test]
+    fn pe_header_failures_carry_the_srm_frames() {
+        use crate::frames::srm::*;
+        let dos = |first: &str| vec![first.to_string(), SKIP_DOS_HEADER.into(), PE_HEADERS_CTOR.into(), INIT_PE_HEADERS.into()];
+        assert_eq!(failure(&[0x4D]), ("Image is too small.".into(), dos(THROW_TOO_SMALL)));
+        // Seek(0x3C) past the end, and to a negative e_lfanew.
+        assert_eq!(failure(b"MZ"), ("Image is either too small or contains an invalid byte offset or count.".into(), dos(THROW_INVALID_OFFSET)));
+        assert_eq!(failure(&mz(0x80, 0x8000_0000)).0, "Image is either too small or contains an invalid byte offset or count.");
+        // e_lfanew == length: the seek succeeds, the signature read does not.
+        assert_eq!(failure(&mz(0x40, 0x40)), ("Image is too small.".into(), dos(THROW_TOO_SMALL)));
+        let (m, f) = failure(&[0, 0, 0xFF, 0xFF, 0, 0, 0, 0]);
+        assert_eq!((m.as_str(), f), ("Unknown file format.", dos(SKIP_DOS_HEADER)[1..].to_vec()));
+        // COFF-only: the section name is a byte-array read.
+        let mut coff = vec![0x64, 0x86, 1, 0];
+        coff.extend([0u8; 16]);
+        coff.push(1);
+        assert_eq!(
+            failure(&coff),
+            (
+                "Image is either too small or contains an invalid byte offset or count.".into(),
+                vec![
+                    THROW_INVALID_OFFSET.to_string(),
+                    READ_NULL_PADDED_UTF8.into(),
+                    SECTION_HEADER_CTOR.into(),
+                    READ_SECTION_HEADERS.into(),
+                    PE_HEADERS_CTOR.into(),
+                    INIT_PE_HEADERS.into()
+                ]
+            )
+        );
+        assert_eq!(failure(&[0x64, 0x86, 1, 0]).1[1], COFF_HEADER_CTOR);
+        let mut sections = coff.clone();
+        sections[2] = 0xFF;
+        sections[3] = 0xFF;
+        assert_eq!(
+            failure(&sections),
+            ("Invalid number of sections declared in PE header.".into(), vec![
+                READ_SECTION_HEADERS.to_string(),
+                PE_HEADERS_CTOR.into(),
+                INIT_PE_HEADERS.into()
+            ])
+        );
     }
 }

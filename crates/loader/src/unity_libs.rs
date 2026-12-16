@@ -25,14 +25,20 @@ pub const DEADLINE: Duration = Duration::from_secs(45);
 /// `HttpClient.Timeout` and the per-download cancellation.
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// A failure of one download, as the C# `catch` filter sees it.
+/// A failure of one download.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DownloadError(pub String);
+pub enum DownloadError {
+    /// A native download's failure, by its .NET message (the C# filter
+    /// takes it).
+    Message(String),
+    /// The exception the original `Download` code threw in managed code, and
+    /// whether Prepare's `catch` filter takes it (otherwise it propagates).
+    Exception { error: BootError, caught: bool },
+}
 
 impl DownloadError {
-    /// The .NET exception type the C# `catch` saw for this failure.
-    fn kind(&self) -> &'static str {
-        let m = self.0.as_str();
+    /// The .NET exception type the C# `catch` saw for a native failure.
+    fn kind(m: &str) -> &'static str {
         if m.starts_with("The request was canceled") || m == "A task was canceled." {
             "System.Threading.Tasks.TaskCanceledException"
         } else if m.starts_with("Unity library") {
@@ -50,6 +56,12 @@ pub trait Host {
     /// error, timeout, size limit). The 15 s timeout and 64 MiB limit are the
     /// implementation's to enforce.
     fn fetch(&mut self, url: &str) -> Result<Option<Vec<u8>>, DownloadError>;
+    /// Prepare's `using var client = new HttpClient { ... }` (`open`), and
+    /// its disposal when Prepare ends.
+    fn http_client(&mut self, _open: bool) {}
+    /// Completes a [`DownloadError::Exception`] whose `ToString()` and
+    /// `StackTrace` are read only when the failure is reported (`pending`).
+    fn describe(&mut self, _error: &mut BootError) {}
     /// Monotonic time since an arbitrary origin (`DateTime.UtcNow` deltas).
     fn elapsed(&self) -> Duration;
     /// `Bootstrap.Log(logPath, message)`. An error propagates, as in C#.
@@ -68,13 +80,35 @@ pub struct BootError {
     pub file_name: Option<String>,
     /// `Exception.InnerException`.
     pub inner: Option<Box<BootError>>,
-    /// `Exception.StackTrace` (managed failures only; native code has none).
+    /// `Exception.ToString()` up to the stack trace, as managed code
+    /// reported it (inner exceptions included); replaces the parts above.
+    pub head: Option<String>,
+    /// A managed exception whose `head` is still to be read ([`Host::describe`]);
+    /// `stack_trace` holds the frames that follow its own.
+    pub pending: bool,
+    /// `Exception.StackTrace`: the original's frames for this throw site
+    /// (`carx_il2cpp::frames`), captured when the error is created.
     pub stack_trace: Option<String>,
 }
 
 impl BootError {
     pub fn new(kind: &'static str, message: impl Into<String>) -> Self {
-        BootError { kind, message: message.into(), file_name: None, inner: None, stack_trace: None }
+        BootError {
+            kind,
+            message: message.into(),
+            file_name: None,
+            inner: None,
+            head: None,
+            pending: false,
+            stack_trace: carx_il2cpp::frames::trace(&[]),
+        }
+    }
+
+    /// Thrown by the .NET API whose frames are `leaf` (innermost first),
+    /// called from the current shadow stack.
+    pub fn at(mut self, leaf: &[&str]) -> Self {
+        self.stack_trace = carx_il2cpp::frames::trace(leaf);
+        self
     }
 
     pub fn with_file_name(mut self, file_name: impl Into<String>) -> Self {
@@ -99,6 +133,13 @@ impl core::fmt::Display for BootError {
     /// `Type: Message`, ` ---> inner`, the end-of-inner marker, and
     /// `File name: '...'` for a FileNotFoundException with a file name.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if let Some(head) = &self.head {
+            f.write_str(head)?;
+            if let Some(trace) = &self.stack_trace {
+                write!(f, "\r\n{trace}")?;
+            }
+            return Ok(());
+        }
         write!(f, "{}: {}", self.kind, self.message)?;
         if let Some(name) = &self.file_name {
             write!(f, "\r\nFile name: '{name}'")?;
@@ -275,6 +316,8 @@ fn upper_key(s: &str) -> String {
 /// `Validate(bytes)`: the archive checks, then every member must be a
 /// managed assembly with a name. `Err` is the exception .NET throws.
 pub fn validate(bytes: &[u8]) -> Result<(), BootError> {
+    carx_il2cpp::frames::load(carx_il2cpp::frames::loads::VALIDATE);
+    let _frame = carx_il2cpp::frames::enter(carx_il2cpp::frames::UBL_VALIDATE);
     let invalid = |m: String| BootError::new("System.IO.InvalidDataException", m);
     if bytes.len() as u64 > MAXIMUM_ARCHIVE_BYTES {
         return Err(invalid("Unity library archive is too large.".into()));
@@ -296,6 +339,8 @@ pub fn validate(bytes: &[u8]) -> Result<(), BootError> {
         }
         names.push(key);
         let assembly = zip.open(entry).map_err(invalid)?;
+        // `pe.HasMetadata` reads the PE headers (section names are decoded).
+        carx_il2cpp::frames::load(carx_il2cpp::frames::loads::ZIP_ENTRIES);
         match validate_managed_assembly(&assembly) {
             Ok(_) => {}
             Err(ClrError::NotManaged) => return Err(invalid(format!("Unity library {name} is not a managed assembly."))),
@@ -315,6 +360,7 @@ pub fn validate(bytes: &[u8]) -> Result<(), BootError> {
 /// `TryValidate(path)`. I/O and format failures are `false`; access denied
 /// propagates, as `UnauthorizedAccessException` is not in the C# filter.
 fn try_validate(path: &Path) -> Result<bool, BootError> {
+    let _frame = carx_il2cpp::frames::enter(carx_il2cpp::frames::UBL_TRY_VALIDATE);
     let meta = match fs::metadata(path) {
         Ok(m) if m.is_file() => m,
         _ => return Ok(false),
@@ -328,7 +374,9 @@ fn try_validate(path: &Path) -> Result<bool, BootError> {
             Err(e) if validation_caught(&e) => Ok(false),
             Err(e) => Err(e),
         },
-        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => Err(io_error(&e, path)),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(crate::netfs::file_error(&e, path, carx_il2cpp::frames::READ_ALL_BYTES))
+        }
         Err(_) => Ok(false),
     }
 }
@@ -341,36 +389,23 @@ fn file_exists(path: &Path) -> bool {
 /// `Bootstrap.AtomicWrite`: write UTF-8 (no BOM) to a GUID-named sibling,
 /// then move it over `path`.
 pub fn atomic_write(path: &Path, text: &str) -> Result<(), BootError> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent).map_err(|e| io_error(&e, parent))?;
-    }
-    let temporary = sibling(path, &format!(".{}.partial", dotnet::new_guid_n()));
-    let result = fs::write(&temporary, text.as_bytes())
-        .and_then(|()| fs::rename(&temporary, path))
-        .map_err(|e| io_error(&e, path));
-    if file_exists(&temporary) {
-        let _ = fs::remove_file(&temporary);
-    }
-    result
+    crate::netfs::atomic_write(path, text)
 }
 
-fn write_archive(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let temporary = sibling(path, &format!(".{}.partial", dotnet::new_guid_n()));
-    let result = fs::write(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
-    if file_exists(&temporary) {
-        let _ = fs::remove_file(&temporary);
-    }
+/// `WriteArchive(path, bytes)`: `File.WriteAllBytes` to a GUID-named
+/// sibling, `File.Move` over `path`, the sibling deleted in `finally`.
+fn write_archive(path: &Path, bytes: &[u8]) -> Result<(), BootError> {
+    let _frame = carx_il2cpp::frames::enter(carx_il2cpp::frames::UBL_WRITE_ARCHIVE);
+    let temporary = crate::netfs::partial(path);
+    let result = crate::netfs::write_all_bytes(&temporary, bytes).and_then(|()| crate::netfs::move_file(&temporary, path));
+    crate::netfs::delete_if_exists(&temporary)?;
     result
-}
-
-fn sibling(path: &Path, suffix: &str) -> PathBuf {
-    let mut s = path.as_os_str().to_owned();
-    s.push(suffix);
-    PathBuf::from(s)
 }
 
 fn log(host: &mut dyn Host, log_path: &Path, message: &str) -> Result<(), BootError> {
-    host.log(message).map_err(|e| io_error(&e, log_path))
+    carx_il2cpp::frames::load(carx_il2cpp::frames::loads::LOG);
+    let _frame = carx_il2cpp::frames::enter(carx_il2cpp::frames::LOG);
+    host.log(message).map_err(|e| crate::managed_boot::log_error(&e, log_path))
 }
 
 /// `UnityBaseLibraries.Prepare(context, logPath, version)`.
@@ -381,10 +416,29 @@ pub fn prepare(
     log_path: &Path,
     version: Version,
 ) -> Result<(), BootError> {
+    carx_il2cpp::frames::load(carx_il2cpp::frames::loads::UBL_PREPARE);
+    let _frame = carx_il2cpp::frames::enter(carx_il2cpp::frames::UBL_PREPARE);
+    let mut client = false;
+    let result = prepare_body(host, bepinex_root, config_path, log_path, version, &mut client);
+    // `using var client`: disposed when Prepare ends, however it ends.
+    if client {
+        host.http_client(false);
+    }
+    result
+}
+
+fn prepare_body(
+    host: &mut dyn Host,
+    bepinex_root: &Path,
+    config_path: &Path,
+    log_path: &Path,
+    version: Version,
+    client: &mut bool,
+) -> Result<(), BootError> {
     let directory = bepinex_root.join("unity-libs");
     let state_path = directory.join(".carx-base-libraries.json");
     let config = if file_exists(config_path) {
-        dotnet::read_all_text(&fs::read(config_path).map_err(|e| io_error(&e, config_path))?)
+        crate::netfs::read_all_text(config_path)?
     } else {
         String::new()
     };
@@ -405,7 +459,9 @@ pub fn prepare(
         return Ok(());
     }
 
-    fs::create_dir_all(&directory).map_err(|e| io_error(&e, &directory))?;
+    crate::netfs::create_directory(&directory)?;
+    host.http_client(true);
+    *client = true;
     let target = Version::three(version.major, version.minor, version.build.unwrap_or(0));
     let target_build = target.build.unwrap_or(0);
     let deadline = host.elapsed() + DEADLINE;
@@ -425,18 +481,27 @@ pub fn prepare(
             break;
         }
         let url = DEFAULT_SOURCE.replace("{VERSION}", &candidate.to_string());
-        let outcome: Result<bool, BootError> = match host.fetch(&url) {
+        let fetched = {
+            let _lambda = carx_il2cpp::frames::enter(carx_il2cpp::frames::UBL_FETCH_LAMBDA);
+            host.fetch(&url)
+        };
+        let outcome: Result<bool, BootError> = match fetched {
             Ok(None) => Ok(false),
             Ok(Some(bytes)) => match validate(&bytes) {
                 Err(e) if !validation_caught(&e) => return Err(e),
                 Err(e) => Err(e),
                 Ok(()) => match write_archive(&path, &bytes) {
                     Ok(()) => Ok(true),
-                    Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(io_error(&e, &path)),
-                    Err(e) => Err(io_error(&e, &path)),
+                    Err(e) if !validation_caught(&e) => return Err(e),
+                    Err(e) => Err(e),
                 },
             },
-            Err(e) => Err(BootError::new(e.kind(), e.0)),
+            Err(DownloadError::Message(m)) => Err(BootError { stack_trace: None, ..BootError::new(DownloadError::kind(&m), m) }),
+            Err(DownloadError::Exception { error, caught: true }) => Err(error),
+            Err(DownloadError::Exception { mut error, caught: false }) => {
+                host.describe(&mut error);
+                return Err(error);
+            }
         };
         match outcome {
             Ok(true) => {
@@ -444,7 +509,9 @@ pub fn prepare(
                 break;
             }
             Ok(false) => {}
-            Err(error) => {
+            Err(mut error) => {
+                // Caught in Prepare: its trace ends there.
+                error.stack_trace = carx_il2cpp::frames::cut(error.stack_trace.take(), carx_il2cpp::frames::UBL_PREPARE);
                 log(host, log_path, &format!("Could not obtain validated Unity libraries {candidate}: {}", error.message))?;
                 download_error = Some(error);
                 // An unavailable service should not cause dozens of timed-out requests.
@@ -488,14 +555,21 @@ pub fn prepare(
             ),
         );
         return Err(match download_error {
-            Some(inner) => error.with_inner(inner),
+            Some(mut inner) => {
+                host.describe(&mut inner);
+                error.with_inner(inner)
+            }
             None => error,
         });
     };
 
     let archive = selected_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     // `Bootstrap.HashFile`: uppercase hex SHA-256.
-    let sha = carx_il2cpp::cache::hash_hex(&fs::read(&selected_path).map_err(|e| io_error(&e, &selected_path))?);
+    let sha = {
+        carx_il2cpp::frames::load(carx_il2cpp::frames::loads::HASH);
+        let _frame = carx_il2cpp::frames::enter(carx_il2cpp::frames::HASH_FILE);
+        carx_il2cpp::cache::hash_hex(&crate::netfs::open_read_all(&selected_path)?)
+    };
     let selection = Selection {
         format: 1,
         target: Some(target.to_string()),
@@ -515,10 +589,11 @@ pub fn prepare(
         // Invalidate its marker so a newly available exact pack is actually used.
         let hash_path = interop_directory.join("assembly-hash.txt");
         if file_exists(&hash_path) {
-            fs::remove_file(&hash_path).map_err(|e| io_error(&e, &hash_path))?;
+            crate::netfs::delete(&hash_path)?;
         }
     }
     // Publish ownership first so interrupted configuration writes can be retried.
+    carx_il2cpp::frames::load(carx_il2cpp::frames::loads::JSON_WRITE);
     atomic_write(&state_path, &(selection.to_json() + "\n"))?;
     let updated = update_config_setting(&config, "UnityBaseLibrariesSource", &archive);
     if config != updated {
@@ -544,7 +619,13 @@ fn read_selection(path: &Path) -> Result<Option<Selection>, BootError> {
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => return Err(io_error(&e, path)),
         Err(_) => return Ok(None),
     };
-    Ok(Selection::from_json(&dotnet::read_all_text(&bytes)).unwrap_or(None))
+    let parsed = Selection::from_json(&dotnet::read_all_text(&bytes));
+    carx_il2cpp::frames::load(if parsed.is_ok() {
+        carx_il2cpp::frames::loads::JSON_READ
+    } else {
+        carx_il2cpp::frames::loads::JSON_READ_FAILED
+    });
+    Ok(parsed.unwrap_or(None))
 }
 
 /// A strict RFC 8259 reader with System.Text.Json's defaults: no comments, no
@@ -815,6 +896,18 @@ mod tests {
     }
 
     #[test]
+    fn managed_exceptions_print_their_own_text() {
+        let mut e = BootError::new("System.Net.Http.HttpRequestException", "outer");
+        e.head = Some("System.Net.Http.HttpRequestException: outer\r\n ---> System.Net.Sockets.SocketException (10061): inner\r\n   --- End of inner exception stack trace ---".into());
+        e.stack_trace = Some("   at A()".into());
+        let wrapped = BootError { stack_trace: Some("   at B()".into()), ..BootError::new("System.IO.IOException", "none") }.with_inner(e);
+        assert_eq!(
+            wrapped.to_string(),
+            "System.IO.IOException: none\r\n ---> System.Net.Http.HttpRequestException: outer\r\n ---> System.Net.Sockets.SocketException (10061): inner\r\n   --- End of inner exception stack trace ---\r\n   at A()\r\n   --- End of inner exception stack trace ---\r\n   at B()"
+        );
+    }
+
+    #[test]
     fn validate_accepts_and_rejects() {
         assert_eq!(validate(&good_zip()), Ok(()));
         let only_core = zip_stored(&[("UnityEngine.dll", &managed_dll("UnityEngine", 1))]);
@@ -915,7 +1008,7 @@ mod tests {
         fs::write(root.join("unity-libs").join("2022.3.10.zip"), good_zip()).unwrap();
         fs::write(root.join("unity-libs").join("2022.4.99.zip"), good_zip()).unwrap();
         let mut host = FakeHost::new();
-        host.responses.push((url("2022.3.62"), Err(DownloadError("boom".into()))));
+        host.responses.push((url("2022.3.62"), Err(DownloadError::Message("boom".into()))));
         let cfg = root.join("config").join("BepInEx.cfg");
         prepare(&mut host, &root, &cfg, &root.join("log"), Version::three(2022, 3, 62)).unwrap();
         assert_eq!(host.requested.len(), 1);
