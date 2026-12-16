@@ -1,4 +1,8 @@
-# CarX Drift Racing Online 2 — UnityDoorstop & BepInEx Fix
+# CarX Drift Racing Online 2
+
+**BepInEx 6.0.0-be.791** Fork\
+&\
+**UnityDoorstop 4.6.0** Fork
 
 Loader compatibility fixes for **CarX Drift Racing Online 2 (Steam, Windows x64)**.
 Includes the loader, compatibility tools, and build and test sources.
