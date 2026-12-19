@@ -1,6 +1,6 @@
 # CarX Drift Racing Online 2
 
-**BepInEx 6.0.0-be.791**\
+**BepInEx 6.0.0-be.793**\
 &\
 **UnityDoorstop 4.6.0** Rust port
 
@@ -11,14 +11,13 @@ metadata bootstrap and the PowerShell/Python tools from the
 It uses only the Rust standard library and Windows system DLLs, no
 third-party crates.
 
-> **Status: experimental.** The game build of 2026-12-05 breaks the original
-> loader (API discovery stops at `il2cpp_method_get_flags`; metadata decoding
-> stops at a section XOR loop). This port handles both, and in the game it
-> starts BepInEx. Plugins that inject classes then crashed because
-> Il2CppInterop 1.5.3 hooks the wrong functions on this build; the package now
-> uses Il2CppInterop 1.6.0 with CarX fixes, which is not yet confirmed in a
-> game session. See [STATUS.md](STATUS.md) for what has been verified and the
-> known differences.
+> **Status: experimental.** Since the game build of 2026-12-05 the original
+> loader no longer starts BepInEx (API discovery stops at
+> `il2cpp_method_get_flags`; metadata decoding stops at a section XOR loop).
+> This port handles both. With Il2CppInterop 1.6.0 and CarX fixes it runs
+> BepInEx and class-injecting plugins on game 0.22.0 (Steam build 27476265,
+> tested 2026-12-19). See [STATUS.md](STATUS.md) for what has been verified
+> and the known differences.
 
 ## What each part rewrites
 
@@ -38,15 +37,16 @@ written and verified against.
 | `crates/pe` | PE reading with System.Reflection.Metadata `PEReader` semantics (used by the metadata decoder) | System.Reflection.Metadata **6.0** (.NET 6.0.7) | .NET 6.0.7 as shipped in the game's `dotnet` folder |
 | `crates/inflate` | DEFLATE decoding for Unity base-library archives and pinned archives | RFC 1951, checked against .NET 6.0.7 `ZipArchive` | Own implementation (no line-by-line source) |
 | `crates/hook` | Nothing; an in-house x86-64 hook planner, not used by the loader | — | Own implementation |
-| `xtask` | PowerShell `tools/*.ps1` and the Python command-line tools in `src/ApiResolver` and `src/MetadataNormalizer` | CarX-Modding **v2.0.2** tools, plus the Il2CppInterop 1.6.0 build of `main` [`8a1965d`](https://github.com/david568303/CarX-Modding/commit/8a1965d55af3d0e32cf21c6849310a8d827aabd6) | CarX-Modding v2.0.2, `0682acd`; `xtask/src/deflate.rs` is a line-by-line port of [zlib-ng 2.2.5](https://github.com/zlib-ng/zlib-ng/tree/2.2.5) (the compressor .NET 10 `ZipArchive` uses) |
+| `xtask` | PowerShell `tools/*.ps1` and the Python command-line tools in `src/ApiResolver` and `src/MetadataNormalizer` | CarX-Modding **v2.0.2** tools, plus the Il2CppInterop 1.6.0 and BepInEx.Core builds of `main` [`2b2144b`](https://github.com/david568303/CarX-Modding/commit/2b2144b2 | CarX-Modding v2.0.2, `0682acd`; `xtask/src/deflate.rs` is a line-by-line port of [zlib-ng 2.2.5](https://github.com/zlib-ng/zlib-ng/tree/2.2.5) (the compressor .NET 10 `ZipArchive` uses) |
 
 Not rewritten, shipped as built by the `main` pipeline:
 
 | Component | Version | Based on (release and commit) |
 | --- | --- | --- |
-| BepInEx | **6.0.0-be.791** (official bleeding-edge build) | [BepInEx/BepInEx](https://github.com/BepInEx/BepInEx/tree/b782da4ac54e1072d2857f4a2f77c80c3ef08005) `b782da4ac54e1072d2857f4a2f77c80c3ef08005` |
+| BepInEx | **6.0.0-be.793** (official bleeding-edge build) | [BepInEx/BepInEx](https://github.com/BepInEx/BepInEx/tree/dbc82f05b8ea34833de5b6a723eb60dd8398e0b1) `dbc82f05b8ea34833de5b6a723eb60dd8398e0b1` |
+| BepInEx.Core | **6.0.0-be.793, modified** (`6.0.0-be.793+dbc82f05.carx`): reverts a plugin's Harmony patches when its `Load` fails | BepInEx/BepInEx `dbc82f05` plus the CarX change; source in `main` `src/BepInEx` |
 | Il2CppInterop.Runtime and .Common | **1.6.0, modified** (`1.6.0+d4535df.carx`) | [BepInEx/Il2CppInterop v1.6.0](https://github.com/BepInEx/Il2CppInterop/tree/v1.6.0) `d4535df0840963916a6bd2df2d935453e035b9eb`, plus `06f1b3e` (#301) and `0d422e3` (#290) and the CarX hook fixes for Unity 6000.3; source in `main` `src/Il2CppInterop` |
-| Il2CppInterop.Generator and .HarmonySupport | **1.5.3** (from BepInEx be.791) | BepInEx/Il2CppInterop v1.5.3 `dbda1cb353b0f4253345dc45136d170b9e50a5a0` |
+| Il2CppInterop.Generator and .HarmonySupport | **1.5.3** (from BepInEx be.793, unchanged since be.791) | BepInEx/Il2CppInterop v1.5.3 `dbda1cb353b0f4253345dc45136d170b9e50a5a0` |
 | Dobby (`dobby.dll`) | **1.0.5** | [BepInEx/Dobby](https://github.com/BepInEx/Dobby/tree/888d971214900374edbca6206fad6ded8a2c1311) `888d971214900374edbca6206fad6ded8a2c1311` |
 
 ## Layout

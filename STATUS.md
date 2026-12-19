@@ -5,7 +5,7 @@ for behaviour: the CarX-Modding checkout beside this folder (C UnityDoorstop
 fork in `src/Doorstop`, C# `src/MetadataBootstrap`, Python reference tools,
 PowerShell `tools/`). No third-party crates: std and Windows system DLLs only.
 
-The full verification record is `.work/parity-report.md` (passes 1-8;
+The full verification record is `.work/parity-report.md` (passes 1-9;
 untracked).
 
 ## What replaces what
@@ -65,7 +65,7 @@ assembly name ≠ file name, missing type, missing method, missing dependency,
 corrupt DLL, missing DLL) are byte-identical including stack frames, and 5
 corrupt `Iced.dll` files give the original's failure entry byte for byte.
 
-## Verification (passes 1-8)
+## Verification (passes 1-9)
 
 - End to end (passes 6-7): the real release loader + generated shim against
   the original C `winhttp.dll` + C# `BepInEx.MetadataBootstrap.dll`, both
@@ -79,7 +79,7 @@ corrupt `Iced.dll` files give the original's failure entry byte for byte.
   shim's FileVersionInfo and assembly attributes, upgrade/downgrade, and an
   original install with only `winhttp.dll` swapped. Startup time: cache hit
   about 0.35 s on both.
-- `cargo test --workspace`: 687 tests, all passing (the `carx-hook`
+- `cargo test --workspace`: 691 tests, all passing (the `carx-hook`
   binary may need an antivirus exclusion for `target\`, see `tools/README.md`).
 - Differential evidence against the originals:
   - config/argv/paths against Win32 (450 + 3,000 + 65 cases);
@@ -151,7 +151,16 @@ The package now ships Il2CppInterop.Runtime and .Common 1.6.0 with CarX fixes,
 built from `main`'s `src/Il2CppInterop` (`xtask build-il2cppinterop` builds
 the same bytes as `tools/build-il2cppinterop.ps1`). Run against a copy of
 the game's GameAssembly, every injection hook now resolves to the true
-function (pass 8). Not yet confirmed in a real game session.
+function (pass 8).
+
+In the game (Steam build 27476265, game 0.22.0, 2026-12-19) the loader, the
+metadata cache, BepInEx and WALL-E Studio's injected classes now load
+without errors. The DLSS DX11 plugin 1.1.0 failed in `Load` but left a
+Harmony patch that threw about 7 times a second, because BepInEx keeps a
+failed plugin's patches. The package now ships BepInEx 6.0.0-be.793 with a
+CarX `BepInEx.Core.dll` that reverts them (`main` `src/BepInEx`,
+`xtask build-bepinex-core`, byte-identical to `tools/build-bepinex-core.ps1`;
+pass 9), and the plugin was ported to 0.22.0 as version 1.2.0.
 
 ## Known differences (intended or unavoidable)
 
