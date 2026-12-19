@@ -5,11 +5,13 @@ corresponding source revisions for the Rust loader (a translation of the
 modified UnityDoorstop fork, LGPL-2.1), BepInEx, Il2CppInterop and Dobby.
 The CarX-Modding revision includes the compatibility source, notices and the
 Dobby patches; the Rust loader repository contains the loader source, its
-build tool (xtask) needed to rebuild winhttp.dll, and the modified
+build tool (xtask) needed to rebuild winhttp.dll, the modified
 Il2CppInterop files (xtask/il2cppinterop-carx, with their CARX-CHANGES.md)
 that xtask lays over upstream Il2CppInterop v1.6.0 to build
-Il2CppInterop.Runtime.dll and Il2CppInterop.Common.dll. The upstream
-components keep their original licenses.
+Il2CppInterop.Runtime.dll and Il2CppInterop.Common.dll, and the modified
+BepInEx file (xtask/bepinex-carx, with its CARX-CHANGES.md) that xtask lays
+over upstream BepInEx 6.0.0-be.793 (dbc82f0) to build BepInEx.Core.dll. The
+upstream components keep their original licenses.
 
 BUILDING REPLACEMENTS
 
@@ -17,9 +19,10 @@ Follow the pinned build instructions linked in SOURCE-DOWNLOADS.txt.
 Build winhttp.dll from the Rust loader source with a stable Rust toolchain
 for x86_64-pc-windows-msvc (cargo run -p xtask -- build-doorstop). Build
 Il2CppInterop.Runtime.dll and Il2CppInterop.Common.dll with a .NET SDK
-(cargo run -p xtask -- build-il2cppinterop). For BepInEx and the official
-Il2CppInterop 1.5.3 Generator and HarmonySupport, use the pinned upstream
-project files and feeds.
+(cargo run -p xtask -- build-il2cppinterop), and BepInEx.Core.dll the same
+way (cargo run -p xtask -- build-bepinex-core). For the other official
+BepInEx 6.0.0-be.793 files and the official Il2CppInterop 1.5.3 Generator
+and HarmonySupport, use the pinned upstream project files and feeds.
 For the Dobby build, use the patches and build tool in the sources (Visual
 Studio x64 toolchain and CMake). ABI-compatible replacements need not be
 identical to the original builds byte for byte.

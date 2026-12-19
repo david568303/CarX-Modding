@@ -1,5 +1,5 @@
 //! Ports of build.ps1, build-doorstop.ps1, build-dobby.ps1,
-//! build-il2cppinterop.ps1 and build-release.ps1.
+//! build-il2cppinterop.ps1, build-bepinex-core.ps1 and build-release.ps1.
 //!
 //! * `build-doorstop` builds the Rust loader (`cargo build -p carx-loader
 //!   --release`, plus the `verbose` feature where build-msvc.ps1 added
@@ -10,8 +10,8 @@
 //!   (`shim.rs`) in its place.
 //! * build-capstone.ps1 has no port: `CarX.Capstone.dll` was only the C
 //!   loader's x86 decoder; the Rust loader uses `carx-disasm`.
-//! * `build-dobby` and `build-il2cppinterop` drive the installed MSVC/CMake
-//!   and dotnet SDK with the same pinned, hash-checked inputs, arguments and
+//! * `build-dobby`, `build-il2cppinterop` and `build-bepinex-core` drive the
+//!   installed MSVC/CMake and dotnet SDK with the same pinned, hash-checked inputs, arguments and
 //!   provenance records as the scripts.
 
 use crate::culture::{ntfs_cmp, sort_like_full_names};
@@ -478,6 +478,63 @@ pub const IL2CPP_CARX_OVERLAY_BYTES: [(&str, &[u8]); 8] = [
     ("Il2CppInterop.Runtime/MemoryUtils.cs", include_bytes!("../il2cppinterop-carx/Il2CppInterop.Runtime/MemoryUtils.cs")),
 ];
 
+/// Every file of a source archive below `<archive_root>/`, as (relative path,
+/// bytes). Members outside that root, with backslashes, links or paths that
+/// would leave `build_root` are refused, as are duplicates (ignoring case).
+fn read_source_archive(source_bytes: &[u8], archive_root: &str, build_root: &Path, source_root: &Path) -> Res<Vec<(String, Vec<u8>)>> {
+    let source_archive = Archive::parse_unchecked(source_bytes.to_vec()).map_err(|e| e.to_string())?;
+    let read_member = |archive: &Archive, name: &str| -> Res<Vec<u8>> {
+        let entry = archive.find(name).ok_or_else(|| format!("Required archive member is missing: {name}"))?;
+        archive.read(entry).map_err(|e| e.to_string())
+    };
+    let mut seen = HashSet::new();
+    let prefix = format!("{}{}", build_root.display(), std::path::MAIN_SEPARATOR);
+    let mut upstream: Vec<(String, Vec<u8>)> = Vec::new();
+    for entry in &source_archive.entries {
+        let relative = entry.name.strip_prefix(&format!("{archive_root}/")).unwrap_or("");
+        let destination = full_path(&source_root.join(relative));
+        let inside = destination.to_string_lossy().to_lowercase().starts_with(&prefix.to_lowercase());
+        if !inside || !entry.name.starts_with(&format!("{archive_root}/")) || entry.name.contains('\\') || entry.is_symlink() {
+            return Err(format!("Unsafe source archive member: {}", entry.name));
+        }
+        if entry.name.ends_with('/') {
+            continue;
+        }
+        if !seen.insert(entry.name.to_lowercase()) {
+            return Err("Duplicate source archive member.".into());
+        }
+        upstream.push((relative.to_string(), read_member(&source_archive, &entry.name)?));
+    }
+    Ok(upstream)
+}
+
+/// Write (relative path, bytes) pairs below `source_root`.
+fn write_source_files<'a>(source_root: &Path, files: impl Iterator<Item = (&'a str, &'a [u8])>) -> Res<()> {
+    for (relative, bytes) in files {
+        let destination = source_root.wjoin(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&destination, bytes).map_err(|e| format!("{}: {e}", destination.display()))?;
+    }
+    Ok(())
+}
+
+/// `Get-ChildItem -LiteralPath $sourceRoot -File -Recurse -Force | Sort-Object FullName`
+/// as (relative path with `/`, SHA-256) records.
+fn source_records(source_root: &Path) -> Res<Vec<(String, String)>> {
+    let mut files = Vec::new();
+    all_files(source_root, &mut files)?;
+    let mut names: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+    sort_like_full_names(&mut names);
+    let mut records: Vec<(String, String)> = Vec::new();
+    for name in &names {
+        let relative = name[source_root.to_string_lossy().len() + 1..].replace('\\', "/");
+        records.push((relative, file_sha256(Path::new(name))?));
+    }
+    Ok(records)
+}
+
 /// `Get-ChildItem -File -Recurse -Force`: every file below `dir`.
 fn all_files(dir: &Path, out: &mut Vec<PathBuf>) -> Res<()> {
     for e in fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
@@ -511,29 +568,7 @@ pub fn build_il2cppinterop(project_root: &Path, source_zip: &Path, build_root: O
 
     // Validate all input bytes before creating a build directory or executing tools.
     let source_bytes = fs::read(full_path(source_zip)).map_err(|e| format!("{}: {e}", source_zip.display()))?;
-    let source_archive = Archive::parse_unchecked(source_bytes.clone()).map_err(|e| e.to_string())?;
-    let read_member = |archive: &Archive, name: &str| -> Res<Vec<u8>> {
-        let entry = archive.find(name).ok_or_else(|| format!("Required archive member is missing: {name}"))?;
-        archive.read(entry).map_err(|e| e.to_string())
-    };
-    let mut seen = HashSet::new();
-    let prefix = format!("{}{}", build_root.display(), std::path::MAIN_SEPARATOR);
-    let mut upstream: Vec<(String, Vec<u8>)> = Vec::new();
-    for entry in &source_archive.entries {
-        let relative = entry.name.strip_prefix(&format!("{archive_root}/")).unwrap_or("");
-        let destination = full_path(&source_root.join(relative));
-        let inside = destination.to_string_lossy().to_lowercase().starts_with(&prefix.to_lowercase());
-        if !inside || !entry.name.starts_with(&format!("{archive_root}/")) || entry.name.contains('\\') || entry.is_symlink() {
-            return Err(format!("Unsafe source archive member: {}", entry.name));
-        }
-        if entry.name.ends_with('/') {
-            continue;
-        }
-        if !seen.insert(entry.name.to_lowercase()) {
-            return Err("Duplicate source archive member.".into());
-        }
-        upstream.push((relative.to_string(), read_member(&source_archive, &entry.name)?));
-    }
+    let upstream = read_source_archive(&source_bytes, &archive_root, &build_root, &source_root)?;
     let upstream_records: Vec<(String, String)> = upstream.iter().map(|(p, b)| (p.clone(), sha256_hex(b))).collect();
     if source_content_sha256(&upstream_records) != pinned::IL2CPP_SOURCE_CONTENT_SHA256 {
         return Err("SourceZip does not match the pinned upstream Il2CppInterop v1.6.0 source.".into());
@@ -548,20 +583,8 @@ pub fn build_il2cppinterop(project_root: &Path, source_zip: &Path, build_root: O
     let input_root = build_root.join("inputs");
     fs::create_dir_all(&input_root).map_err(|e| e.to_string())?;
     fs::write(input_root.join(format!("Il2CppInterop-source-{}.zip", &upstream_commit[..7])), &source_bytes).map_err(|e| e.to_string())?;
-    for (relative, bytes) in &upstream {
-        let destination = source_root.wjoin(relative);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&destination, bytes).map_err(|e| format!("{}: {e}", destination.display()))?;
-    }
-    for (relative, bytes) in IL2CPP_CARX_OVERLAY_BYTES {
-        let destination = source_root.wjoin(relative);
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        fs::write(&destination, bytes).map_err(|e| format!("{}: {e}", destination.display()))?;
-    }
+    write_source_files(&source_root, upstream.iter().map(|(p, b)| (p.as_str(), b.as_slice())))?;
+    write_source_files(&source_root, IL2CPP_CARX_OVERLAY_BYTES.iter().copied())?;
 
     // From here on, the steps of build-il2cppinterop.ps1 after Copy-CommittedSource.
     let props = read_text(&source_root.join("Directory.Build.props"))?;
@@ -576,15 +599,7 @@ pub fn build_il2cppinterop(project_root: &Path, source_zip: &Path, build_root: O
     if sdk_ok != Some(true) {
         return Err("Unexpected SDK selection in src/Il2CppInterop/global.json.".into());
     }
-    let mut files = Vec::new();
-    all_files(&source_root, &mut files)?;
-    let mut names: Vec<String> = files.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-    sort_like_full_names(&mut names);
-    let mut records: Vec<(String, String)> = Vec::new();
-    for name in &names {
-        let relative = name[source_root.to_string_lossy().len() + 1..].replace('\\', "/");
-        records.push((relative, file_sha256(Path::new(name))?));
-    }
+    let records = source_records(&source_root)?;
     if records.len() != pinned::IL2CPP_CARX_FILES || source_content_sha256(&records) != pinned::IL2CPP_CARX_CONTENT_SHA256 {
         return Err("The patched source does not match src/Il2CppInterop of CarX-Modding.".into());
     }
@@ -664,14 +679,15 @@ pub fn build_il2cppinterop(project_root: &Path, source_zip: &Path, build_root: O
         ("sourceFilesVerified", Value::n(records.len() as u64)),
         ("command", Value::Array(command)),
         ("outputs", Value::Array(outputs)),
-        ("note", Value::s("Generator and HarmonySupport are not built; the runtime keeps the official BepInEx 6.0.0-be.791 files.")),
+        ("note", Value::s("Generator and HarmonySupport are not built; the runtime keeps the official BepInEx 6.0.0-be.793 files.")),
     ]);
     set_content(&build_root.join("build-record.json"), &[record.to_dotnet()], false)?;
     println!("{}", record.to_dotnet());
     Ok(record)
 }
 
-/// The candidate path of one output in a build-il2cppinterop record.
+/// The candidate path of one output in a build-il2cppinterop or
+/// build-bepinex-core record.
 pub fn il2cppinterop_candidate(record: &Value, file: &str) -> Res<PathBuf> {
     record
         .get("outputs")
@@ -680,6 +696,169 @@ pub fn il2cppinterop_candidate(record: &Value, file: &str) -> Res<PathBuf> {
         .and_then(|o| o.get("candidate").and_then(Value::as_str))
         .map(PathBuf::from)
         .ok_or_else(|| format!("build-record.json has no {file} candidate"))
+}
+
+// ------------------------------------------------------- build-bepinex-core
+
+/// The CarX files laid over upstream BepInEx dbc82f0 (be.793), compiled in
+/// from `xtask/bepinex-carx` (the same bytes as CarX-Modding's
+/// `src/BepInEx`). Their hashes are pinned in `BEPINEX_CARX_OVERLAY`.
+pub const BEPINEX_CARX_OVERLAY_BYTES: [(&str, &[u8]); 2] = [
+    ("CARX-CHANGES.md", include_bytes!("../bepinex-carx/CARX-CHANGES.md")),
+    ("BepInEx.Core/Bootstrap/BaseChainloader.cs", include_bytes!("../bepinex-carx/BepInEx.Core/Bootstrap/BaseChainloader.cs")),
+];
+
+/// Port of build-bepinex-core.ps1. The script copies the committed
+/// `src/BepInEx` of CarX-Modding (upstream dbc82f0 with the CarX change).
+/// xtask builds the same tree from the pinned upstream source archive with
+/// the CarX files of `xtask/bepinex-carx` laid over it, and refuses any
+/// result whose content differs from that `src/BepInEx`. The dotnet
+/// arguments, the `<BuildRoot>/BepInEx` layout (and so the PathMap), the
+/// identity check and the outputs are the script's. Returns the build record.
+pub fn build_bepinex_core(project_root: &Path, source_zip: &Path, build_root: Option<&Path>) -> Res<Value> {
+    let build_root = full_path(&build_root.map(Path::to_path_buf).unwrap_or_else(|| project_root.wjoin(".work/build/BepInEx-Core-source")));
+    if build_root.exists() {
+        return Err("BuildRoot must be a new directory; existing inputs and outputs are never overwritten.".into());
+    }
+    let upstream_commit = pinned::BEPINEX_COMMIT;
+    let version_suffix = pinned::BEPINEX_VERSION_SUFFIX;
+    let source_revision_id = pinned::BEPINEX_SOURCE_REVISION_ID;
+    let archive_root = format!("BepInEx-{upstream_commit}");
+    let source_root = build_root.join("BepInEx");
+
+    // Validate all input bytes before creating a build directory or executing tools.
+    let source_bytes = fs::read(full_path(source_zip)).map_err(|e| format!("{}: {e}", source_zip.display()))?;
+    let upstream = read_source_archive(&source_bytes, &archive_root, &build_root, &source_root)?;
+    let upstream_records: Vec<(String, String)> = upstream.iter().map(|(p, b)| (p.clone(), sha256_hex(b))).collect();
+    if source_content_sha256(&upstream_records) != pinned::BEPINEX_SOURCE_CONTENT_SHA256 {
+        return Err("SourceZip does not match the pinned upstream BepInEx dbc82f0 (6.0.0-be.793) source.".into());
+    }
+    for ((path, bytes), (pinned_path, sha)) in BEPINEX_CARX_OVERLAY_BYTES.iter().zip(pinned::BEPINEX_CARX_OVERLAY.iter()) {
+        if path != pinned_path || sha256_hex(bytes) != *sha {
+            return Err(format!("A pinned CarX BepInEx file is missing or changed: {path}"));
+        }
+    }
+
+    fs::create_dir_all(&build_root).map_err(|e| e.to_string())?;
+    let input_root = build_root.join("inputs");
+    fs::create_dir_all(&input_root).map_err(|e| e.to_string())?;
+    fs::write(input_root.join(pinned::BEPINEX_SOURCE_FILE), &source_bytes).map_err(|e| e.to_string())?;
+    write_source_files(&source_root, upstream.iter().map(|(p, b)| (p.as_str(), b.as_slice())))?;
+    write_source_files(&source_root, BEPINEX_CARX_OVERLAY_BYTES.iter().copied())?;
+
+    // From here on, the steps of build-bepinex-core.ps1 after Copy-CommittedSource.
+    let props = read_text(&source_root.join("Directory.Build.props"))?;
+    if !props.to_lowercase().contains("<versionprefix>6.0.0</versionprefix>") {
+        return Err("src/BepInEx is not the BepInEx 6.0.0 source this script builds.".into());
+    }
+    let core_project = read_text(&source_root.wjoin("BepInEx.Core/BepInEx.Core.csproj"))?.to_lowercase();
+    if !core_project.contains("<targetframeworks>net35;netstandard2.0</targetframeworks>")
+        || !core_project.contains("<packagereference include=\"harmonyx\" version=\"2.10.2\" />")
+    {
+        return Err("src/BepInEx/BepInEx.Core is not the BepInEx.Core project this script builds.".into());
+    }
+    if !source_root.join("CARX-CHANGES.md").is_file() {
+        return Err("src/BepInEx/CARX-CHANGES.md is missing.".into());
+    }
+    if source_root.join("global.json").exists() {
+        return Err("Unexpected SDK selection file in src/BepInEx.".into());
+    }
+    let records = source_records(&source_root)?;
+    if records.len() != pinned::BEPINEX_CARX_FILES || source_content_sha256(&records) != pinned::BEPINEX_CARX_CONTENT_SHA256 {
+        return Err("The patched source does not match src/BepInEx of CarX-Modding.".into());
+    }
+
+    // Only the netstandard2.0 BepInEx.Core that BepInEx.Unity.IL2CPP loads is built.
+    let project = source_root.wjoin("BepInEx.Core/BepInEx.Core.csproj");
+    let arguments: Vec<String> = vec![
+        "build".into(),
+        project.to_string_lossy().into_owned(),
+        "-c".into(),
+        "Release".into(),
+        "-f".into(),
+        "netstandard2.0".into(),
+        "--nologo".into(),
+        "-p:ContinuousIntegrationBuild=true".into(),
+        "-p:EnableSourceControlManagerQueries=false".into(),
+        "-p:GeneratePackageOnBuild=false".into(),
+        format!("-p:VersionSuffix={version_suffix}"),
+        format!("-p:SourceRevisionId={source_revision_id}"),
+        format!("-p:RepositoryCommit={upstream_commit}"),
+        "-p:RepositoryUrl=https://github.com/BepInEx/BepInEx".into(),
+        format!("-p:PathMap={}=/_/BepInEx", source_root.display()),
+    ];
+    let sdk_out = Command::new("dotnet").arg("--version").current_dir(&source_root).output();
+    let sdk = match sdk_out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).lines().filter(|l| !l.is_empty()).collect::<Vec<_>>().join(" "),
+        _ => return Err("An existing dotnet SDK could not be selected. No compiler will be installed.".into()),
+    };
+    if !tee_command(Command::new("dotnet").args(&arguments).current_dir(&source_root), &build_root.join("build.log"))? {
+        return Err("The BepInEx.Core project did not build successfully.".into());
+    }
+
+    // Guard against accidental source changes during the build.
+    for (path, sha) in &records {
+        if file_sha256(&source_root.wjoin(path))? != *sha {
+            return Err(format!("A source file changed during the build: {path}"));
+        }
+    }
+    let record_values: Vec<Value> =
+        records.iter().map(|(p, s)| Value::obj(vec![("path", Value::s(p.clone())), ("sha256", Value::s(s.clone()))])).collect();
+    set_content(&input_root.join("source-files.json"), &[pipeline_json(&record_values)], false)?;
+    let candidate_root = build_root.join("candidate");
+    fs::create_dir_all(&candidate_root).map_err(|e| e.to_string())?;
+    let (file, target_framework, built) = pinned::BEPINEX_CORE_OUTPUT;
+    let built_dll = source_root.wjoin(built);
+    if !built_dll.is_file() {
+        return Err(format!("Expected build output was not found: {built}"));
+    }
+    let candidate = candidate_root.join(file);
+    copy_item(&built_dll, &candidate)?;
+    // The official be.793 BepInEx.Core has assembly version 6.0.0.0; plugins
+    // and the other BepInEx assemblies bind to it.
+    let identity = util::assembly_identity(&candidate).ok_or_else(|| format!("Cannot read the identity of the built {file}."))?;
+    if identity.name != "BepInEx.Core"
+        || identity.version != pinned::BEPINEX_CORE_ASSEMBLY_VERSION
+        || identity.product_version != pinned::BEPINEX_CORE_INFORMATIONAL_VERSION
+    {
+        return Err(format!("Unexpected identity of the built {file}: {}, {}", identity.full_name, identity.product_version));
+    }
+    let bytes = fs::read(&candidate).map_err(|e| e.to_string())?;
+    let outputs = vec![Value::obj(vec![
+        ("file", Value::s(file)),
+        ("packagePath", Value::s(format!("BepInEx/core/{file}"))),
+        ("targetFramework", Value::s(target_framework)),
+        ("candidate", path_value(&candidate)),
+        ("bytes", Value::n(bytes.len() as u64)),
+        ("sha256", Value::s(sha256_hex(&bytes))),
+        ("assemblyVersion", Value::s(pinned::BEPINEX_CORE_ASSEMBLY_VERSION)),
+        ("informationalVersion", Value::s(pinned::BEPINEX_CORE_INFORMATIONAL_VERSION)),
+    ])];
+    let mut command = vec![Value::s("dotnet")];
+    command.extend(arguments.iter().map(|a| Value::s(a.clone())));
+    let record = Value::obj(vec![
+        ("component", Value::s("BepInEx.Core")),
+        ("version", Value::s(format!("6.0.0-{version_suffix}"))),
+        ("upstreamCommit", Value::s(upstream_commit)),
+        ("upstreamUrl", Value::s(format!("https://github.com/BepInEx/BepInEx/tree/{upstream_commit}"))),
+        ("sourceRevisionId", Value::s(source_revision_id)),
+        ("sourceArchiveUrl", Value::s(pinned::BEPINEX_SOURCE_URL)),
+        ("sourceArchiveSha256", Value::s(sha256_hex(&source_bytes))),
+        ("sourceContentSha256", Value::s(pinned::BEPINEX_SOURCE_CONTENT_SHA256)),
+        ("carxFiles", Value::s(pinned::BEPINEX_CARX_OVERLAY_DIR)),
+        ("carxContentSha256", Value::s(pinned::BEPINEX_CARX_CONTENT_SHA256)),
+        ("sourceChanges", Value::s(format!("{}/CARX-CHANGES.md", pinned::BEPINEX_CARX_OVERLAY_DIR))),
+        ("sdk", Value::s(sdk)),
+        ("configuration", Value::s("Release")),
+        ("debugType", Value::s("embedded")),
+        ("sourceFilesVerified", Value::n(records.len() as u64)),
+        ("command", Value::Array(command)),
+        ("outputs", Value::Array(outputs)),
+        ("note", Value::s("Only BepInEx.Core is built; every other BepInEx file is the official 6.0.0-be.793 file.")),
+    ]);
+    set_content(&build_root.join("build-record.json"), &[record.to_dotnet()], false)?;
+    println!("{}", record.to_dotnet());
+    Ok(record)
 }
 
 /// `& cmd 2>&1 | Tee-Object -FilePath <log>`: stdout and stderr lines go to
@@ -754,6 +933,13 @@ pub fn build_release(project_root: &Path, workspace: &Path, opts: &ReleaseOption
     let interop = build_il2cppinterop(project_root, &interop_zip, Some(&interop_root))?;
     let runtime_dll = il2cppinterop_candidate(&interop, "Il2CppInterop.Runtime.dll")?;
     let common_dll = il2cppinterop_candidate(&interop, "Il2CppInterop.Common.dll")?;
+    // BepInEx.Core is always built: it replaces the official be.793 file
+    // with the CarX change.
+    let core_root = scratch.join("bepinex-core");
+    let core_zip = scratch.join("BepInEx-source.zip");
+    util::download(pinned::BEPINEX_SOURCE_URL, &core_zip)?;
+    let core = build_bepinex_core(project_root, &core_zip, Some(&core_root))?;
+    let bepinex_core_dll = il2cppinterop_candidate(&core, "BepInEx.Core.dll")?;
     build(project_root, workspace, false)?;
     let report = package::package(&PackageInputs {
         project_root: project_root.to_path_buf(),
@@ -764,6 +950,7 @@ pub fn build_release(project_root: &Path, workspace: &Path, opts: &ReleaseOption
         dobby_dll,
         il2cpp_runtime_dll: runtime_dll,
         il2cpp_common_dll: common_dll,
+        bepinex_core_dll,
         bepinex_url: pinned::BEPINEX_URL.into(),
         bepinex_sha256: pinned::BEPINEX_ARCHIVE_SHA256.into(),
     })?;
@@ -849,6 +1036,74 @@ mod tests {
         assert!(global.contains("\"rollForward\": \"latestMajor\""));
         let project = std::str::from_utf8(IL2CPP_CARX_OVERLAY_BYTES[2].1).unwrap();
         assert!(!project.contains("TerraFX"));
+    }
+
+    #[test]
+    fn bepinex_core_rejects_wrong_source_before_creating_build_root() {
+        let dir = std::env::temp_dir().join(format!("xtask-bepinex-core-{}", util::guid_n()));
+        fs::create_dir_all(&dir).unwrap();
+        let root = dir.join("build");
+        let zip = dir.join("src.zip");
+        fs::write(&zip, b"not the pinned archive").unwrap();
+        assert!(build_bepinex_core(&dir, &zip, Some(&root)).is_err());
+        assert!(!root.exists());
+        // A well-formed archive whose files are not upstream dbc82f0.
+        let mut w = crate::zip::Writer::new();
+        let t = crate::zip::DosTime::from_parts(2026, 12, 19, 0, 0, 0);
+        let top = format!("BepInEx-{}/", pinned::BEPINEX_COMMIT);
+        w.add_dir(&top, t).unwrap();
+        w.add_file(&format!("{top}Directory.Build.props"), b"<Project />", t).unwrap();
+        fs::write(&zip, w.finish().unwrap()).unwrap();
+        let err = build_bepinex_core(&dir, &zip, Some(&root)).unwrap_err();
+        assert!(err.contains("pinned upstream BepInEx dbc82f0"), "{err}");
+        assert!(!root.exists());
+        // Members outside the archive root, and duplicates, are refused.
+        let mut w = crate::zip::Writer::new();
+        w.add_file("elsewhere/Directory.Build.props", b"x", t).unwrap();
+        fs::write(&zip, w.finish().unwrap()).unwrap();
+        let err = build_bepinex_core(&dir, &zip, Some(&root)).unwrap_err();
+        assert!(err.contains("Unsafe source archive member"), "{err}");
+        let mut w = crate::zip::Writer::new();
+        w.add_file(&format!("{top}a.txt"), b"x", t).unwrap();
+        w.add_file(&format!("{top}A.TXT"), b"y", t).unwrap();
+        fs::write(&zip, w.finish().unwrap()).unwrap();
+        let err = build_bepinex_core(&dir, &zip, Some(&root)).unwrap_err();
+        assert!(err.contains("Duplicate source archive member"), "{err}");
+        assert!(!root.exists());
+        // An existing build root is never reused.
+        fs::create_dir_all(&root).unwrap();
+        let err = build_bepinex_core(&dir, &zip, Some(&root)).unwrap_err();
+        assert!(err.contains("BuildRoot must be a new directory"), "{err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bepinex_overlay_matches_pins() {
+        assert_eq!(BEPINEX_CARX_OVERLAY_BYTES.len(), pinned::BEPINEX_CARX_OVERLAY.len());
+        for ((path, bytes), (pinned_path, sha)) in BEPINEX_CARX_OVERLAY_BYTES.iter().zip(pinned::BEPINEX_CARX_OVERLAY.iter()) {
+            assert_eq!(path, pinned_path);
+            assert_eq!(sha256_hex(bytes), *sha, "{path}");
+        }
+        let notes = std::str::from_utf8(BEPINEX_CARX_OVERLAY_BYTES[0].1).unwrap();
+        assert!(notes.contains(pinned::BEPINEX_COMMIT) && notes.contains(pinned::BEPINEX_CORE_INFORMATIONAL_VERSION));
+        assert!(notes.contains("6.0.0-be.793") && notes.contains("BaseChainloader.cs"));
+        // The chainloader change: a UTF-8 BOM and LF line endings as upstream,
+        // the snapshot before the plugin's code, and the revert after the
+        // unchanged error line.
+        let chainloader = BEPINEX_CARX_OVERLAY_BYTES[1].1;
+        assert!(chainloader.starts_with(b"\xef\xbb\xbf") && !chainloader.contains(&b'\r'));
+        let text = std::str::from_utf8(&chainloader[3..]).unwrap();
+        let snapshot = text.find("harmonyOwnersBeforeLoad = TryGetHarmonyPatchOwners();").unwrap();
+        let module_ctor = text.find("TryRunModuleCtor(plugin, ass);").unwrap();
+        let error = text.find("$\"Error loading [{plugin}]: ").unwrap();
+        let revert = text.find("RevertHarmonyPatches(plugin, harmonyOwnersBeforeLoad);").unwrap();
+        assert!(snapshot < module_ctor && error < revert);
+        assert!(text.contains("HarmonyLib.Harmony.UnpatchID(owner);"));
+        assert!(text.contains("$\"Reverted {applied - remaining} Harmony patch(es) from [{plugin}] after it failed to load\""));
+        assert_eq!(pinned::BEPINEX_CORE_INFORMATIONAL_VERSION, format!("6.0.0-{}+{}", pinned::BEPINEX_VERSION_SUFFIX, pinned::BEPINEX_SOURCE_REVISION_ID));
+        assert_eq!(pinned::BEPINEX_SOURCE_REVISION_ID, format!("{}.carx", pinned::BEPINEX_COMMIT));
+        assert!(pinned::BEPINEX_URL.contains(&pinned::BEPINEX_COMMIT[..7]) && pinned::BEPINEX_ARCHIVE_NAME.contains(&pinned::BEPINEX_COMMIT[..7]));
+        assert!(pinned::BEPINEX_SOURCE_URL.ends_with(pinned::BEPINEX_COMMIT));
     }
 
     #[test]

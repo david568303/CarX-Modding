@@ -3,12 +3,12 @@
 Upstream base: release [v1.6.0](https://github.com/BepInEx/Il2CppInterop/releases/tag/v1.6.0),
 commit [BepInEx/Il2CppInterop d4535df](https://github.com/BepInEx/Il2CppInterop/tree/d4535df0840963916a6bd2df2d935453e035b9eb).
 Upstream `master` after v1.6.0 is not used: it changes interfaces that the
-official BepInEx 6.0.0-be.791 build depends on.
+official BepInEx 6.0.0-be.793 build depends on.
 
 The runtime ships `Il2CppInterop.Runtime.dll` and `Il2CppInterop.Common.dll`
 (both 1.6.0) built from this source, as `BepInEx/core/Il2CppInterop.Runtime.dll`
 and `BepInEx/core/Il2CppInterop.Common.dll`. `Il2CppInterop.Generator.dll` and
-`Il2CppInterop.HarmonySupport.dll` stay the official BepInEx 6.0.0-be.791 files
+`Il2CppInterop.HarmonySupport.dll` stay the official BepInEx 6.0.0-be.793 files
 (Il2CppInterop 1.5.3, unchanged upstream source
 [dbda1cb](https://github.com/BepInEx/Il2CppInterop/tree/dbda1cb353b0f4253345dc45136d170b9e50a5a0),
 also in this repository's history at commit

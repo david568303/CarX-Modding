@@ -2,16 +2,55 @@
 //! `CarX-Modding/tools/`. Every archive or patch the xtask consumes is checked
 //! against these SHA-256 values before use. Values are transcribed from:
 //!   prepare-bepinex.ps1, build-release.ps1, build-capstone.ps1,
-//!   build-dobby.ps1, build-il2cppinterop.ps1 (CarX-Modding `main`), package.ps1.
+//!   build-dobby.ps1, build-il2cppinterop.ps1, build-bepinex-core.ps1
+//!   (CarX-Modding `main`), package.ps1.
 
-/// Official BepInEx 6.0.0-be.791 Windows x64 IL2CPP release (prepare-bepinex.ps1).
+/// Official BepInEx 6.0.0-be.793 Windows x64 IL2CPP release (prepare-bepinex.ps1).
 /// The original script downloads it from BEPINEX_URL; xtask instead requires a
 /// local copy at --archive or `<root>/.work/downloads/<BEPINEX_ARCHIVE_NAME>`.
-pub const BEPINEX_ARCHIVE_NAME: &str = "BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.791+b782da4.zip";
-pub const BEPINEX_ARCHIVE_SHA256: &str = "bb1c510909b69522733791f3a0817a487379a52da6468a492f1c9c19b3ec6f9a";
+/// 34339235 bytes.
+pub const BEPINEX_ARCHIVE_NAME: &str = "BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.793+dbc82f0.zip";
+pub const BEPINEX_ARCHIVE_SHA256: &str = "5b63d7d0e92a2448ccd13b738ff95ff1cc1026c6d718555d4df8e6c824953ac4";
 pub const BEPINEX_URL: &str =
-    "https://builds.bepinex.dev/projects/bepinex_be/791/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.791%2Bb782da4.zip";
-pub const BEPINEX_COMMIT: &str = "b782da4ac54e1072d2857f4a2f77c80c3ef08005";
+    "https://builds.bepinex.dev/projects/bepinex_be/793/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.793%2Bdbc82f0.zip";
+pub const BEPINEX_COMMIT: &str = "dbc82f05b8ea34833de5b6a723eb60dd8398e0b1";
+
+/// BepInEx.Core (build-bepinex-core.ps1). The runtime ships BepInEx.Core.dll
+/// built from upstream dbc82f0 (be.793) with the CarX change of CarX-Modding's
+/// `src/BepInEx/CARX-CHANGES.md`; every other BepInEx file is the official
+/// be.793 file.
+pub const BEPINEX_VERSION_SUFFIX: &str = "be.793";
+/// `-p:SourceRevisionId`: informational version `6.0.0-be.793+<commit>.carx`.
+pub const BEPINEX_SOURCE_REVISION_ID: &str = "dbc82f05b8ea34833de5b6a723eb60dd8398e0b1.carx";
+/// The official be.793 BepInEx.Core's assembly version, kept by the build.
+pub const BEPINEX_CORE_ASSEMBLY_VERSION: &str = "6.0.0.0";
+pub const BEPINEX_CORE_INFORMATIONAL_VERSION: &str = "6.0.0-be.793+dbc82f05b8ea34833de5b6a723eb60dd8398e0b1.carx";
+/// Upstream source archive that build-release downloads.
+pub const BEPINEX_SOURCE_URL: &str = "https://codeload.github.com/BepInEx/BepInEx/zip/dbc82f05b8ea34833de5b6a723eb60dd8398e0b1";
+/// Content pin of that archive (`builds::source_content_sha256` over its 166
+/// files); GitHub may regenerate archive bytes, so the files are pinned.
+pub const BEPINEX_SOURCE_CONTENT_SHA256: &str = "0597a0fd576974e53a2bff239e17bc840321ca57a5c8233dc897fe4e4b49d648";
+/// The CarX files laid over upstream (`xtask/bepinex-carx`, compiled into
+/// xtask): CARX-CHANGES.md is new, BaseChainloader.cs replaces upstream's.
+pub const BEPINEX_CARX_OVERLAY_DIR: &str = "xtask/bepinex-carx";
+pub const BEPINEX_CARX_OVERLAY: [(&str, &str); 2] = [
+    ("CARX-CHANGES.md", "6ae682626e59cb9e89ff333ae4266f506f89994aa97737aba80cb0cf7b33008f"),
+    ("BepInEx.Core/Bootstrap/BaseChainloader.cs", "91bd3458777b1a1d194a8902ee2d904dcb4615d34170ddff40ae249a2b708fc1"),
+];
+/// The same content pin over CarX-Modding's `src/BepInEx` (167 files): the
+/// patched tree must equal it before anything is built.
+pub const BEPINEX_CARX_FILES: usize = 167;
+pub const BEPINEX_CARX_CONTENT_SHA256: &str = "a16b00979caa5c46e96b76595b33de1f219f738907995a995c60f2cfaab62afb";
+/// Built output: (file, target framework, path below the source root).
+pub const BEPINEX_CORE_OUTPUT: (&str, &str, &str) =
+    ("BepInEx.Core.dll", "netstandard2.0", "BepInEx.Core/bin/Release/netstandard2.0/BepInEx.Core.dll");
+/// The BepInEx notice and corresponding source of CarX-Modding's licenses/manifest.json.
+pub const BEPINEX_NOTICE_VERSION: &str = "6.0.0-be.793+dbc82f0; BepInEx.Core modified";
+pub const BEPINEX_NOTICE_URL: &str = "https://raw.githubusercontent.com/BepInEx/BepInEx/dbc82f05b8ea34833de5b6a723eb60dd8398e0b1/LICENSE";
+pub const BEPINEX_NOTICE_UPSTREAM: &str = "https://github.com/BepInEx/BepInEx/tree/dbc82f05b8ea34833de5b6a723eb60dd8398e0b1";
+pub const BEPINEX_SOURCE_FILE: &str = "BepInEx-source-dbc82f0.zip";
+pub const BEPINEX_SOURCE_SHA256: &str = "d81dba55f1e9d5c527d5d7ccf30e8f122f1771cdeff6a1f52b33d2659650e020";
+pub const BEPINEX_SOURCE_ARCHIVE_ROOT: &str = "BepInEx-dbc82f05b8ea34833de5b6a723eb60dd8398e0b1/";
 
 /// Reviewed 2026.11.07.2 runtime (build-release.ps1 -ReviewedRuntimeZip).
 /// Its Il2CppInterop 1.5.3 files are no longer used: Runtime and Common are
@@ -41,7 +80,7 @@ pub const CAPSTONE_INTEGRATION_SHA256: &str = "3c4fa7ee9e07d3ecc97c6f07d24a15c52
 /// Il2CppInterop (build-il2cppinterop.ps1). The runtime ships Runtime and
 /// Common 1.6.0 built from upstream v1.6.0 with the two cherry-picks and the
 /// CarX changes of CarX-Modding's `src/Il2CppInterop/CARX-CHANGES.md`;
-/// Generator and HarmonySupport stay the official be.791 1.5.3 files
+/// Generator and HarmonySupport stay the official be.793 1.5.3 files
 /// (IL2CPP_OFFICIAL_COMMIT).
 pub const IL2CPP_TAG: &str = "v1.6.0";
 pub const IL2CPP_COMMIT: &str = "d4535df0840963916a6bd2df2d935453e035b9eb";
@@ -56,7 +95,7 @@ pub const IL2CPP_SOURCE_CONTENT_SHA256: &str = "e668bb44c26d3611007a36f07aca612e
 /// into xtask): CARX-CHANGES.md is new, the others replace upstream files.
 pub const IL2CPP_CARX_OVERLAY_DIR: &str = "xtask/il2cppinterop-carx";
 pub const IL2CPP_CARX_OVERLAY: [(&str, &str); 8] = [
-    ("CARX-CHANGES.md", "80f5e1e4a085b006605133a7033215ebf81395ae701fb6f058d44ff8cf1c2799"),
+    ("CARX-CHANGES.md", "cb7c053a79453c6141dd1ebcab56be05f71b55b045c03876b0119ad74ddf81ac"),
     ("global.json", "55882384ce8ee72f6149bcc80b8e0443409c20ca282e3e174a3edd2c874dcf6d"),
     ("Il2CppInterop.Runtime/Il2CppInterop.Runtime.csproj", "bff550989f5dab5aa089ddb97523616c3b0a3af33e438be5d19d1c709db7ac8c"),
     (
@@ -77,13 +116,13 @@ pub const IL2CPP_CARX_OVERLAY: [(&str, &str); 8] = [
 /// The same content pin over CarX-Modding's `src/Il2CppInterop` (270 files):
 /// the patched tree must equal it before anything is built.
 pub const IL2CPP_CARX_FILES: usize = 270;
-pub const IL2CPP_CARX_CONTENT_SHA256: &str = "35c2966aa61a40445b157a10c2046678a5943c4db27db8354b1808209ffbe790";
+pub const IL2CPP_CARX_CONTENT_SHA256: &str = "2c754765c95f0003aaf2357ea0da1a567e45cca7a4f23be9227a71dc23808431";
 /// Built outputs: (file, target framework, path below the source root).
 pub const IL2CPP_OUTPUTS: [(&str, &str, &str); 2] = [
     ("Il2CppInterop.Runtime.dll", "net6.0", "bin/Il2CppInterop.Runtime/net6.0/Il2CppInterop.Runtime.dll"),
     ("Il2CppInterop.Common.dll", "netstandard2.0", "bin/Il2CppInterop.Common/netstandard2.0/Il2CppInterop.Common.dll"),
 ];
-/// Upstream source of the official be.791 Il2CppInterop.Generator and
+/// Upstream source of the official be.793 Il2CppInterop.Generator and
 /// Il2CppInterop.HarmonySupport 1.5.3 files.
 pub const IL2CPP_OFFICIAL_COMMIT: &str = "dbda1cb353b0f4253345dc45136d170b9e50a5a0";
 /// The Il2CppInterop notice of CarX-Modding's licenses/manifest.json.

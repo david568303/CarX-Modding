@@ -1,3 +1,4 @@
-# The CarX Il2CppInterop files are compiled into xtask and pinned by SHA-256:
-# keep their exact bytes (no line-ending conversion).
+# The CarX Il2CppInterop and BepInEx files are compiled into xtask and pinned
+# by SHA-256: keep their exact bytes (no line-ending conversion).
 /xtask/il2cppinterop-carx/** -text -whitespace
+/xtask/bepinex-carx/** -text -whitespace

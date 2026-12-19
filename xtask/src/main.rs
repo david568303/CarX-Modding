@@ -6,8 +6,8 @@
 //! Standard library only (plus the workspace's own crates). External tools
 //! are invoked exactly where the scripts invoked them: git, cargo (for the
 //! Rust loader that replaces the C build), the installed MSVC/CMake and
-//! dotnet SDK for the pinned third-party Dobby and Il2CppInterop Runtime and
-//! Common builds, and Windows PowerShell's `Invoke-WebRequest` for pinned,
+//! dotnet SDK for the pinned third-party Dobby, Il2CppInterop Runtime and
+//! Common, and BepInEx.Core builds, and Windows PowerShell's `Invoke-WebRequest` for pinned,
 //! SHA-256-checked downloads.
 
 #![deny(unsafe_code)]
@@ -48,8 +48,9 @@ $CARX_MODDING_ROOT, else ../CarX-Modding beside this workspace):
   build-capstone        (no port: the Rust loader does not use Capstone)
   build-dobby           --build-root <dir> [--source-archive <zip>] [--cmake-path <exe>]
   build-il2cppinterop   --source-zip <upstream v1.6.0 zip> [--build-root <dir>]
+  build-bepinex-core    --source-zip <upstream dbc82f0 zip> [--build-root <dir>]
   package               --version <v> --dobby-dll <dll> --il2cpp-runtime-dll <dll>
-                        --il2cpp-common-dll <dll>
+                        --il2cpp-common-dll <dll> --bepinex-core-dll <dll>
                         [--destination <zip>] [--loader-repository <owner/repo>]
   export-source         --version <v>
   build-release         --version <v> [--destination <zip>] [--reviewed-runtime-zip <zip>]

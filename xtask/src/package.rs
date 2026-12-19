@@ -232,28 +232,62 @@ fn excluded_notice(file: &str) -> bool {
 }
 
 /// `$licenses.notices = @($licenses.notices | Where-Object file -NotIn $legacyNotices)`,
-/// with the Il2CppInterop notice's version, url and upstream as CarX-Modding's
-/// current licenses/manifest.json records them for the shipped 1.6.0 Runtime
-/// and Common (the project root may be a checkout from before that change).
+/// with the Il2CppInterop and BepInEx notices (version, url, upstream) and the
+/// BepInEx corresponding source as CarX-Modding's current
+/// licenses/manifest.json records them for the shipped Il2CppInterop 1.6.0
+/// Runtime and Common and the be.793 BepInEx with its modified Core (the
+/// project root may be a checkout from before those changes).
 fn filtered_manifest(mut manifest: Value) -> Value {
+    fn set_fields(item: &mut Value, fields: &[(&str, &str)]) {
+        if let Value::Object(entries) = item {
+            for (field, value) in entries.iter_mut() {
+                if let Some((_, new)) = fields.iter().find(|(name, _)| name == field) {
+                    *value = Value::s(*new);
+                }
+            }
+        }
+    }
     if let Value::Object(items) = &mut manifest {
         for (k, v) in items.iter_mut() {
             if k == "notices" {
                 if let Value::Array(list) = v {
                     list.retain(|n| n.get("file").and_then(Value::as_str).map(|f| !excluded_notice(f)).unwrap_or(true));
                     for notice in list.iter_mut() {
-                        if notice.get("component").and_then(Value::as_str) != Some("Il2CppInterop") {
-                            continue;
+                        match notice.get("component").and_then(Value::as_str) {
+                            Some("Il2CppInterop") => set_fields(
+                                notice,
+                                &[
+                                    ("version", pinned::IL2CPP_NOTICE_VERSION),
+                                    ("url", pinned::IL2CPP_NOTICE_URL),
+                                    ("upstream", pinned::IL2CPP_NOTICE_UPSTREAM),
+                                ],
+                            ),
+                            Some("BepInEx") => set_fields(
+                                notice,
+                                &[
+                                    ("version", pinned::BEPINEX_NOTICE_VERSION),
+                                    ("url", pinned::BEPINEX_NOTICE_URL),
+                                    ("upstream", pinned::BEPINEX_NOTICE_UPSTREAM),
+                                ],
+                            ),
+                            _ => {}
                         }
-                        if let Value::Object(fields) = notice {
-                            for (field, value) in fields.iter_mut() {
-                                match field.as_str() {
-                                    "version" => *value = Value::s(pinned::IL2CPP_NOTICE_VERSION),
-                                    "url" => *value = Value::s(pinned::IL2CPP_NOTICE_URL),
-                                    "upstream" => *value = Value::s(pinned::IL2CPP_NOTICE_UPSTREAM),
-                                    _ => {}
-                                }
-                            }
+                    }
+                }
+            } else if k == "correspondingSources" {
+                if let Value::Array(list) = v {
+                    for source in list.iter_mut() {
+                        if source.get("component").and_then(Value::as_str) == Some("BepInEx/BepInEx") {
+                            set_fields(
+                                source,
+                                &[
+                                    ("commit", pinned::BEPINEX_COMMIT),
+                                    ("file", pinned::BEPINEX_SOURCE_FILE),
+                                    ("url", pinned::BEPINEX_SOURCE_URL),
+                                    ("sha256", pinned::BEPINEX_SOURCE_SHA256),
+                                    ("archiveRoot", pinned::BEPINEX_SOURCE_ARCHIVE_ROOT),
+                                ],
+                            );
                         }
                     }
                 }
@@ -289,6 +323,8 @@ pub struct PackageInputs {
     /// Il2CppInterop Runtime and Common 1.6.0 from build-il2cppinterop.
     pub il2cpp_runtime_dll: PathBuf,
     pub il2cpp_common_dll: PathBuf,
+    /// BepInEx.Core (be.793 with the CarX change) from build-bepinex-core.
+    pub bepinex_core_dll: PathBuf,
     /// Pinned BepInEx archive download (tests substitute a local fixture).
     pub bepinex_url: String,
     pub bepinex_sha256: String,
@@ -344,7 +380,11 @@ fn sources(root_rev: &str, native_rev: &str, loader_repo: &str, loader_rev: &str
         s("CarX compatibility and build scripts", "david568303/CarX-Modding", root_rev),
         s("Modified UnityDoorstop", "david568303/UnityDoorstop", native_rev),
         s("CarX Rust loader (port of the modified UnityDoorstop and metadata bootstrap)", loader_repo, loader_rev),
-        s("BepInEx", "BepInEx/BepInEx", pinned::BEPINEX_COMMIT),
+        s(
+            "BepInEx 6.0.0-be.793, base of the modified BepInEx.Core (CarX changes: xtask/bepinex-carx in the Rust loader source)",
+            "BepInEx/BepInEx",
+            pinned::BEPINEX_COMMIT,
+        ),
         s(
             "Il2CppInterop 1.6.0, base of the modified Il2CppInterop.Runtime and Il2CppInterop.Common (CarX changes: xtask/il2cppinterop-carx in the Rust loader source)",
             "BepInEx/Il2CppInterop",
@@ -420,7 +460,7 @@ fn licenses_lines(inp: &PackageInputs, manifest: &Value, srcs: &[Source], loader
         lines.extend([s.component.to_string(), s.url(), String::new()]);
     }
     lines.push("The CarX source, UnityDoorstop submodule and Rust loader source are separate downloads.".into());
-    lines.push("The CarX repository contains the Dobby patches and notices; the Rust loader repository contains the loader, its build tool (xtask) and the CarX changes to Il2CppInterop.".into());
+    lines.push("The CarX repository contains the Dobby patches and notices; the Rust loader repository contains the loader, its build tool (xtask) and the CarX changes to Il2CppInterop and BepInEx.Core.".into());
     lines.push(format!("Build instructions: https://github.com/{}/blob/{loader_rev}/tools/README.md", inp.loader_repository));
     Ok(lines)
 }
@@ -472,6 +512,9 @@ pub fn package(inp: &PackageInputs) -> Res<PackageReport> {
         util::write_with_time(&target, &bytes, localtime::system_time_of_dos(entry.modified))?;
     }
     let build = project_root.wjoin(".work/build/doorstop-x64");
+    // BepInEx.Core (be.793 with the CarX change) replaces the official file;
+    // every other BepInEx file stays the official be.793 one.
+    add_package_file(&inp.bepinex_core_dll, &stage, "BepInEx/core/BepInEx.Core.dll")?;
     // Il2CppInterop Runtime and Common 1.6.0 replace the official 1.5.3 files;
     // Generator and HarmonySupport stay the official ones.
     add_package_file(&inp.il2cpp_runtime_dll, &stage, "BepInEx/core/Il2CppInterop.Runtime.dll")?;
@@ -823,16 +866,19 @@ mod tests {
         let iced = b"iced license\n";
         let cap = b"capstone llvm\n";
         let lgpl = b"il2cppinterop lgpl\n";
+        let bep = b"bepinex lgpl\n";
         let manifest = format!(
-            "{{\n  \"format\": 1,\n  \"notices\": [\n    {{ \"file\": \"Iced-MIT.txt\", \"sha256\": \"{}\" }},\n    {{ \"file\": \"Capstone-LLVM.txt\", \"sha256\": \"{}\" }},\n    {{ \"component\": \"Il2CppInterop\", \"version\": \"1.5.3+dbda1cb\", \"file\": \"Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt\", \"url\": \"old\", \"upstream\": \"old\", \"sha256\": \"{}\" }},\n    {{ \"file\": \"pefile-MIT.txt\", \"sha256\": \"x\" }}\n  ]\n}}\n",
+            "{{\n  \"format\": 1,\n  \"notices\": [\n    {{ \"file\": \"Iced-MIT.txt\", \"sha256\": \"{}\" }},\n    {{ \"file\": \"Capstone-LLVM.txt\", \"sha256\": \"{}\" }},\n    {{ \"component\": \"BepInEx\", \"version\": \"6.0.0-be.791+b782da4\", \"file\": \"BepInEx-LGPL-2.1.txt\", \"url\": \"old\", \"upstream\": \"old\", \"sha256\": \"{}\" }},\n    {{ \"component\": \"Il2CppInterop\", \"version\": \"1.5.3+dbda1cb\", \"file\": \"Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt\", \"url\": \"old\", \"upstream\": \"old\", \"sha256\": \"{}\" }},\n    {{ \"file\": \"pefile-MIT.txt\", \"sha256\": \"x\" }}\n  ],\n  \"correspondingSources\": [\n    {{ \"component\": \"BepInEx/BepInEx\", \"commit\": \"oldcommit\", \"file\": \"old.zip\", \"url\": \"old\", \"sha256\": \"oldsha\", \"archiveRoot\": \"old/\" }}\n  ]\n}}\n",
             sha256_hex(iced),
             sha256_hex(cap),
+            sha256_hex(bep),
             sha256_hex(lgpl)
         );
         write(&proj.wjoin("licenses/manifest.json"), manifest.as_bytes());
         write(&proj.wjoin("licenses/Iced-MIT.txt"), iced);
         write(&proj.wjoin("licenses/Capstone-LLVM.txt"), cap);
         write(&proj.wjoin("licenses/Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt"), lgpl);
+        write(&proj.wjoin("licenses/BepInEx-LGPL-2.1.txt"), bep);
         write(&proj.wjoin("licenses/dotnet-LICENSE.txt"), b"dotnet\n");
         write(&proj.wjoin("licenses/SOURCE-COMPLIANCE.txt"), b"Read SOURCE-DOWNLOADS.txt at the root of the runtime ZIP.\n");
         run_git(&proj, &["init", "-q"]);
@@ -851,6 +897,7 @@ mod tests {
         let t = crate::zip::DosTime::from_parts(2024, 5, 6, 7, 8, 10);
         for (name, data) in [
             ("BepInEx/core/", &b""[..]),
+            ("BepInEx/core/BepInEx.Core.dll", b"official core"),
             ("BepInEx/core/BepInEx.Unity.IL2CPP.dll", b"il2cpp loader"),
             ("BepInEx/core/Iced.dll", b"iced"),
             ("BepInEx/core/x.pdb", b"pdb"),
@@ -869,6 +916,7 @@ mod tests {
         write(&base.wjoin("in/dobby.dll"), b"dobby");
         write(&base.wjoin("in/common.dll"), b"common");
         write(&base.wjoin("in/runtime.dll"), b"runtime");
+        write(&base.wjoin("in/core.dll"), b"carx core");
 
         let inp = PackageInputs {
             project_root: proj.clone(),
@@ -879,6 +927,7 @@ mod tests {
             dobby_dll: base.wjoin("in/dobby.dll"),
             il2cpp_runtime_dll: base.wjoin("in/runtime.dll"),
             il2cpp_common_dll: base.wjoin("in/common.dll"),
+            bepinex_core_dll: base.wjoin("in/core.dll"),
             bepinex_url: "http://127.0.0.1:9/unused".into(),
             bepinex_sha256: sha256_hex(&archive),
         };
@@ -897,6 +946,7 @@ mod tests {
                 "BepInEx/patchers/",
                 ".doorstop_version",
                 "BepInEx/core/_y.dll",
+                "BepInEx/core/BepInEx.Core.dll",
                 "BepInEx/core/BepInEx.MetadataBootstrap.dll",
                 "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
                 "BepInEx/core/dobby.dll",
@@ -934,6 +984,15 @@ mod tests {
         assert!(!licenses.contains("\"version\": \"1.5.3+dbda1cb\"") && !licenses.contains("\"old\""));
         assert!(licenses.contains(&format!("https://codeload.github.com/BepInEx/Il2CppInterop/zip/{}", pinned::IL2CPP_COMMIT)));
         assert!(licenses.contains(&format!("https://codeload.github.com/BepInEx/Il2CppInterop/zip/{}", pinned::IL2CPP_OFFICIAL_COMMIT)));
+        // BepInEx: the CarX BepInEx.Core replaces the official one; the notice
+        // and corresponding source name be.793 (dbc82f0).
+        assert_eq!(read("BepInEx/core/BepInEx.Core.dll"), b"carx core");
+        assert!(licenses.contains(&format!("\"version\": \"{}\"", pinned::BEPINEX_NOTICE_VERSION)));
+        assert!(licenses.contains(&format!("\"url\": \"{}\"", pinned::BEPINEX_NOTICE_URL)));
+        assert!(licenses.contains(&format!("\"sha256\": \"{}\"", pinned::BEPINEX_SOURCE_SHA256)));
+        assert!(licenses.contains(&format!("\"archiveRoot\": \"{}\"", pinned::BEPINEX_SOURCE_ARCHIVE_ROOT)));
+        assert!(!licenses.contains("be.791") && !licenses.contains("oldcommit") && !licenses.contains("oldsha"));
+        assert!(licenses.contains(&format!("BepInEx 6.0.0-be.793, base of the modified BepInEx.Core (CarX changes: xtask/bepinex-carx in the Rust loader source)\r\nhttps://codeload.github.com/BepInEx/BepInEx/zip/{}", pinned::BEPINEX_COMMIT)));
         // The Rust loader's own compliance text replaces the C loader's.
         assert!(licenses.contains("===== licenses/SOURCE-COMPLIANCE.txt =====\r\nCORRESPONDING SOURCE AND REPLACEMENT INSTRUCTIONS"));
         assert!(licenses.contains("The exact corresponding source section below identifies the complete,"));

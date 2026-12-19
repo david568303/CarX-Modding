@@ -275,6 +275,38 @@ pub fn file_version(path: &Path) -> Option<String> {
     if out.status.success() && !text.is_empty() { Some(text) } else { None }
 }
 
+/// A managed assembly's identity as build-bepinex-core.ps1 reads it:
+/// `[Reflection.AssemblyName]::GetAssemblyName(path)` (name, version,
+/// full name) and `[Diagnostics.FileVersionInfo]::GetVersionInfo(path).ProductVersion`,
+/// read through Windows PowerShell.
+pub struct AssemblyIdentity {
+    pub name: String,
+    pub version: String,
+    pub full_name: String,
+    pub product_version: String,
+}
+
+pub fn assembly_identity(path: &Path) -> Option<AssemblyIdentity> {
+    let script = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $n=[Reflection.AssemblyName]::GetAssemblyName($env:XTASK_PATH); \
+                  $n.Name; $n.Version.ToString(); $n.FullName; [Diagnostics.FileVersionInfo]::GetVersionInfo($env:XTASK_PATH).ProductVersion";
+    let out = Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .env("XTASK_PATH", path)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let mut lines = text.lines().map(|l| l.trim_start_matches('\u{feff}').trim_end_matches('\r').to_string());
+    Some(AssemblyIdentity {
+        name: lines.next()?,
+        version: lines.next()?,
+        full_name: lines.next()?,
+        product_version: lines.next().unwrap_or_default(),
+    })
+}
+
 /// `(Get-Command name).Source`: the first match on PATH (with PATHEXT for bare names).
 pub fn which(name: &str, path_var: Option<&str>) -> Option<PathBuf> {
     let p = Path::new(name);

@@ -140,8 +140,22 @@ pub fn dispatch(args: &[String]) -> Res<u8> {
             let source_zip = PathBuf::from(opts.req("source-zip")?);
             builds::build_il2cppinterop(&project_root(&opts), &source_zip, opts.path("build-root").as_deref())?;
         }
+        "build-bepinex-core" => {
+            opts.check_known(&["project-root", "source-zip", "build-root"])?;
+            let source_zip = PathBuf::from(opts.req("source-zip")?);
+            builds::build_bepinex_core(&project_root(&opts), &source_zip, opts.path("build-root").as_deref())?;
+        }
         "package" => {
-            opts.check_known(&["project-root", "version", "destination", "dobby-dll", "il2cpp-runtime-dll", "il2cpp-common-dll", "loader-repository"])?;
+            opts.check_known(&[
+                "project-root",
+                "version",
+                "destination",
+                "dobby-dll",
+                "il2cpp-runtime-dll",
+                "il2cpp-common-dll",
+                "bepinex-core-dll",
+                "loader-repository",
+            ])?;
             let report = package::package(&PackageInputs {
                 project_root: project_root(&opts),
                 loader_root: workspace_root(),
@@ -151,6 +165,7 @@ pub fn dispatch(args: &[String]) -> Res<u8> {
                 dobby_dll: PathBuf::from(opts.req("dobby-dll")?),
                 il2cpp_runtime_dll: PathBuf::from(opts.req("il2cpp-runtime-dll")?),
                 il2cpp_common_dll: PathBuf::from(opts.req("il2cpp-common-dll")?),
+                bepinex_core_dll: PathBuf::from(opts.req("bepinex-core-dll")?),
                 bepinex_url: pinned::BEPINEX_URL.into(),
                 bepinex_sha256: pinned::BEPINEX_ARCHIVE_SHA256.into(),
             })?;
@@ -262,6 +277,23 @@ mod tests {
     fn package_requires_the_il2cppinterop_runtime() {
         let err = dispatch(&strings(&["package", "--version", "2.0.0", "--dobby-dll", "d", "--il2cpp-common-dll", "c", "--loader-repository", "o/r"])).unwrap_err();
         assert!(err.contains("--il2cpp-runtime-dll"), "{err}");
+    }
+
+    #[test]
+    fn package_requires_the_bepinex_core() {
+        let err = dispatch(&strings(&[
+            "package", "--version", "2.0.0", "--dobby-dll", "d", "--il2cpp-runtime-dll", "r", "--il2cpp-common-dll", "c", "--loader-repository", "o/r",
+        ]))
+        .unwrap_err();
+        assert!(err.contains("--bepinex-core-dll"), "{err}");
+    }
+
+    #[test]
+    fn build_bepinex_core_requires_a_source_zip() {
+        let err = dispatch(&strings(&["build-bepinex-core"])).unwrap_err();
+        assert!(err.contains("--source-zip"), "{err}");
+        let err = dispatch(&strings(&["build-bepinex-core", "--source-zip", "x", "--archive", "y"])).unwrap_err();
+        assert!(err.contains("--archive"), "{err}");
     }
 
     #[test]
