@@ -4,6 +4,7 @@ param(
     [Parameter(Mandatory)][string]$DobbyDll,
     [Parameter(Mandatory)][string]$Il2CppRuntimeDll,
     [Parameter(Mandatory)][string]$Il2CppCommonDll,
+    [Parameter(Mandatory)][string]$BepInExCoreDll,
     [string]$Destination
 )
 
@@ -67,6 +68,9 @@ try {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
     }
 } finally { $official.Dispose() }
+# BepInEx.Core from src/BepInEx (be.793 with the CarX change) replaces the
+# official file; every other BepInEx file stays the official be.793 one.
+Add-PackageFile $BepInExCoreDll 'BepInEx/core/BepInEx.Core.dll'
 # Il2CppInterop Runtime and Common 1.6.0 from src/Il2CppInterop replace the
 # official 1.5.3 files; Generator and HarmonySupport stay the official ones.
 Add-PackageFile $Il2CppRuntimeDll 'BepInEx/core/Il2CppInterop.Runtime.dll'
@@ -132,7 +136,7 @@ $licenseText = @(
 $sources = @(
     @{component='CarX compatibility, metadata bootstrap and build scripts'; path=''; upstream=''; commit=''},
     @{component='UnityDoorstop 4.6.0, modified'; path='src/Doorstop'; upstream='NeighTools/UnityDoorstop'; commit='1c3ece1f1e6c20f4aa74d5402baabf8a0098d282'},
-    @{component='BepInEx 6.0.0-be.791'; path='src/BepInEx'; upstream='BepInEx/BepInEx'; commit='b782da4ac54e1072d2857f4a2f77c80c3ef08005'},
+    @{component='BepInEx 6.0.0-be.793, modified (BepInEx.Core)'; path='src/BepInEx'; upstream='BepInEx/BepInEx'; commit='dbc82f05b8ea34833de5b6a723eb60dd8398e0b1'},
     @{component='Il2CppInterop 1.6.0, modified (Il2CppInterop.Runtime and Il2CppInterop.Common)'; path='src/Il2CppInterop'; upstream='BepInEx/Il2CppInterop'; commit='d4535df0840963916a6bd2df2d935453e035b9eb'},
     @{component='Il2CppInterop 1.5.3 (official Il2CppInterop.Generator and Il2CppInterop.HarmonySupport)'; path='src/Il2CppInterop'; upstream='BepInEx/Il2CppInterop'; commit='dbda1cb353b0f4253345dc45136d170b9e50a5a0'; revision='1117c78ae1543b9f90d7eabf3c90e1af92c8d930'},
     @{component='Capstone 5.0.9, modified'; path='src/Capstone'; upstream='capstone-engine/capstone'; commit='022575848782a4801fd150fdbc927effcbca0864'},

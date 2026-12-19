@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- Pass -p:BepInExCoreDll=<built BepInEx.Core.dll> and -p:BepInExCoreDirectory=<official BepInEx/core> (for HarmonyX and MonoMod). -->
+  <PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net6.0</TargetFramework><RollForward>Major</RollForward><UseAppHost>false</UseAppHost><ImplicitUsings>enable</ImplicitUsings><Nullable>enable</Nullable><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup><Compile Include="Program.cs" /></ItemGroup>
+  <ItemGroup>
+    <Reference Include="BepInEx.Core"><HintPath>$(BepInExCoreDll)</HintPath></Reference>
+    <Reference Include="0Harmony"><HintPath>$(BepInExCoreDirectory)/0Harmony.dll</HintPath></Reference>
+    <Reference Include="Mono.Cecil"><HintPath>$(BepInExCoreDirectory)/Mono.Cecil.dll</HintPath></Reference>
+    <Reference Include="MonoMod.Utils"><HintPath>$(BepInExCoreDirectory)/MonoMod.Utils.dll</HintPath></Reference>
+    <Reference Include="MonoMod.RuntimeDetour"><HintPath>$(BepInExCoreDirectory)/MonoMod.RuntimeDetour.dll</HintPath></Reference>
+    <Reference Include="SemanticVersioning"><HintPath>$(BepInExCoreDirectory)/SemanticVersioning.dll</HintPath></Reference>
+  </ItemGroup>
+</Project>

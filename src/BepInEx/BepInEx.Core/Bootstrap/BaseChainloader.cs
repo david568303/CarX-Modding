@@ -427,6 +427,11 @@ public abstract class BaseChainloader<TPlugin>
                 continue;
             }
 
+            // CarX: the Harmony patch owners that existed before this plugin's code ran (see CARX-CHANGES.md)
+            HashSet<string> harmonyOwnersBeforeLoad = null;
+            var pluginCodeStarted = false;
+            var pluginLoadCompleted = false;
+
             try
             {
                 Logger.Log(LogLevel.Info, $"Loading [{plugin}]");
@@ -435,8 +440,11 @@ public abstract class BaseChainloader<TPlugin>
                     loadedAssemblies[plugin.Location] = ass = Assembly.LoadFrom(plugin.Location);
 
                 Plugins[plugin.Metadata.GUID] = plugin;
+                harmonyOwnersBeforeLoad = TryGetHarmonyPatchOwners();
+                pluginCodeStarted = true;
                 TryRunModuleCtor(plugin, ass);
                 plugin.Instance = LoadPlugin(plugin, ass);
+                pluginLoadCompleted = true;
                 loadedPlugins.Add(plugin);
 
                 PluginLoaded?.Invoke(plugin);
@@ -448,6 +456,9 @@ public abstract class BaseChainloader<TPlugin>
 
                 Logger.Log(LogLevel.Error,
                            $"Error loading [{plugin}]: {(ex is ReflectionTypeLoadException re ? TypeLoader.TypeLoadExceptionToString(re) : ex.ToString())}");
+
+                if (pluginCodeStarted && !pluginLoadCompleted)
+                    RevertHarmonyPatches(plugin, harmonyOwnersBeforeLoad);
             }
         }
 
@@ -482,6 +493,100 @@ public abstract class BaseChainloader<TPlugin>
         {
             Logger.Log(LogLevel.Warning,
                        $"Couldn't run Module constructor for {assembly.FullName}::{plugin.TypeName}: {e}");
+        }
+    }
+
+    // CarX: a plugin whose Load throws is not loaded, so the Harmony patches it applied before throwing
+    // are reverted; otherwise they keep calling into a plugin that never finished loading.
+    // Only owner IDs that did not exist before the plugin's code ran are unpatched; owners that
+    // already had patches (for example shared with loaded plugins) are kept. See CARX-CHANGES.md.
+
+    private static HashSet<string> TryGetHarmonyPatchOwners()
+    {
+        try
+        {
+            var owners = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var method in HarmonyLib.Harmony.GetAllPatchedMethods().ToList())
+            {
+                var patches = HarmonyLib.Harmony.GetPatchInfo(method);
+                if (patches != null)
+                    owners.UnionWith(patches.Owners);
+            }
+            return owners;
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    private static int CountHarmonyPatches(ICollection<string> owners)
+    {
+        var count = 0;
+        foreach (var method in HarmonyLib.Harmony.GetAllPatchedMethods().ToList())
+        {
+            var patches = HarmonyLib.Harmony.GetPatchInfo(method);
+            if (patches == null)
+                continue;
+            count += patches.Prefixes.Count(p => owners.Contains(p.owner))
+                   + patches.Postfixes.Count(p => owners.Contains(p.owner))
+                   + patches.Transpilers.Count(p => owners.Contains(p.owner))
+                   + patches.Finalizers.Count(p => owners.Contains(p.owner))
+                   + patches.ILManipulators.Count(p => owners.Contains(p.owner));
+        }
+        return count;
+    }
+
+    private static void RevertHarmonyPatches(PluginInfo plugin, HashSet<string> ownersBeforeLoad)
+    {
+        try
+        {
+            if (ownersBeforeLoad == null)
+            {
+                Logger.Log(LogLevel.Warning,
+                           $"Harmony patches from [{plugin}] were not reverted: the patch list could not be read before it loaded");
+                return;
+            }
+
+            var newOwners = TryGetHarmonyPatchOwners();
+            if (newOwners == null)
+            {
+                Logger.Log(LogLevel.Warning,
+                           $"Harmony patches from [{plugin}] were not reverted: the patch list could not be read");
+                return;
+            }
+
+            newOwners.RemoveWhere(owner => string.IsNullOrEmpty(owner) || ownersBeforeLoad.Contains(owner));
+            if (newOwners.Count == 0)
+                return;
+
+            var applied = CountHarmonyPatches(newOwners);
+            foreach (var owner in newOwners.OrderBy(owner => owner, StringComparer.Ordinal))
+                try
+                {
+                    HarmonyLib.Harmony.UnpatchID(owner);
+                }
+                catch (Exception e)
+                {
+                    Logger.Log(LogLevel.Warning, $"Could not revert the Harmony patches of {owner} from [{plugin}]: {e}");
+                }
+
+            var remaining = CountHarmonyPatches(newOwners);
+            Logger.Log(LogLevel.Warning,
+                       $"Reverted {applied - remaining} Harmony patch(es) from [{plugin}] after it failed to load");
+            if (remaining != 0)
+                Logger.Log(LogLevel.Warning, $"{remaining} Harmony patch(es) from [{plugin}] could not be reverted");
+        }
+        catch (Exception e)
+        {
+            try
+            {
+                Logger.Log(LogLevel.Warning, $"Could not revert the Harmony patches from [{plugin}]: {e}");
+            }
+            catch
+            {
+                // Never let the cleanup escape the plugin's error handler.
+            }
         }
     }
 

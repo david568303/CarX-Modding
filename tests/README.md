@@ -11,11 +11,21 @@ $runtime = .\tools\prepare-bepinex.ps1
 $core = Join-Path $runtime 'BepInEx/core'
 dotnet run --project tests/MetadataBootstrap -c Release "-p:BepInExCoreDirectory=$core"
 dotnet run --project tests/UnityBaseLibraries -c Release "-p:BepInExCoreDirectory=$core"
+.\tools\build-bepinex-core.ps1 -BuildRoot <new directory>
+.\tests\BepInExCore\run.ps1 -BepInExCoreDll <that directory>\candidate\BepInEx.Core.dll -BuildRoot <another new directory>
 ```
 
 The Python tests exercise the reference analyzers. They are developer tools.
 Native tests build synthetic test DLLs with the existing Visual Studio compiler.
 No game process is required for these checks.
+
+The BepInEx.Core checks load the built `BepInEx.Core.dll` with the official
+HarmonyX and run the chainloader on fake plugins. A plugin that applies Harmony
+patches and then throws in `Load` must have them reverted (one log line after
+the unchanged error), while owners that existed before it loaded, loaded
+plugins and a plugin whose `PluginLoaded` handler throws keep their patches.
+They run with `dotnet` on the official archive's portable .NET 6.0.7 runtime,
+which HarmonyX 2.10.2 needs; the official `BepInEx.Core.dll` fails them.
 
 The base-library suite simulates missing releases, offline cache reuse, invalid
 archives and interrupted updates. It checks that an exact archive replaces the

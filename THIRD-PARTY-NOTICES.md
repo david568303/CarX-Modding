@@ -13,7 +13,7 @@ The installable runtime includes the components below and retains their notices.
 | Component | Shipped version / source revision | License | Full text | Applies to |
 | --- | --- | --- | --- | --- |
 | UnityDoorstop | 4.6.0 / modified fork from 1c3ece1 | LGPL-2.1-only | [UnityDoorstop-LGPL-2.1.txt](licenses/UnityDoorstop-LGPL-2.1.txt) | loader |
-| BepInEx | 6.0.0-be.791+b782da4 | LGPL-2.1-only | [BepInEx-LGPL-2.1.txt](licenses/BepInEx-LGPL-2.1.txt) | loader |
+| BepInEx | 6.0.0-be.793+dbc82f0; BepInEx.Core modified | LGPL-2.1-only | [BepInEx-LGPL-2.1.txt](licenses/BepInEx-LGPL-2.1.txt) | loader |
 | Il2CppInterop | Runtime and Common 1.6.0+d4535df, modified; Generator and HarmonySupport 1.5.3+dbda1cb | LGPL-3.0-only | [Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt](licenses/Il2CppInterop-LGPL-3.0-and-GPL-3.0.txt) | loader |
 | HarmonyX | 2.10.2 | MIT | [HarmonyX-MIT.txt](licenses/HarmonyX-MIT.txt) | loader |
 | AsmResolver family | 6.0.0-beta.5+124e161 | MIT | [AsmResolver-MIT.txt](licenses/AsmResolver-MIT.txt) | loader |
@@ -40,12 +40,15 @@ The installable runtime includes the components below and retains their notices.
 The machine-readable [license manifest](licenses/manifest.json) records each
 notice's exact source URL and SHA-256 and the two bundled upstream source
 archives. Versions were read from shipped DLL metadata and pinned upstream
-build/package metadata; the unchanged official BepInEx archive is SHA-256
-`bb1c510909b69522733791f3a0817a487379a52da6468a492f1c9c19b3ec6f9a`.
+build/package metadata; the unchanged official BepInEx 6.0.0-be.793 archive is SHA-256
+`5b63d7d0e92a2448ccd13b738ff95ff1cc1026c6d718555d4df8e6c824953ac4`.
 In that baseline, bundled BepInEx, Il2CppInterop and their upstream dependencies
 are unchanged. The separate source-build runtime profile rebuilds modified
-UnityDoorstop; Il2CppInterop.Runtime and Il2CppInterop.Common 1.6.0 from
-Il2CppInterop v1.6.0 (`d4535df0840963916a6bd2df2d935453e035b9eb`) with two later
+UnityDoorstop; BepInEx.Core from BepInEx 6.0.0-be.793
+(`dbc82f05b8ea34833de5b6a723eb60dd8398e0b1`) with the CarX change in
+`src/BepInEx/CARX-CHANGES.md`, in place of the official file (every other
+BepInEx file stays the official be.793 file); Il2CppInterop.Runtime and
+Il2CppInterop.Common 1.6.0 from Il2CppInterop v1.6.0 (`d4535df0840963916a6bd2df2d935453e035b9eb`) with two later
 upstream fixes and the CarX changes in `src/Il2CppInterop/CARX-CHANGES.md`, in place
 of the official 1.5.3 files (Il2CppInterop.Generator and Il2CppInterop.HarmonySupport
 stay the official 1.5.3 files from unchanged source

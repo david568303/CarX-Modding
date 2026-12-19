@@ -41,8 +41,11 @@ jobs:
           $capstone = Get-Content "$capstoneRoot/build-provenance.json" -Raw | ConvertFrom-Json
           ./tools/build.ps1 -CapstoneIncludeDir (Join-Path $capstone.sourceRoot 'include')
           ./tests/native/run.ps1
-      - name: Build Dobby and Il2CppInterop Runtime and Common from src
+      - name: Build Dobby, Il2CppInterop Runtime and Common, and BepInEx.Core from src
         shell: pwsh
         run: |
           ./tools/build-dobby.ps1 -BuildRoot (Join-Path $env:RUNNER_TEMP 'carx-dobby') | Out-Host
           ./tools/build-il2cppinterop.ps1 -BuildRoot (Join-Path $env:RUNNER_TEMP 'carx-il2cppinterop') | Out-Host
+          $coreRoot = Join-Path $env:RUNNER_TEMP 'carx-bepinex-core'
+          ./tools/build-bepinex-core.ps1 -BuildRoot $coreRoot | Out-Host
+          ./tests/BepInExCore/run.ps1 -BepInExCoreDll (Join-Path $coreRoot 'candidate/BepInEx.Core.dll') -BuildRoot (Join-Path $env:RUNNER_TEMP 'carx-bepinex-core-test')

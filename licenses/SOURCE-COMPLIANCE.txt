@@ -11,10 +11,11 @@ BUILDING REPLACEMENTS
 
 Follow the pinned build instructions linked in SOURCE-DOWNLOADS.txt.
 Use an existing Visual Studio x64 toolchain, CMake and a .NET SDK. For
-BepInEx and the official Il2CppInterop 1.5.3 Generator and HarmonySupport,
-use the pinned upstream project files and feeds. For the modified
-Il2CppInterop 1.6.0 Runtime and Common, the Capstone and the Dobby builds,
-use src/Il2CppInterop, src/Capstone, src/Dobby and the build scripts in the
+the official BepInEx 6.0.0-be.793 files and the official Il2CppInterop
+1.5.3 Generator and HarmonySupport, use the pinned upstream project files
+and feeds. For the modified BepInEx.Core, the modified Il2CppInterop 1.6.0
+Runtime and Common, the Capstone and the Dobby builds, use src/BepInEx,
+src/Il2CppInterop, src/Capstone, src/Dobby and the build scripts in the
 CarX-Modding source. ABI-compatible replacements need not be identical
 to the original builds byte for byte.
 

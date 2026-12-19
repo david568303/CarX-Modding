@@ -4,11 +4,11 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = Split-Path $PSScriptRoot -Parent
 $downloadRoot = Join-Path $projectRoot '.work/downloads'
 $runtimeRoot = Join-Path $projectRoot '.work/vendor/BepInEx'
-$archive = Join-Path $downloadRoot 'BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.791+b782da4.zip'
-$expectedHash = 'bb1c510909b69522733791f3a0817a487379a52da6468a492f1c9c19b3ec6f9a'
+$archive = Join-Path $downloadRoot 'BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.793+dbc82f0.zip'
+$expectedHash = '5b63d7d0e92a2448ccd13b738ff95ff1cc1026c6d718555d4df8e6c824953ac4'
 New-Item -ItemType Directory -Path $downloadRoot -Force | Out-Null
 if (-not (Test-Path -LiteralPath $archive)) {
-    Invoke-WebRequest -Uri 'https://builds.bepinex.dev/projects/bepinex_be/791/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.791%2Bb782da4.zip' -OutFile $archive
+    Invoke-WebRequest -Uri 'https://builds.bepinex.dev/projects/bepinex_be/793/BepInEx-Unity.IL2CPP-win-x64-6.0.0-be.793%2Bdbc82f0.zip' -OutFile $archive
 }
 if ((Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant() -ne $expectedHash) {
     throw 'The pinned official BepInEx archive checksum does not match.'

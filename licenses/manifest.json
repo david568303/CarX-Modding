@@ -14,11 +14,11 @@
     },
     {
       "component": "BepInEx",
-      "version": "6.0.0-be.791+b782da4",
+      "version": "6.0.0-be.793+dbc82f0; BepInEx.Core modified",
       "license": "LGPL-2.1-only",
       "file": "BepInEx-LGPL-2.1.txt",
-      "url": "https://raw.githubusercontent.com/BepInEx/BepInEx/b782da4ac54e1072d2857f4a2f77c80c3ef08005/LICENSE",
-      "upstream": "https://github.com/BepInEx/BepInEx/tree/b782da4ac54e1072d2857f4a2f77c80c3ef08005",
+      "url": "https://raw.githubusercontent.com/BepInEx/BepInEx/dbc82f05b8ea34833de5b6a723eb60dd8398e0b1/LICENSE",
+      "upstream": "https://github.com/BepInEx/BepInEx/tree/dbc82f05b8ea34833de5b6a723eb60dd8398e0b1",
       "appliesTo": "loader",
       "sha256": "f2ceca48af033d8adf337a8f9453e633cfad10a1f8c9fec2e5ae55a2d8ffe952"
     },
@@ -278,11 +278,11 @@
   "correspondingSources": [
     {
       "component": "BepInEx/BepInEx",
-      "commit": "b782da4ac54e1072d2857f4a2f77c80c3ef08005",
-      "file": "BepInEx-source-b782da4.zip",
-      "url": "https://codeload.github.com/BepInEx/BepInEx/zip/b782da4ac54e1072d2857f4a2f77c80c3ef08005",
-      "sha256": "53f87ca8e5ab9891ab3e22af0dc021a17b5bdc3f0fa917f815d6d0667d90b259",
-      "archiveRoot": "BepInEx-b782da4ac54e1072d2857f4a2f77c80c3ef08005/",
+      "commit": "dbc82f05b8ea34833de5b6a723eb60dd8398e0b1",
+      "file": "BepInEx-source-dbc82f0.zip",
+      "url": "https://codeload.github.com/BepInEx/BepInEx/zip/dbc82f05b8ea34833de5b6a723eb60dd8398e0b1",
+      "sha256": "d81dba55f1e9d5c527d5d7ccf30e8f122f1771cdeff6a1f52b33d2659650e020",
+      "archiveRoot": "BepInEx-dbc82f05b8ea34833de5b6a723eb60dd8398e0b1/",
       "requiredFiles": [
         "LICENSE",
         "BepInEx.sln",

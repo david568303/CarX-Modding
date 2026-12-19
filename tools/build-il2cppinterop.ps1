@@ -9,7 +9,7 @@ if (Test-Path -LiteralPath $BuildRoot) { throw 'BuildRoot must be a new director
 # src/Il2CppInterop is upstream v1.6.0 with two later upstream fixes and the
 # CarX changes listed in its CARX-CHANGES.md. The runtime ships the Runtime and
 # Common DLLs built here. Generator and HarmonySupport are not built: the
-# runtime keeps the official BepInEx 6.0.0-be.791 (Il2CppInterop 1.5.3) files.
+# runtime keeps the official BepInEx 6.0.0-be.793 (Il2CppInterop 1.5.3) files.
 $upstreamTag = 'v1.6.0'
 $upstreamCommit = 'd4535df0840963916a6bd2df2d935453e035b9eb'
 $cherryPicks = @('06f1b3efdc5d0928727813ade594e60911404f5e', '0d422e3339dc68af78ed8c34361f551bf91717b7')
@@ -78,7 +78,7 @@ $record = [ordered]@{
     sdk=[string]$sdk; configuration='Release'; debugType='embedded'
     sourceFilesVerified=$sourceRecords.Count
     command=@('dotnet') + $arguments; outputs=$outputs
-    note='Generator and HarmonySupport are not built; the runtime keeps the official BepInEx 6.0.0-be.791 files.'
+    note='Generator and HarmonySupport are not built; the runtime keeps the official BepInEx 6.0.0-be.793 files.'
 }
 $record | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath (Join-Path $BuildRoot 'build-record.json') -Encoding utf8
 $record | ConvertTo-Json -Depth 6

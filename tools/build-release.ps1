@@ -56,6 +56,13 @@ $interop = Get-Content -LiteralPath (Join-Path $interopRoot 'build-record.json')
 $runtimeDll = @($interop.outputs | Where-Object file -eq 'Il2CppInterop.Runtime.dll')[0].candidate
 $commonDll = @($interop.outputs | Where-Object file -eq 'Il2CppInterop.Common.dll')[0].candidate
 
+# BepInEx.Core is always built from src/BepInEx: it replaces the official
+# be.793 file with the CarX change.
+$bepInExCoreRoot = Join-Path $scratch 'bepinex-core'
+& (Join-Path $PSScriptRoot 'build-bepinex-core.ps1') -BuildRoot $bepInExCoreRoot | Out-Host
+$bepInExCore = Get-Content -LiteralPath (Join-Path $bepInExCoreRoot 'build-record.json') -Raw | ConvertFrom-Json
+$coreDll = @($bepInExCore.outputs | Where-Object file -eq 'BepInEx.Core.dll')[0].candidate
+
 & (Join-Path $PSScriptRoot 'build.ps1') -CapstoneIncludeDir $CapstoneIncludeDir | Out-Host
-& (Join-Path $PSScriptRoot 'package.ps1') -Version $Version -Destination $Destination -CapstoneDll $capstoneDll -DobbyDll $dobbyDll -Il2CppRuntimeDll $runtimeDll -Il2CppCommonDll $commonDll
+& (Join-Path $PSScriptRoot 'package.ps1') -Version $Version -Destination $Destination -CapstoneDll $capstoneDll -DobbyDll $dobbyDll -Il2CppRuntimeDll $runtimeDll -Il2CppCommonDll $commonDll -BepInExCoreDll $coreDll
 & (Join-Path $PSScriptRoot 'export-source.ps1') -Version $Version
