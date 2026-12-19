@@ -138,7 +138,7 @@ Result on copies of the 2026-12-05 binaries:
   sections; `xtask infer-native-decoder` agrees).
 
 In the game, BepInEx then started and generated its interop assemblies, but
-loading a plugin that injects a class (WALL-E Studio) ended the process with
+loading a plugin that injects its own classes ended the process with
 "Internal CLR error (0x80131506)" in `GameObject.AddComponent`. The cause is
 in Il2CppInterop, not the loader: version 1.5.3 (shipped with BepInEx
 be.791) hooks the wrong native functions on this build:
@@ -154,7 +154,7 @@ the game's GameAssembly, every injection hook now resolves to the true
 function (pass 8).
 
 In the game (Steam build 27476265, game 0.22.0, 2026-12-19) the loader, the
-metadata cache, BepInEx and WALL-E Studio's injected classes now load
+metadata cache, BepInEx and plugins with injected classes now load
 without errors. The DLSS DX11 plugin 1.1.0 failed in `Load` but left a
 Harmony patch that threw about 7 times a second, because BepInEx keeps a
 failed plugin's patches. The package now ships BepInEx 6.0.0-be.793 with a
