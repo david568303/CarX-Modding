@@ -11,9 +11,16 @@ metadata bootstrap and the PowerShell/Python tools from the
 It uses only the Rust standard library and Windows system DLLs, no
 third-party crates.
 
-> **Status: experimental.** Works on game 0.22.1, stable (Steam build
-> 27733467) and alpha (`alpha-test`, build 27735629), both tested in the game
-> on 2026-12-28. Release 2.1.0 does not start BepInEx on that alpha
+**Supported game versions: stable and alpha.** Release
+[2.2.0](https://github.com/david568303/CarX-Modding/releases/tag/v2.2.0) runs
+BepInEx on both, from a clean installation:
+
+| Steam branch | Game | Steam build | Tested in the game |
+| --- | --- | --- | --- |
+| stable (no beta chosen) | 0.22.1 | 27733467 | 2026-12-28 |
+| alpha (`alpha-test`) | 0.22.1_alpha | 27735629 | 2026-12-28 |
+
+> **Status: experimental.** Release 2.1.0 does not start BepInEx on this alpha
 > build. See [STATUS.md](STATUS.md) for what has been verified and the known
 > differences.
 

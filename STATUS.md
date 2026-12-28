@@ -198,11 +198,12 @@ unconfirmed, metadata confirmed by the native code, and the same metadata from
 the data alone. `cargo test --workspace`: 696 tests, all passing.
 
 In the game, 2026-12-28, BepInEx be.793, no error or warning in its log:
-- stable: a clean installation from the release ZIP into a game folder without
-  any BepInEx file (266 interop files made, chainloader complete, start screen
+- stable: a clean installation from the ZIP into a game folder without any
+  BepInEx file (266 interop files made, chainloader complete, start screen
   reached), then a start with two plugins, one of which injects a class;
-- alpha: an installation updated from 2.1.0 (first start and cached start, with
-  the same plugins). A clean installation was not tried on alpha.
+- alpha: the same clean installation, from the ZIP downloaded from release
+  2.2.0, and an installation updated from 2.1.0 (first start and cached start,
+  with the same plugins).
 
 ## Known differences (intended or unavoidable)
 
