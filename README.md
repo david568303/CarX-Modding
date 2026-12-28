@@ -11,13 +11,31 @@ metadata bootstrap and the PowerShell/Python tools from the
 It uses only the Rust standard library and Windows system DLLs, no
 third-party crates.
 
-> **Status: experimental.** Since the game build of 2026-12-05 the original
-> loader no longer starts BepInEx (API discovery stops at
-> `il2cpp_method_get_flags`; metadata decoding stops at a section XOR loop).
-> This port handles both. With Il2CppInterop 1.6.0 and CarX fixes it runs
-> BepInEx and class-injecting plugins on game 0.22.0 (Steam build 27476265,
-> tested 2026-12-19). See [STATUS.md](STATUS.md) for what has been verified
-> and the known differences.
+> **Status: experimental.** Works on game 0.22.1, stable (Steam build
+> 27733467) and alpha (`alpha-test`, build 27735629), both tested in the game
+> on 2026-12-28. Release 2.1.0 does not start BepInEx on that alpha
+> build. See [STATUS.md](STATUS.md) for what has been verified and the known
+> differences.
+
+## When the game is updated
+
+The loader finds the game's functions and decodes its metadata anew for every
+build; nothing about a build is stored in it. What it does not recognize no
+longer has to stop it:
+
+- **Metadata.** The game's own decoding code and the contents of the tables are
+  read independently. If the two disagree, or the code is not recognized, the
+  contents decide: every token, name, literal, count and range has to fit.
+- **API map.** About 60 checks confirm that the functions are in their places.
+  Up to six may fail, if confirmed functions stand before and after them.
+
+`BepInEx\metadata-bootstrap.log` and `BepInEx\api-refresh.log` say when that
+happened. A new Unity version or a new kind of obfuscation can still need a new
+release. To see whether this loader supports a build, without starting the game:
+
+```powershell
+cargo run --release -p carx-loader --example check_game -- "<game folder>"
+```
 
 ## What each part rewrites
 

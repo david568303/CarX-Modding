@@ -531,6 +531,11 @@ pub fn extract_sections(
                 && reg_full_of(x.operands.get(1)).as_deref().is_some_and(is_counter)
             {
                 expression = Some([1, 0, 0]);
+            } else if (x.mnemonic == "inc" || x.mnemonic == "dec") && dst_reg.as_deref() == Some("rax") {
+                // (`sub al, [size]; dec al` in the CarX build of 2026-12-28)
+                if let Some(e) = expression.as_mut() {
+                    e[2] = e[2].wrapping_add(if x.mnemonic == "inc" { 1 } else { -1 });
+                }
             } else if (x.mnemonic == "add" || x.mnemonic == "sub")
                 && dst_reg.as_deref() == Some("rax")
                 && expression.is_some()

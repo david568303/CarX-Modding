@@ -79,7 +79,7 @@ corrupt `Iced.dll` files give the original's failure entry byte for byte.
   shim's FileVersionInfo and assembly attributes, upgrade/downgrade, and an
   original install with only `winhttp.dll` swapped. Startup time: cache hit
   about 0.35 s on both.
-- `cargo test --workspace`: 691 tests, all passing (the `carx-hook`
+- `cargo test --workspace` (at that time): 691 tests, all passing (the `carx-hook`
   binary may need an antivirus exclusion for `target\`, see `tools/README.md`).
 - Differential evidence against the originals:
   - config/argv/paths against Win32 (450 + 3,000 + 65 cases);
@@ -161,6 +161,48 @@ failed plugin's patches. The package now ships BepInEx 6.0.0-be.793 with a
 CarX `BepInEx.Core.dll` that reverts them (`main` `src/BepInEx`,
 `xtask build-bepinex-core`, byte-identical to `tools/build-bepinex-core.ps1`;
 pass 9), and the plugin was ported to 0.22.0 as version 1.2.0.
+
+## Game build of 2026-12-28 (0.22.1)
+
+Stable (Steam build 27733467) and alpha (`alpha-test`, 27735629) are separate
+compilations of nearly the same game. Release 2.1.0 stopped on alpha with
+"Fields bytes disagree with native decoder semantics": three of the seven
+section keys end with an instruction of their own,
+
+    movzx eax, cl
+    sub   al, [rbx+size]
+    dec   al              ; was part of a lea before
+    xor   [rcx+rdi], al
+
+and the native analysis ignored `dec`, so its key was off by one. The
+structural decoder had read the tables correctly, but both had to agree.
+Stable ends none of its keys that way (they are plus or minus `size - 37`), so
+nothing in its files should have stopped 2.1.0 there; 2.1.0 was not run on it.
+
+What changed in the port (beyond the original's behaviour):
+- `inc` and `dec` are part of a key's expression.
+- `normalizer::normalize` takes a reconstruction the native code does not
+  confirm if every row of the encrypted tables fits too (`validate_rows`: token
+  kinds, names and literals that are text), besides all checks there were. A
+  confirmed one always comes first, and two different ones are still refused.
+- `normalizer::normalize_without_native` finds the header's length, key and
+  direction from the data when no decoder is recognized. It needs a verified
+  `il2cpp_init`, as before.
+- `discovery::semantics::validate` goes on after a failed check. Up to six APIs
+  may stay unconfirmed; they do not count as anchors, so confirmed ones have to
+  stand within 20 places. A shifted map fails nearly all checks and is refused.
+- `metadata-bootstrap.log` and `api-refresh.log` name what was not recognized.
+
+Results with `check_game` on copies of both builds: 234 bindings, no API
+unconfirmed, metadata confirmed by the native code, and the same metadata from
+the data alone. `cargo test --workspace`: 696 tests, all passing.
+
+In the game, 2026-12-28, BepInEx be.793, no error or warning in its log:
+- stable: a clean installation from the release ZIP into a game folder without
+  any BepInEx file (266 interop files made, chainloader complete, start screen
+  reached), then a start with two plugins, one of which injects a class;
+- alpha: an installation updated from 2.1.0 (first start and cached start, with
+  the same plugins). A clean installation was not tried on alpha.
 
 ## Known differences (intended or unavoidable)
 
