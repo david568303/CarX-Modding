@@ -141,6 +141,9 @@ pub struct GameOptions {
     pub duplicate: bool,
     /// Replace the first section's `movzx eax, cl` with `mov eax, ecx`.
     pub unknown_expression: bool,
+    /// End the key with `dec al` or `inc al` in turns, as the CarX build of
+    /// 2026-12-28 does, with the constant before it one off.
+    pub stepped: bool,
     /// Insert VEX instructions (`vzeroupper`, `vmovdqu ymm0,[rsp]`) before the header loop.
     pub vex: bool,
     /// Prefix the first copy call with `66`.
@@ -170,6 +173,7 @@ impl GameOptions {
             chained: false,
             duplicate: false,
             unknown_expression: false,
+            stepped: false,
             vex: false,
             opsize_call: false,
             time_date_stamp: 0x5F3E_2A10,
@@ -259,7 +263,13 @@ fn section_loop(a: &mut Asm, o: &GameOptions, size_field: i32, offset_field: i32
     }
     a.b(&[0x02, 0x83]);
     a.d32(size_field); // add al, [rbx+size]
-    a.b(&[0x04, o.constant]); // add al, constant
+    if o.stepped && size_field % 24 == 0 {
+        a.b(&[0x04, o.constant + 1, 0xFE, 0xC8]); // add al, constant + 1; dec al
+    } else if o.stepped {
+        a.b(&[0x04, o.constant - 1, 0xFE, 0xC0]); // add al, constant - 1; inc al
+    } else {
+        a.b(&[0x04, o.constant]); // add al, constant
+    }
     a.b(&[0x30, 0x04, 0x0F]); // xor [rdi+rcx], al
     a.b(&[0xFF, 0xC1]); // inc ecx
     a.b(&[0x3B, 0x8B]);

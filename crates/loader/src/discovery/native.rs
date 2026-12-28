@@ -33,6 +33,8 @@ pub struct NativeApiMap {
     pub timestamp: u32,
     pub image_size: u32,
     pub entries: Vec<NativeApiBinding>,
+    /// APIs whose code the semantic checks did not recognize (a few may).
+    pub unconfirmed: Vec<&'static str>,
 }
 
 /// `NativeExports`.
@@ -368,7 +370,7 @@ pub fn discover_native_apis(unity_view: &dyn ImageView, game_view: &dyn ImageVie
     if !select_declaration_profile(&mut result) {
         return fail(FAIL_PROFILE);
     }
-    semantics::validate(&game, &result).map_err(|f| f.map(str::to_string))?;
+    result.unconfirmed = semantics::validate(&game, &result).map_err(|f| f.map(str::to_string))?;
     result.timestamp = game.timestamp;
     result.image_size = game.size;
     Ok(result)

@@ -10,7 +10,7 @@
 //!
 //! Pure functions over bytes; the caller does the file I/O. No `unsafe`.
 
-use crate::native_decoder::{NativeDecoder, NativeSection};
+use crate::native_decoder::{NativeDecoder, NativeHeader, NativeSection};
 use crate::net::{invalid, NetError, NetResult};
 use crate::netjson::Value;
 use crate::sha256;
@@ -310,9 +310,13 @@ pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<
 
     let mut header = vec![0u8; l];
     xor(&raw[..l], &mut header, native.header.key, native.header.direction);
-    let native_ranges = resolve_native_ranges(raw.len() as i32, &header, native)?;
+    // What the native code says about the tables confirms the structural
+    // decoding, but is not needed for it: a compiler that writes one loop in
+    // another way must not keep a game from starting whose tables all pass.
+    let native_ranges = resolve_native_ranges(raw.len() as i32, &header, native);
     let mut output: Option<Vec<u8>> = None;
     let mut evidence: Option<Vec<(String, Value)>> = None;
+    let mut output_confirmed = false;
     let mut last_error: Option<String> = None;
     let raw_len = raw.len() as i64;
     for order in ORDERS {
@@ -337,9 +341,13 @@ pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<
         }
         candidates.sort_by_key(|s| (s.claimed, s.slot));
         for sections in find_layouts(raw.len() as i32, length, &candidates)? {
-            let attempt = (|| -> NetResult<(Vec<u8>, Vec<(String, Value)>)> {
+            let attempt = (|| -> NetResult<(Vec<u8>, Vec<(String, Value)>, bool)> {
                 let widths = check_strides(&sections, version)?;
-                let family = find_key_family(raw, &sections, &widths)?;
+                let family = match find_key_family(raw, &sections, &widths) {
+                    Ok(family) => family,
+                    Err(e) if e.is_invalid_data() => native_key_family(&sections, native_ranges.as_deref().unwrap_or(&[])).ok_or(e)?,
+                    Err(e) => return Err(e),
+                };
                 let mut clear: Vec<Option<Vec<u8>>> = vec![None; 31];
                 for index in ENCRYPTED {
                     let s = sections[index];
@@ -347,7 +355,20 @@ pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<
                     xor(&raw[s.start as usize..(s.start + s.size) as usize], &mut decoded, family.keys[index], 1);
                     clear[index] = Some(decoded);
                 }
-                let native_evidence = validate_native(raw, &sections, &clear, &native_ranges, order.0, order.1)?;
+                let native_result = match &native_ranges {
+                    Ok(ranges) => validate_native(raw, &sections, &clear, ranges, order.0, order.1),
+                    Err(e) => Err(e.clone()),
+                };
+                let (native_evidence, unconfirmed) = match native_result {
+                    Ok(evidence) => (evidence, None),
+                    Err(e) if e.is_invalid_data() => {
+                        // Without that second opinion every row has to fit.
+                        validate_rows(raw, &sections, &clear, &widths)?;
+                        (Vec::new(), Some(e.message))
+                    }
+                    Err(e) => return Err(e),
+                };
+                let confirmed = unconfirmed.is_none();
                 let validation = validate_tables(raw, &sections, &clear, &widths)?;
                 let reconstructed = reconstruct(raw, &sections, &clear, length, version);
                 let trace = vec![
@@ -411,7 +432,9 @@ pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<
                     ),
                     (
                         "native_validation".to_string(),
-                        Value::obj(vec![
+                        if let Some(reason) = unconfirmed {
+                            Value::obj(vec![("format", Value::Int(1)), (UNCONFIRMED, Value::Str(reason))])
+                        } else { Value::obj(vec![
                             ("format", Value::Int(1)),
                             ("method", Value::str("verified-init-callgraph-and-native-decoder-dataflow")),
                             ("init_rva", Value::Str(hex(native.init_rva))),
@@ -427,12 +450,12 @@ pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<
                                 ]),
                             ),
                             ("sections", Value::Arr(native_evidence)),
-                        ]),
+                        ]) },
                     ),
                 ];
-                Ok((reconstructed, trace))
+                Ok((reconstructed, trace, confirmed))
             })();
-            let (reconstructed, trace) = match attempt {
+            let (reconstructed, trace, confirmed) = match attempt {
                 Ok(v) => v,
                 Err(e) if e.is_invalid_data() => {
                     last_error = Some(e.message);
@@ -440,13 +463,19 @@ pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<
                 }
                 Err(e) => return Err(e),
             };
-            if let Some(previous) = &output
+            // A reconstruction the native code confirms counts more than one it does not.
+            if output_confirmed && !confirmed {
+                continue;
+            }
+            if confirmed == output_confirmed
+                && let Some(previous) = &output
                 && *previous != reconstructed
             {
                 return invalid("Multiple distinct metadata reconstructions passed validation.");
             }
             output = Some(reconstructed);
             evidence = Some(trace);
+            output_confirmed = confirmed;
         }
     }
     match (output, evidence) {
@@ -456,6 +485,55 @@ pub fn normalize(raw: &[u8], version: i32, native: &NativeDecoder) -> NetResult<
             last_error.map(|m| format!(" Last rejection was {m}")).unwrap_or_default()
         ))),
     }
+}
+
+/// Property of the evidence's `native_validation` with the reason why the
+/// native code did not confirm the tables, which passed all other checks.
+pub const UNCONFIRMED: &str = "unconfirmed";
+
+/// Why the native code did not confirm a reconstruction, from its evidence.
+pub fn unconfirmed_reason(evidence: &[(String, Value)]) -> Option<&str> {
+    let (_, Value::Obj(fields)) = evidence.iter().find(|(k, _)| k == "native_validation")? else { return None };
+    fields.iter().find_map(|(k, v)| match v {
+        Value::Str(reason) if k == UNCONFIRMED => Some(reason.as_str()),
+        _ => None,
+    })
+}
+
+/// Longest header [`normalize_without_native`] looks for.
+const MAX_GUESSED_HEADER: usize = 4096;
+
+/// [`normalize`] for a game whose decoder is not recognized in the native code
+/// at all: the header's length, key and direction are found by trying them.
+/// The tables have to pass the same checks, and only one result may.
+pub fn normalize_without_native(raw: &[u8], version: i32, reason: &str) -> NetResult<(Vec<u8>, Vec<(String, Value)>)> {
+    let mut found: Option<(Vec<u8>, Vec<(String, Value)>)> = None;
+    for length in (12 * 31..=MAX_GUESSED_HEADER.min(raw.len().saturating_sub(4))).step_by(12) {
+        if (0..4).any(|i| raw[length + i] != raw[length].wrapping_add(i as u8)) {
+            continue;
+        }
+        for direction in [1, -1] {
+            for key in 0..256 {
+                let header = NativeHeader { length: length as i32, key, direction, loop_rva: 0 };
+                let guess = NativeDecoder { header, sections: Vec::new(), function_rva: 0, init_rva: 0, functions_examined: 0 };
+                let (output, mut evidence) = match normalize(raw, version, &guess) {
+                    Ok(v) => v,
+                    Err(e) if e.is_invalid_data() => continue,
+                    Err(e) => return Err(e),
+                };
+                if let Some((previous, _)) = &found
+                    && *previous != output
+                {
+                    return invalid("Multiple distinct metadata reconstructions passed validation.");
+                }
+                if let Some((_, value)) = evidence.iter_mut().find(|(k, _)| k == "native_validation") {
+                    *value = Value::obj(vec![("format", Value::Int(1)), (UNCONFIRMED, Value::str(reason))]);
+                }
+                found = Some((output, evidence));
+            }
+        }
+    }
+    found.ok_or_else(|| NetError::invalid(reason.to_string()))
 }
 
 fn find_layouts(file_size: i32, header_length: i32, candidates: &[Section]) -> NetResult<Vec<[Section; 31]>> {
@@ -602,6 +680,51 @@ fn find_key_family(raw: &[u8], sections: &[Section; 31], widths: &Widths) -> Net
         }
     }
     result.ok_or_else(|| NetError::invalid("No common rotating section-key family passed all seven probes."))
+}
+
+/// The keys the native code gives, where the tables' own do not follow one rule.
+fn native_key_family(sections: &[Section; 31], ranges: &[NativeRange<'_>]) -> Option<KeyFamily> {
+    let mut keys = [0i32; 31];
+    for index in ENCRYPTED {
+        let s = sections[index];
+        let range = ranges.iter().find(|r| r.start == s.start && r.size == s.size)?;
+        let key = range.section.size_coefficient.wrapping_mul(i64::from(s.size)).wrapping_add(range.section.constant);
+        keys[index] = i32::from(key as u8);
+    }
+    Some(KeyFamily { use_size: true, addend: 0, keys })
+}
+
+/// Every row of the encrypted tables, for a reconstruction the native code does
+/// not confirm: the tokens' kinds, names and literals that are text.
+/// A key that is wrong, or that turns another way further on, fails here.
+fn validate_rows(raw: &[u8], sections: &[Section; 31], clear: &[Option<Vec<u8>>], widths: &Widths) -> NetResult<()> {
+    let method_token = 8 + widths.type_definition + widths.ty + widths.parameter + widths.generic_container;
+    for (index, at, kind) in [(4, 16, 0x17), (5, method_token, 0x06), (11, 4 + widths.ty, 0x04), (21, 4, 0x20)] {
+        let rows = table(raw, sections, clear, index);
+        let stride = widths.strides[index] as usize;
+        let fits = |row: &[u8]| row.get(at as usize + 3) == Some(&kind);
+        if stride == 0 || !rows.chunks_exact(stride).all(fits) {
+            return invalid(format!("{} contains a row with a foreign token.", NAMES[index]));
+        }
+    }
+    // (the public key tokens of assemblies are among the names: a hundred bytes
+    // in five million. A wrong key makes an eighth of all bytes control characters)
+    let names = table(raw, sections, clear, 2);
+    if names.iter().filter(|&&v| (v != 0 && v < 32) || v == 127).count() * 100 > names.len() {
+        return invalid(format!("{} is not text.", NAMES[2]));
+    }
+    let (offsets, data) = (table(raw, sections, clear, 0), table(raw, sections, clear, 1));
+    let (mut total, mut broken) = (0usize, 0usize);
+    for at in (0..offsets.len().saturating_sub(4)).step_by(4) {
+        let literal = data.get(u32_at(offsets, at) as usize..u32_at(offsets, at + 4) as usize);
+        total += 1;
+        broken += usize::from(literal.is_none_or(|l| std::str::from_utf8(l).is_err()));
+    }
+    // (a literal may hold half of a surrogate pair, which is no UTF-8)
+    if broken * 100 > total {
+        return invalid(format!("{} is not text.", NAMES[1]));
+    }
+    Ok(())
 }
 
 fn matches_word(data: &[u8], at: i32, expected: u32) -> bool {

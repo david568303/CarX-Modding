@@ -3,6 +3,8 @@
 //! GameAssembly whose exports satisfy every semantic check.
 
 use super::image::{ImageView, SCN_EXECUTE, SCN_READ, SCN_WRITE};
+use super::image::NativeImage;
+use super::semantics;
 use super::native::{discover_native_apis, NativeApiMap, FAIL_BINDER, FAIL_EXPORTS, FAIL_IMAGE, FAIL_PROFILE};
 use super::schema::NATIVE_API_SCHEMA;
 use crate::apimap::render_map_lines;
@@ -500,14 +502,35 @@ fn discovers_and_verifies_the_synthetic_pair() {
 fn discovers_the_inlined_forms_of_the_2026_12_05_build() {
     let inlined = run(&Faults { inlined: true, ..Faults::default() }).expect("discovery succeeds");
     assert_eq!(inlined, run(&Faults::default()).unwrap());
-    let bad = Faults { inlined: true, inlined_bad_heap: true, ..Faults::default() };
-    assert_eq!(run(&bad), Err(Some("il2cpp_gc_get_used_size".to_string())));
+    assert!(inlined.unconfirmed.is_empty());
 }
 
+/// One function in a form no check knows: the map is used, and it says which.
 #[test]
-fn semantic_failure_names_the_last_api_body() {
-    let f = Faults { bad_getter: true, ..Faults::default() };
-    assert_eq!(run(&f), Err(Some("il2cpp_object_get_class".to_string())));
+fn single_unknown_functions_are_noted_not_fatal() {
+    let good = run(&Faults::default()).unwrap();
+    let heap = run(&Faults { inlined: true, inlined_bad_heap: true, ..Faults::default() }).expect("neighbours confirm it");
+    assert_eq!(heap.unconfirmed, ["il2cpp_gc_get_heap_size", "il2cpp_gc_get_used_size"]);
+    assert_eq!(heap.entries, good.entries);
+    let getter = run(&Faults { bad_getter: true, ..Faults::default() }).expect("neighbours confirm it");
+    assert_eq!(getter.unconfirmed, ["il2cpp_object_get_class"]);
+    assert_eq!(getter.entries, good.entries);
+}
+
+/// An order of the APIs that does not fit the game: refused, whatever single checks say.
+#[test]
+fn a_shifted_map_is_refused() {
+    let (view, good) = (game(&Faults::default()), run(&Faults::default()).unwrap());
+    let image = NativeImage::open(&view).unwrap();
+    assert_eq!(semantics::validate(&image, &good), Ok(Vec::new()));
+    let names: Vec<_> = good.entries.iter().map(|e| e.canonical).collect();
+    for from in [0, 40, 80, 120] {
+        let mut shifted = good.clone();
+        for i in from..names.len() {
+            shifted.entries[i].canonical = names[(i + 1).min(names.len() - 1)];
+        }
+        assert!(semantics::validate(&image, &shifted).is_err(), "shifted from {from}");
+    }
 }
 
 #[test]

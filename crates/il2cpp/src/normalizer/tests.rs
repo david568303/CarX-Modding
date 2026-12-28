@@ -15,12 +15,57 @@ fn obfuscated_fixture_round_trips_in_both_header_directions() {
             let (normalized, evidence) = normalize(&encoded, version, &native).unwrap();
             assert_eq!(normalized, standard);
             assert!(evidence.iter().any(|(k, _)| k == "native_validation"));
-            let mut bad = native.clone();
-            bad.sections[0].constant += 1;
-            let e = normalize(&encoded, version, &bad).unwrap_err();
-            assert!(e.message.contains("disagree with native decoder semantics"), "{e}");
+            assert_eq!(unconfirmed_reason(&evidence), None);
         }
     }
+}
+
+/// A loop the native analysis misreads or does not find: the tables' contents decide, and the evidence says so.
+#[test]
+fn tables_decide_where_the_native_code_is_misread() {
+    for version in [38, 39] {
+        let standard = standard_metadata(version);
+        let (encoded, native) = obfuscate(&standard, 1);
+        let mut wrong_key = native.clone();
+        wrong_key.sections[5].constant += 1;
+        let mut missing = native.clone();
+        missing.sections.pop();
+        let mut wrong_field = native.clone();
+        wrong_field.sections[2].size_field = -4;
+        for (misread, reason) in [
+            (wrong_key, "disagree with native decoder semantics"),
+            (missing, "disagree on which metadata tables are encrypted"),
+            (wrong_field, "outside the inferred header"),
+        ] {
+            let (normalized, evidence) = normalize(&encoded, version, &misread).unwrap();
+            assert_eq!(normalized, standard);
+            let told = unconfirmed_reason(&evidence).unwrap();
+            assert!(told.contains(reason), "{told}");
+        }
+        let (normalized, evidence) = normalize_without_native(&encoded, version, "nothing recognized").unwrap();
+        assert_eq!(normalized, standard);
+        assert_eq!(unconfirmed_reason(&evidence), Some("nothing recognized"));
+    }
+}
+
+/// Without the native code's word a table that is damaged is not taken.
+#[test]
+fn damaged_tables_are_refused_without_native_confirmation() {
+    let standard = standard_metadata(39);
+    let (encoded, native) = obfuscate(&standard, 1);
+    let mut unread = native.clone();
+    unread.sections.clear();
+    for index in [4usize, 5, 11, 21] {
+        let (start, size) = (u32_at(&standard, 8 + index * 12) as usize, u32_at(&standard, 12 + index * 12) as usize);
+        let mut damaged = encoded.clone();
+        let shift = native.header.length as usize - HEADER_SIZE as usize;
+        for byte in &mut damaged[start + shift..start + shift + size] {
+            *byte ^= 0x5A;
+        }
+        assert!(normalize(&damaged, 39, &unread).is_err(), "table {index}");
+        assert!(normalize_without_native(&damaged, 39, "x").is_err(), "table {index}");
+    }
+    assert_eq!(normalize_without_native(&vec![7u8; 5000], 39, "why").unwrap_err().message, "why");
 }
 
 #[test]
@@ -74,6 +119,20 @@ fn inferred_native_decoder_normalizes() {
             assert_eq!(normalized, standard);
         }
     }
+}
+
+/// `sub al, [size]; dec al`: the build of 2026-12-28 ends its keys that way.
+#[test]
+fn keys_that_end_with_a_step_are_read() {
+    let plain = infer(&game_assembly(&GameOptions::for_obfuscated(1)), &mut no_map).unwrap();
+    let options = GameOptions { stepped: true, ..GameOptions::for_obfuscated(1) };
+    let stepped = infer(&game_assembly(&options), &mut no_map).unwrap();
+    let keys = |d: &crate::native_decoder::NativeDecoder| d.sections.iter().map(|s| (s.size_coefficient, s.constant)).collect::<Vec<_>>();
+    assert_eq!(keys(&stepped), keys(&plain));
+    let (encoded, _) = obfuscate(&standard_metadata(39), 1);
+    let (normalized, evidence) = normalize(&encoded, 39, &stepped).unwrap();
+    assert_eq!(normalized, standard_metadata(39));
+    assert_eq!(unconfirmed_reason(&evidence), None);
 }
 
 #[test]

@@ -212,8 +212,21 @@ pub(crate) fn refresh_log_text(failure: Option<&[u8]>, count: usize, elapsed: u6
     line
 }
 
+/// A line after [`refresh_log_text`] with the APIs whose code was not recognized
+/// although the map is in use. Empty for a build that passes every check.
+pub(crate) fn unconfirmed_log_text(unconfirmed: &[&str]) -> String {
+    if unconfirmed.is_empty() {
+        return String::new();
+    }
+    format!(
+        "This game version has {} of the checked functions written in a new way: {}. The functions before and after them were confirmed.\r\n",
+        unconfirmed.len(),
+        unconfirmed.join(", ")
+    )
+}
+
 /// `log_refresh`.
-fn log_refresh(directory: &[u16], failure: Option<&[u8]>, count: usize, elapsed: u64) {
+fn log_refresh(directory: &[u16], failure: Option<&[u8]>, count: usize, elapsed: u64, unconfirmed: &[&str]) {
     let Some(folder) = append_path(directory, "BepInEx") else { return };
     let folder = wz(&folder);
     // SAFETY: `folder` is NUL-terminated; a null security descriptor is allowed.
@@ -238,6 +251,9 @@ fn log_refresh(directory: &[u16], failure: Option<&[u8]>, count: usize, elapsed:
         return;
     }
     write_text(file, &refresh_log_text(failure, count, elapsed));
+    if failure.is_none() {
+        write_text(file, unconfirmed_log_text(unconfirmed).as_bytes());
+    }
     // SAFETY: `file` is an open handle, closed once.
     unsafe { CloseHandle(file) };
 }
@@ -272,6 +288,7 @@ fn run(unity: win::Module, game_address: win::Module) {
     let start = unsafe { GetTickCount64() };
     let mut failure: Option<Vec<u8>> = None;
     let mut count = 0usize;
+    let mut unconfirmed = Vec::new();
     let mut game: win::Module = ptr::null_mut();
     // SAFETY: with FROM_ADDRESS the name is an address, only compared with
     // module ranges; `game` is a valid out-pointer. The reference is released
@@ -287,6 +304,7 @@ fn run(unity: win::Module, game_address: win::Module) {
         match discover_native_apis(&unity_view, &game_view) {
             Ok(map) => {
                 count = map.entries.len();
+                unconfirmed.clone_from(&map.unconfirmed);
                 if publish_map(&directory, &map) {
                     let text = render_text(&map);
                     let _ = PUBLISHED.set(map);
@@ -300,7 +318,7 @@ fn run(unity: win::Module, game_address: win::Module) {
     }
     // SAFETY: no arguments.
     let elapsed = unsafe { GetTickCount64() }.wrapping_sub(start);
-    log_refresh(&directory, failure.as_deref(), count, elapsed);
+    log_refresh(&directory, failure.as_deref(), count, elapsed, &unconfirmed);
     if !game.is_null() {
         // SAFETY: releases the reference taken above.
         unsafe { FreeLibrary(game) };
@@ -382,6 +400,7 @@ mod tests {
                 NativeApiBinding { canonical: Some("il2cpp_z"), actual: b"q1".to_vec(), actual_rva: 1, rva: 0x10, address: 0 },
                 NativeApiBinding { canonical: Some("il2cpp_a"), actual: b"q2".to_vec(), actual_rva: 2, rva: 0xFF, address: 0 },
             ],
+            unconfirmed: Vec::new(),
         };
         assert!(publish_map(&wpath(&d), &map));
         let text = std::fs::read(d.join("doorstop_api.ini")).unwrap();
@@ -417,6 +436,16 @@ mod tests {
     }
 
     #[test]
+    fn unconfirmed_functions_are_told_only_if_there_are_any() {
+        assert_eq!(unconfirmed_log_text(&[]), "");
+        assert_eq!(
+            unconfirmed_log_text(&["il2cpp_a", "il2cpp_b"]),
+            "This game version has 2 of the checked functions written in a new way: il2cpp_a, il2cpp_b. \
+             The functions before and after them were confirmed.\r\n"
+        );
+    }
+
+    #[test]
     fn refresh_log_texts() {
         assert_eq!(
             refresh_log_text(Some(b"il2cpp_object_get_class"), 0, 42),
@@ -431,7 +460,7 @@ mod tests {
         );
         assert_eq!(refresh_log_text(Some(&[b'y'; 600]), 0, 1).len(), 511);
         let d = temp_dir("log");
-        log_refresh(&wpath(&d), None, 3, 5);
+        log_refresh(&wpath(&d), None, 3, 5, &[]);
         assert_eq!(
             std::fs::read(d.join("BepInEx").join("api-refresh.log")).unwrap(),
             refresh_log_text(None, 3, 5)

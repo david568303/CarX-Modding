@@ -455,15 +455,26 @@ pub fn decode(paths: &Paths, product_version: &str, output: &Path, log: &mut Log
                 .map_err(|e| boot_to_net(netfs::file_error(&e, &paths.api_map, frames::READ_LINES)))?;
             Ok(Some(dotnet::read_all_text(&bytes)))
         };
-        let native = native_decoder::infer(&game, &mut read_map).map_err(net_error)?;
-        normalizer::normalize(&raw, version, &native).map_err(net_error)?
+        match native_decoder::infer(&game, &mut read_map) {
+            Ok(native) => normalizer::normalize(&raw, version, &native).map_err(net_error)?,
+            // Only for a decoder that is written in a new way. Without a verified
+            // API map BepInEx could not call the game: that stays an error.
+            Err(e) if e.is_invalid_data() && native_decoder::has_verified_init(&game, &mut read_map) => {
+                normalizer::normalize_without_native(&raw, version, &e.message).map_err(|_| net_error(e))?
+            }
+            Err(e) => return Err(net_error(e)),
+        }
     };
+    let unconfirmed = normalizer::unconfirmed_reason(&evidence).map(str::to_string);
     let game_sha256 = hash_file(&paths.game_assembly)?.to_ascii_lowercase();
     let evidence = normalizer::finish_evidence(evidence, version, &unity, &raw, &normalized, &game_sha256);
     netfs::write_all_bytes(output, &normalized)?;
     let evidence_path = with_suffix(output, ".evidence.json");
     frames::load(frames::loads::JSON_WRITE);
     netfs::write_all_text(&evidence_path, &(netjson::write_indented(&evidence) + "\n"))?;
+    if let Some(reason) = unconfirmed {
+        log(&format!("This game version decodes its metadata in a new way ({reason}) All tables were checked by their contents instead."))?;
+    }
     log(&format!("Validated metadata schema {version} for Unity {unity} in process."))
 }
 

@@ -390,6 +390,10 @@ pub enum Mn {
     Sub,
     Add,
     Xor,
+    Inc,
+    Dec,
+    Not,
+    Neg,
     Call,
     Jmp,
     Ret,
@@ -553,6 +557,10 @@ fn iced_facts(insn: &Insn, bytes: &[u8]) -> Option<Ins> {
         "sub" => Mn::Sub,
         "add" => Mn::Add,
         "xor" => Mn::Xor,
+        "inc" => Mn::Inc,
+        "dec" => Mn::Dec,
+        "not" => Mn::Not,
+        "neg" => Mn::Neg,
         "call" => Mn::Call,
         "jmp" => Mn::Jmp,
         "ret" => Mn::Ret,
@@ -1212,6 +1220,14 @@ fn find_sections(image: &Image<'_>, ins: &[Ins], header: &HeaderLoop) -> NetResu
                 expression = Some((0, setup.disp));
             } else if setup.mn == Mn::Movzx && is_counter(source(setup)) {
                 expression = Some((0, 0));
+            } else if matches!(setup.mn, Mn::Inc | Mn::Dec) {
+                // `sub al, [size]; dec al` (CarX build of 2026-12-28) for the
+                // key that `lea eax, [rcx-1]; sub al, [size]` gave before.
+                let step = if setup.mn == Mn::Inc { 1 } else { -1 };
+                expression = expression.map(|(size, constant)| (size, constant.wrapping_add(step)));
+            } else if matches!(setup.mn, Mn::Not | Mn::Neg) {
+                // The counter would run backwards: not a key this can express.
+                expression = None;
             } else if matches!(setup.mn, Mn::Add | Mn::Sub)
                 && let Some((size, constant)) = expression
             {
@@ -1240,6 +1256,12 @@ fn find_sections(image: &Image<'_>, ins: &[Ins], header: &HeaderLoop) -> NetResu
         });
     }
     Ok(sections)
+}
+
+/// Whether `il2cpp_init` of this game is known for certain (by its name, or by
+/// an API map that belongs to these bytes): what [`infer`] starts from.
+pub fn has_verified_init(game: &[u8], read_map: &mut dyn FnMut() -> NetResult<Option<String>>) -> bool {
+    Image::new(game).and_then(|image| image.validate_init(read_map)).is_ok()
 }
 
 /// `NativeMetadataDecoder.Infer(gamePath, mapPath)` over the GameAssembly

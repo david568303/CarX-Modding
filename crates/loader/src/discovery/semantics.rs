@@ -18,6 +18,26 @@ struct SemanticChecks<'i, 'a> {
     map: &'i NativeApiMap,
     covered: Vec<bool>,
     failure: Option<&'static str>,
+    /// APIs whose check failed, each once.
+    unconfirmed: Vec<&'static str>,
+}
+
+impl SemanticChecks<'_, '_> {
+    /// Notes a failed check of `apis` and takes their anchors back, so that
+    /// the coverage rule asks for confirmed APIs before and after them.
+    fn expect(&mut self, passed: bool, apis: &[&'static str]) -> bool {
+        if !passed {
+            for (entry, covered) in self.map.entries.iter().zip(&mut self.covered) {
+                *covered &= !entry.canonical.is_some_and(|name| apis.contains(&name));
+            }
+            for api in apis {
+                if !self.unconfirmed.contains(api) {
+                    self.unconfirmed.push(api);
+                }
+            }
+        }
+        passed
+    }
 }
 
 fn reg(op: &Op) -> &'static str {
@@ -369,10 +389,30 @@ fn check_import(checks: &mut SemanticChecks, api: &'static str, import: &[u8]) -
 }
 
 /// `validate_getters`.
-fn validate_getters(checks: &mut SemanticChecks) -> bool {
+///
+/// Unlike the C function it goes on after a check that fails: the compiler
+/// writes a small function anew now and then (inlined getters in the build of
+/// 2026-12-05). What such a check would have found out is left open for the
+/// checks that build on it. [`validate`] decides how many may fail.
+fn validate_getters(checks: &mut SemanticChecks) {
     const P: i64 = POINTER_WIDTH;
     const W: u8 = POINTER_WIDTH as u8;
-    let getters: [(&str, i64, u8, bool); 19] = [
+    /// An offset that follows from another one, or none if that is not known.
+    fn after(offset: i64, distance: i64) -> i64 {
+        if offset == INFER_OFFSET { INFER_OFFSET } else { offset + distance }
+    }
+    fn member(checks: &mut SemanticChecks, api: &'static str, width: u8, expected: i64, address: bool) -> i64 {
+        let mut offset = INFER_OFFSET;
+        let passed = check_member(checks, api, width, expected, address, Some(&mut offset));
+        if checks.expect(passed, &[api]) { offset } else { INFER_OFFSET }
+    }
+    fn bit(checks: &mut SemanticChecks, api: &'static str, width: u8, expected: i64, shift: i64) -> i64 {
+        let mut offset = INFER_OFFSET;
+        let passed = check_bit(checks, api, width, expected, shift, Some(&mut offset));
+        if checks.expect(passed, &[api]) { offset } else { INFER_OFFSET }
+    }
+
+    let getters: [(&'static str, i64, u8, bool); 19] = [
         ("il2cpp_object_get_class", 0, W, false),
         ("il2cpp_assembly_get_image", 0, W, false),
         ("il2cpp_object_unbox", 2 * P, W, true),
@@ -394,92 +434,83 @@ fn validate_getters(checks: &mut SemanticChecks) -> bool {
         ("il2cpp_image_get_assembly", 2 * P, W, false),
     ];
     for (api, offset, width, address) in getters {
-        if !check_member(checks, api, width, offset, address, None) {
-            return false;
-        }
+        member(checks, api, width, offset, address);
     }
 
-    let (mut name_offset, mut token_offset, mut params, mut attrs, mut kind, mut class_flags, mut generic_flags) =
-        (0i64, 0i64, 0i64, 0i64, 0i64, 0i64, 0i64);
-    if !check_member(checks, "il2cpp_method_get_name", W, INFER_OFFSET, false, Some(&mut name_offset))
-        || name_offset % P != 0
-        || name_offset < 2 * P
-        || name_offset > 8 * P
-        || !check_member(checks, "il2cpp_method_get_declaring_type", W, name_offset + P, false, None)
-        || !check_member(checks, "il2cpp_method_get_class", W, name_offset + P, false, None)
-        || !check_member(checks, "il2cpp_method_get_return_type", W, name_offset + 2 * P, false, None)
-        || !check_member(checks, "il2cpp_method_get_token", 4, INFER_OFFSET, false, Some(&mut token_offset))
-        || !check_member(checks, "il2cpp_method_get_param_count", 1, INFER_OFFSET, false, Some(&mut params))
-        || params != token_offset + 4 + 2 + 2 + 2
-        || !method_flags_agree(checks, token_offset)
+    let mut name_offset = member(checks, "il2cpp_method_get_name", W, INFER_OFFSET, false);
+    if name_offset != INFER_OFFSET
+        && !checks.expect(name_offset % P == 0 && (2 * P..=8 * P).contains(&name_offset), &["il2cpp_method_get_name"])
     {
-        return false;
+        name_offset = INFER_OFFSET;
     }
+    member(checks, "il2cpp_method_get_declaring_type", W, after(name_offset, P), false);
+    member(checks, "il2cpp_method_get_class", W, after(name_offset, P), false);
+    member(checks, "il2cpp_method_get_return_type", W, after(name_offset, 2 * P), false);
+    let token_offset = member(checks, "il2cpp_method_get_token", 4, INFER_OFFSET, false);
+    member(checks, "il2cpp_method_get_param_count", 1, after(token_offset, 4 + 2 + 2 + 2), false);
+    let flags = token_offset != INFER_OFFSET && method_flags_agree(checks, token_offset);
+    checks.expect(flags, &["il2cpp_method_get_flags"]);
 
-    if !check_member(checks, "il2cpp_type_get_attrs", 2, INFER_OFFSET, false, Some(&mut attrs))
-        || !check_member(checks, "il2cpp_type_get_type", 1, attrs + 2, false, Some(&mut kind))
-        || !check_bit(checks, "il2cpp_type_is_byref", 4, attrs, 29, None)
-        || !check_bit(checks, "il2cpp_type_is_static", 4, attrs, 4, None)
-    {
-        return false;
-    }
+    let attrs = member(checks, "il2cpp_type_get_attrs", 2, INFER_OFFSET, false);
+    let kind = member(checks, "il2cpp_type_get_type", 1, after(attrs, 2), false);
+    bit(checks, "il2cpp_type_is_byref", 4, attrs, 29);
+    bit(checks, "il2cpp_type_is_static", 4, attrs, 4);
 
     let mut body = NativeBody::default();
-    if !api_body(checks, "il2cpp_type_is_pointer_type", &mut body, false)
-        || !ends_ret(&body, 3)
-        || body.instructions[0].id != InsnId::Cmp
-        || body.instructions[1].id != InsnId::Sete
-        || !memory(&body.instructions[0].operands[0], "rcx", 1)
-        || body.instructions[0].operands[0].disp != kind
-        || !immediate(&body.instructions[0].operands[1], 0x0f)
-    {
-        return false;
-    }
+    let pointer_type = api_body(checks, "il2cpp_type_is_pointer_type", &mut body, false)
+        && ends_ret(&body, 3)
+        && body.instructions[0].id == InsnId::Cmp
+        && body.instructions[1].id == InsnId::Sete
+        && memory(&body.instructions[0].operands[0], "rcx", 1)
+        && (kind == INFER_OFFSET || body.instructions[0].operands[0].disp == kind)
+        && immediate(&body.instructions[0].operands[1], 0x0f);
+    checks.expect(pointer_type, &["il2cpp_type_is_pointer_type"]);
 
-    if !check_member(checks, "il2cpp_class_get_flags", 4, INFER_OFFSET, false, Some(&mut class_flags))
-        || !check_bit(checks, "il2cpp_class_is_abstract", 4, class_flags, 7, None)
-        || !check_bit(checks, "il2cpp_class_is_generic", 1, INFER_OFFSET, 4, Some(&mut generic_flags))
-        || !check_bit(checks, "il2cpp_class_is_enum", 1, generic_flags, 2, None)
-        || !check_member(checks, "il2cpp_class_get_rank", 1, INFER_OFFSET, false, None)
-        || !check_member(checks, "il2cpp_class_get_static_field_data", W, INFER_OFFSET, false, None)
-        || !check_image_count(checks)
-    {
-        return false;
-    }
+    let class_flags = member(checks, "il2cpp_class_get_flags", 4, INFER_OFFSET, false);
+    bit(checks, "il2cpp_class_is_abstract", 4, class_flags, 7);
+    let generic_flags = bit(checks, "il2cpp_class_is_generic", 1, INFER_OFFSET, 4);
+    bit(checks, "il2cpp_class_is_enum", 1, generic_flags, 2);
+    member(checks, "il2cpp_class_get_rank", 1, INFER_OFFSET, false);
+    member(checks, "il2cpp_class_get_static_field_data", W, INFER_OFFSET, false);
+    let image_count = check_image_count(checks);
+    checks.expect(image_count, &["il2cpp_image_get_class_count"]);
 
     let gc_slice = global_cell(checks, "il2cpp_gc_get_max_time_slice_ns", false);
-    if gc_slice == 0 || global_cell(checks, "il2cpp_gc_set_max_time_slice_ns", true) != gc_slice {
-        return false;
-    }
+    let same_slice = global_cell(checks, "il2cpp_gc_set_max_time_slice_ns", true) == gc_slice && gc_slice != 0;
+    checks.expect(same_slice, &["il2cpp_gc_get_max_time_slice_ns", "il2cpp_gc_set_max_time_slice_ns"]);
     let counter = suppression_counter(checks, "il2cpp_gc_disable", InsnId::Inc);
-    if counter == 0 || suppression_counter(checks, "il2cpp_gc_enable", InsnId::Dec) != counter {
-        return false;
-    }
+    let same_counter = suppression_counter(checks, "il2cpp_gc_enable", InsnId::Dec) == counter && counter != 0;
+    checks.expect(same_counter, &["il2cpp_gc_disable", "il2cpp_gc_enable"]);
 
-    let sizes: [(&str, i64); 4] = [
+    let sizes: [(&'static str, i64); 4] = [
         ("il2cpp_object_header_size", 2 * P),
         ("il2cpp_array_object_header_size", 4 * P),
         ("il2cpp_offset_of_array_length_in_array_object_header", 3 * P),
         ("il2cpp_offset_of_array_bounds_in_array_object_header", 2 * P),
     ];
     for (api, value) in sizes {
-        if !api_body(checks, api, &mut body, false) || !reports_constant(&body, value) {
-            return false;
-        }
+        let passed = api_body(checks, api, &mut body, false) && reports_constant(&body, value);
+        checks.expect(passed, &[api]);
     }
 
-    if !check_heap_size(checks)
-        || !check_import(checks, "il2cpp_thread_current", b"TlsGetValue")
-        || !check_import(checks, "il2cpp_is_debugger_attached", b"IsDebuggerPresent")
-    {
-        return false;
-    }
+    let heap = check_heap_size(checks);
+    checks.expect(heap, &["il2cpp_gc_get_heap_size", "il2cpp_gc_get_used_size"]);
+    let thread = check_import(checks, "il2cpp_thread_current", b"TlsGetValue");
+    checks.expect(thread, &["il2cpp_thread_current"]);
+    let debugger = check_import(checks, "il2cpp_is_debugger_attached", b"IsDebuggerPresent");
+    checks.expect(debugger, &["il2cpp_is_debugger_attached"]);
 
     let attrs_apis = ["il2cpp_custom_attrs_get_attr", "il2cpp_custom_attrs_has_attr", "il2cpp_custom_attrs_construct"];
-    if !shared_first_call(checks, &attrs_apis, false) && !shared_first_call(checks, &attrs_apis, true) {
-        return false;
-    }
+    let shared = shared_first_call(checks, &attrs_apis, false) || shared_first_call(checks, &attrs_apis, true);
+    checks.expect(shared, &attrs_apis);
 
+    let userdata = check_userdata(checks);
+    checks.expect(userdata, &["il2cpp_class_get_userdata_offset", "il2cpp_class_set_userdata"]);
+}
+
+/// The last check of `validate_getters`: the setter writes where the getter says.
+fn check_userdata(checks: &mut SemanticChecks) -> bool {
+    let mut body = NativeBody::default();
     if !api_body(checks, "il2cpp_class_get_userdata_offset", &mut body, false)
         || !ends_ret(&body, 2)
         || body.instructions[0].operands[1].kind != OpType::Imm
@@ -487,7 +518,7 @@ fn validate_getters(checks: &mut SemanticChecks) -> bool {
         return false;
     }
     let user_offset = body.instructions[0].operands[1].imm;
-    if !(P..=4096).contains(&user_offset)
+    if !(POINTER_WIDTH..=4096).contains(&user_offset)
         || !reports_constant(&body, user_offset)
         || !api_body(checks, "il2cpp_class_set_userdata", &mut body, false)
         || !ends_ret(&body, 2)
@@ -497,7 +528,7 @@ fn validate_getters(checks: &mut SemanticChecks) -> bool {
     let setter = &body.instructions[0];
     setter.id == InsnId::Mov
         && setter.operand_count == 2
-        && memory(&setter.operands[0], "rcx", W)
+        && memory(&setter.operands[0], "rcx", POINTER_WIDTH as u8)
         && setter.operands[0].disp == user_offset
         && reg(&setter.operands[1]) == "rdx"
 }
@@ -691,22 +722,21 @@ fn find_domain_cell(body: &NativeBody) -> u32 {
     if guarded && last_load == shared { shared } else { 0 }
 }
 
-/// `check_singletons`.
-fn check_singletons(checks: &mut SemanticChecks, runtime: u32) -> bool {
+/// `check_singletons`. Without a verified `runtime` (0) the check that it
+/// stores the corlib image is left out.
+fn check_singletons(checks: &mut SemanticChecks, runtime: u32) {
     let mut body = NativeBody::default();
     let pool = global_cell(checks, "il2cpp_memory_pool_get_region_size", false);
-    if pool == 0 || global_cell(checks, "il2cpp_memory_pool_set_region_size", true) != pool {
-        return false;
-    }
+    let same_pool = global_cell(checks, "il2cpp_memory_pool_set_region_size", true) == pool && pool != 0;
+    checks.expect(same_pool, &["il2cpp_memory_pool_get_region_size", "il2cpp_memory_pool_set_region_size"]);
     let corlib = global_cell(checks, "il2cpp_get_corlib", false);
-    if corlib == 0 || corlib == pool || !body_follow(checks, runtime, &mut body, true) || !writes_cell(&body, corlib) {
-        return false;
-    }
-    if !api_body(checks, "il2cpp_domain_get", &mut body, true) {
-        return false;
-    }
-    let domain = find_domain_cell(&body);
-    domain != pool && domain != corlib && checks.image.writable_slot(domain)
+    let stored = corlib != 0
+        && corlib != pool
+        && (runtime == 0 || (body_follow(checks, runtime, &mut body, true) && writes_cell(&body, corlib)));
+    checks.expect(stored, &["il2cpp_get_corlib"]);
+    let domain = if api_body(checks, "il2cpp_domain_get", &mut body, true) { find_domain_cell(&body) } else { 0 };
+    let own = domain != 0 && domain != pool && domain != corlib && checks.image.writable_slot(domain);
+    checks.expect(own, &["il2cpp_domain_get"]);
 }
 
 fn clears_exception(ins: &NativeInstruction) -> bool {
@@ -762,17 +792,28 @@ fn check_runtime_invoke(checks: &mut SemanticChecks) -> bool {
 /// Failure text of the coverage rule.
 pub const FAIL_SPARSE: &str = "native semantic anchors are too sparse for this API profile";
 
-/// `native_validate_semantics`. `Err` carries the C `*failure` value (the
-/// name of the last API body requested, or the coverage text).
-pub fn validate(image: &NativeImage, map: &NativeApiMap) -> Result<(), Option<&'static str>> {
-    let mut checks = SemanticChecks { image, map, covered: vec![false; map.entries.len()], failure: None };
+/// So many of the about 60 checks may fail. An API order that does not fit the
+/// game fails nearly all of them from the wrong place on; one function the
+/// compiler has written in a new way fails one.
+pub const MOST_UNCONFIRMED: usize = 6;
+
+/// `native_validate_semantics`, but a few checks may fail (their APIs are
+/// returned, for the log) as long as the coverage rule holds without them:
+/// confirmed APIs before and after say that what lies between is in its place.
+/// `Err` carries the C `*failure` value (the name of the first API whose check
+/// failed, or the coverage text).
+pub fn validate(image: &NativeImage, map: &NativeApiMap) -> Result<Vec<&'static str>, Option<&'static str>> {
+    let mut checks =
+        SemanticChecks { image, map, covered: vec![false; map.entries.len()], failure: None, unconfirmed: Vec::new() };
     let mut runtime = 0;
-    if !validate_getters(&mut checks)
-        || !check_init_wrappers(&mut checks, &mut runtime)
-        || !check_singletons(&mut checks, runtime)
-        || !check_runtime_invoke(&mut checks)
-    {
-        return Err(checks.failure);
+    validate_getters(&mut checks);
+    let init = check_init_wrappers(&mut checks, &mut runtime);
+    checks.expect(init, &["il2cpp_init", "il2cpp_init_utf16"]);
+    check_singletons(&mut checks, runtime);
+    let invoke = check_runtime_invoke(&mut checks);
+    checks.expect(invoke, &["il2cpp_runtime_invoke"]);
+    if checks.unconfirmed.len() > MOST_UNCONFIRMED {
+        return Err(checks.unconfirmed.first().copied().or(checks.failure));
     }
     let mut unanchored = 0usize;
     for i in 0..map.entries.len() {
@@ -781,5 +822,5 @@ pub fn validate(image: &NativeImage, map: &NativeApiMap) -> Result<(), Option<&'
             return Err(Some(FAIL_SPARSE));
         }
     }
-    Ok(())
+    Ok(checks.unconfirmed)
 }
